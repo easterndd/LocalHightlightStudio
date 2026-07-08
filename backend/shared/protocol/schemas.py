@@ -1,0 +1,384 @@
+"""
+数据契约：枚举、请求/响应模型、WebSocket 事件模型。
+所有后端和前端共享此定义。
+"""
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any, Optional, List
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+# ===== 常量 =====
+API_VERSION = "0.1.0"
+MAX_VIDEO_DURATION_SEC = 36000  # 600 分钟（10 小时，支持多集拼接）
+OUTPUT_FOLDER_NAME = "高光输出结果"  # 兼容旧逻辑
+
+
+def build_default_output_folder_name() -> str:
+    """默认输出文件夹名：YYYYMMDD-HH-MM-AI高光输出（如 20260623-22-11-AI高光输出）。"""
+    from datetime import datetime
+    return datetime.now().strftime("%Y%m%d-%H-%M") + "-AI高光输出"
+
+
+# ===== 枚举 =====
+class JobStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    SKIPPED = "skipped"
+
+
+class NarrativeRole(str, Enum):
+    HOOK = "hook"
+    CLIMAX = "climax"
+    TRANSITION = "transition"
+    OUTRO = "outro"
+
+
+class ClipType(str, Enum):
+    """切片类型。"""
+    HIGHLIGHT = "highlight"        # 高光切片（单一类型）
+
+
+class ClipAssetStatus(str, Enum):
+    """切片素材审批状态。"""
+    DRAFT = "draft"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class PipelineStage(str, Enum):
+    INGEST = "ingest"
+    SCENE_DETECT = "scene_detect"
+    ASR = "asr"
+    VISION = "vision"
+    AUDIO_PEAK = "audio_peak"
+    EMBED = "embed"
+    SCORE = "score"
+    LLM_RANK = "llm_rank"
+    NARRATIVE_NAMING = "narrative_naming"
+    CLIP_RENDER = "clip_render"
+
+
+class WsEventType(str, Enum):
+    VIDEO_PROGRESS = "video_progress"
+    STAGE_COMPLETE = "stage_complete"
+    HIGHLIGHT_SCORED = "highlight_scored"
+    JOB_STARTED = "job_started"
+    VIDEO_DONE = "video_done"
+    VIDEO_FAILED = "video_failed"
+    JOB_COMPLETE = "job_complete"
+    ERROR = "error"
+    NOTICE = "notice"
+
+
+# ===== 基础事件 =====
+class WsEvent(BaseModel):
+    type: WsEventType
+    timestamp: str = Field(default_factory=lambda: __import__("datetime").datetime.now(
+        __import__("datetime").timezone.utc
+    ).isoformat())
+
+
+# ===== 具体事件 =====
+class WsVideoProgressEvent(WsEvent):
+    type: WsEventType = WsEventType.VIDEO_PROGRESS
+    job_id: str
+    video_stem: str
+    stage: PipelineStage
+    percent: float
+
+
+class WsStageCompleteEvent(WsEvent):
+    type: WsEventType = WsEventType.STAGE_COMPLETE
+    job_id: str
+    video_stem: str
+    stage: PipelineStage
+    duration_ms: int
+
+
+class WsHighlightScoredEvent(WsEvent):
+    type: WsEventType = WsEventType.HIGHLIGHT_SCORED
+    job_id: str
+    video_stem: str
+    narrative_title: str
+    narrative_role: NarrativeRole
+    score: float
+    start_sec: Optional[float] = None
+
+
+class WsJobStartedEvent(WsEvent):
+    type: WsEventType = WsEventType.JOB_STARTED
+    job_id: str
+    total: int
+    skipped: int
+    eta_seconds: int
+
+
+class WsVideoDoneEvent(WsEvent):
+    type: WsEventType = WsEventType.VIDEO_DONE
+    job_id: str
+    video_stem: str
+    output_dir: str
+
+
+class WsVideoFailedEvent(WsEvent):
+    type: WsEventType = WsEventType.VIDEO_FAILED
+    job_id: str
+    video_stem: str
+    error: str
+
+
+class WsJobCompleteEvent(WsEvent):
+    type: WsEventType = WsEventType.JOB_COMPLETE
+    job_id: str
+    done: int
+    failed: int
+    skipped: int
+    summary_path: str
+
+
+class WsErrorEvent(WsEvent):
+    type: WsEventType = WsEventType.ERROR
+    job_id: str
+    message: str
+    detail: Optional[str] = None
+
+
+class WsNoticeEvent(WsEvent):
+    """非阻断式通知（如 DeepSeek 未配置 → 退化为本地评分）。前端弹提示。"""
+    type: WsEventType = WsEventType.NOTICE
+    job_id: str
+    message: str
+    level: str = "warning"   # info | warning | error
+
+
+# ===== REST 模型 =====
+class HealthResponse(BaseModel):
+    status: str
+    version: str
+
+
+class TextOverlay(BaseModel):
+    """画面文字叠加（最多4处）。"""
+    text: str = ""
+    auto_drama_name: bool = False  # True=自动取文件夹剧名（《剧名》），text 字段忽略
+    font_size: int = 36          # 像素，0=自动
+    preset: str = "左上"         # 位置预设：左上/中上/右上/左中/居中/右中/左下/中下/右下/自定义
+    x: str = "0"                 # 在预设基础上的偏移量(像素)，正值=右/下
+    y: str = "0"
+    font_family: str = "微软雅黑"  # 字体名（映射系统字体文件）
+    color: str = "#ffffff"       # #RRGGBB 或颜色名
+    enabled: bool = True
+
+
+class ImageSticker(BaseModel):
+    """图片贴纸/logo（文件夹轮询）。"""
+    folder: str = ""             # 图片文件夹（轮询取图）
+    size: int = 0                # 0=原始大小，否则缩放宽度到该像素
+    preset: str = "左上"         # 位置预设
+    x: str = "0"                 # 在预设基础上的偏移量(像素)
+    y: str = "0"
+    enabled: bool = True
+
+
+class OverlayConfig(BaseModel):
+    """竖屏/横屏各自的文字+片头片尾+贴纸配置。"""
+    text_overlays: list[TextOverlay] = []
+    intro_folder: Optional[str] = None
+    outro_folder: Optional[str] = None
+    image_stickers: list[ImageSticker] = []
+
+
+class AppConfig(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-chat"
+    max_concurrency: int = 1
+    mock_fail_rate: float = 0.08
+    pipeline_mode: str = "ai"  # "ai" or "mock"
+    enable_sensevoice: bool = True
+    enable_yolo: bool = True
+    enable_clip: bool = True
+    enable_transition: bool = True  # 片段间过渡特效
+    transition_duration_sec: float = 0.5  # 过渡特效时长（秒）
+    # 切片配置
+    episode_range: int = 20             # 兼容旧字段（前 N 集），新逻辑用 episode_start/episode_end
+    episode_start: int = 1              # 加工起始集 n（含）
+    episode_end: int = 15               # 加工结束集 m（含）
+    # 三档时长产出个数（取代旧 output_clips_count），三者之和上限 50
+    clip_count_a: int = 5               # 2~3 分钟视频个数 a
+    clip_count_b: int = 15              # 3~8 分钟视频个数 b
+    clip_count_c: int = 10              # 8~14 分钟视频个数 c
+    first_episode_clips: int = 1        # 要求包含第一集的视频个数 H（在 A/B/C 中均匀分配，取整）
+    first_episode_random: bool = False  # H 随机模式：True 时运行时随机取 H ∈ [1, min(6, a+b+c)]
+    enable_subtitle_burn: bool = False   # 字幕烧录（Phase 2 预留）
+    enable_drama_overlay: bool = False   # 是否在视频底部叠加剧名 + 提示语（默认关闭）
+    output_dir: Optional[str] = None     # 自定义输出目录；None=默认时间戳目录
+    user_name: str = "name"              # 用户名（输出文件名标识）
+    # 视频加工增强：竖屏/横屏两套方案，加工时按视频方向自动选
+    portrait: OverlayConfig = OverlayConfig()    # 竖屏方案（width<height）
+    landscape: OverlayConfig = OverlayConfig()   # 横屏方案（width>=height）
+    convert_to_portrait: bool = True             # 横屏转竖屏（虚化背景），默认开启
+    blur_strength: int = 10                      # 虚化层度 0~30，默认10
+
+
+class AppConfigView(AppConfig):
+    deepseek_configured: bool
+    deepseek_api_key_hint: str
+    ffmpeg_available: bool
+    ffmpeg_bin_dir: Optional[str]
+    local_models: dict[str, bool]
+    gpu_info: Optional[dict] = None
+
+
+class UpdateAppConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    deepseek_api_key: Optional[str] = None
+    deepseek_base_url: Optional[str] = None
+    deepseek_model: Optional[str] = None
+    max_concurrency: Optional[int] = None
+    mock_fail_rate: Optional[float] = None
+    pipeline_mode: Optional[str] = None
+    enable_sensevoice: Optional[bool] = None
+    enable_yolo: Optional[bool] = None
+    enable_clip: Optional[bool] = None
+    enable_transition: Optional[bool] = None
+    transition_duration_sec: Optional[float] = None
+    # 切片配置
+    episode_range: Optional[int] = None
+    episode_start: Optional[int] = None
+    episode_end: Optional[int] = None
+    clip_count_a: Optional[int] = None
+    clip_count_b: Optional[int] = None
+    clip_count_c: Optional[int] = None
+    first_episode_clips: Optional[int] = None
+    first_episode_random: Optional[bool] = None
+    enable_subtitle_burn: Optional[bool] = None
+    enable_drama_overlay: Optional[bool] = None
+    output_dir: Optional[str] = None
+    user_name: Optional[str] = None
+    # 视频加工增强：竖屏/横屏两套方案
+    portrait: Optional[OverlayConfig] = None
+    landscape: Optional[OverlayConfig] = None
+    convert_to_portrait: Optional[bool] = None
+    blur_strength: Optional[int] = None
+
+
+class CreateJobRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    folder_path: str
+    episode_range: int = 20
+    clip_count_a: int = 5
+    clip_count_b: int = 15
+    clip_count_c: int = 10
+    first_episode_clips: int = 1
+    first_episode_random: bool = False
+    user_name: str = "name"
+    output_dir: Optional[str] = None  # 自定义输出目录；为空则在输入文件夹同级生成时间戳目录
+
+
+class CreateJobResponse(BaseModel):
+    job_id: str
+    total: int
+    skipped: int
+
+
+class VideoTaskSummary(BaseModel):
+    id: str
+    job_id: str
+    video_path: str
+    video_stem: str
+    output_dir: str
+    duration_sec: float
+    status: JobStatus
+    progress: float
+    error: Optional[str] = None
+
+
+class JobSummary(BaseModel):
+    id: str
+    folder_path: str
+    output_root: str
+    status: JobStatus
+    total: int
+    done: int
+    failed: int
+    skipped: int
+
+
+class JobDetailResponse(JobSummary):
+    video_tasks: List[VideoTaskSummary] = []
+    summary_path: Optional[str] = None
+
+
+class CancelJobResponse(BaseModel):
+    job_id: str
+    status: JobStatus
+
+
+class ActivateLicenseRequest(BaseModel):
+    machine_id: str
+    activation_code: str
+
+
+class ActivateLicenseResponse(BaseModel):
+    activated: bool
+    token: str
+
+
+class LicenseStatusResponse(BaseModel):
+    activated: bool
+    machine_id: Optional[str] = None
+    dev_skip: bool = False
+
+
+# ===== v2.0 短剧切片模型 =====
+
+class ScanPreviewRequest(BaseModel):
+    """文件夹扫描预览请求。"""
+    folder_path: str
+
+
+class DramaPreview(BaseModel):
+    """扫描预览中的剧集信息。"""
+    name: str
+    folder_path: str
+    cover_image_path: Optional[str] = None
+    synopsis: str = ""
+    episode_count: int = 0
+    episodes: List[str] = []
+
+
+class ScanPreviewResponse(BaseModel):
+    """文件夹扫描预览结果。"""
+    dramas: List[DramaPreview]
+    total_episodes: int
+    total_videos: int
+
+
+class ClipAssetSummary(BaseModel):
+    """切片素材摘要。"""
+    id: str
+    video_task_id: str
+    clip_type: ClipType
+    hook_type: Optional[str] = None
+    has_subtitle: bool
+    cover_path: str = ""
+    output_path: str
+    score: float
+    status: ClipAssetStatus
+
+
+class ClipAssetActionResponse(BaseModel):
+    """切片素材审批操作响应。"""
+    clip_id: str
+    status: ClipAssetStatus

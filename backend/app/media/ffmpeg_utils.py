@@ -1,0 +1,1413 @@
+"""
+FFmpeg 工具集：探测视频信息、提取音频、渲染片段。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Tuple
+
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
+
+
+def encode_args() -> list[str]:
+    """视频编码参数段（GPU 加速代理）。延迟导入避免与 gpu_accel 的循环依赖。"""
+    from app.media.gpu_accel import encode_args as _encode_args
+    return _encode_args()
+
+
+@dataclass
+class VideoMetadata:
+    """视频元数据。"""
+    duration_sec: float
+    width: int
+    height: int
+    fps: float
+    codec: str
+    audio_codec: str = ""
+    sample_rate: int = 0
+    channels: int = 0
+
+
+# 全局缓存（惰性解析）
+_ffmpeg_bin: Optional[str] = None
+_ffprobe_bin: Optional[str] = None
+_resolved: bool = False
+
+
+def ffmpeg_missing_message() -> str:
+    """返回 FFmpeg 未找到时的友好提示。"""
+    return (
+        "未检测到 FFmpeg（ffmpeg/ffprobe）。AI 高光剪辑需要 FFmpeg 进行视频解析与片段导出。"
+        "请安装后重启应用，例如：winget install Gyan.FFmpeg，或将 ffmpeg/bin 目录加入系统 PATH。"
+    )
+
+
+def _executable_names() -> Tuple[str, str]:
+    """返回当前平台 ffmpeg/ffprobe 的可执行文件名。"""
+    if sys.platform == "win32":
+        return ("ffmpeg.exe", "ffprobe.exe")
+    return ("ffmpeg", "ffprobe")
+
+
+def _candidate_bin_dirs() -> list[Path]:
+    """收集可能包含 ffmpeg/ffprobe 的目录。"""
+    ffmpeg_name, ffprobe_name = _executable_names()
+    dirs: list[Path] = []
+    seen = set()
+
+    def add_dir(raw: Optional[str | Path]) -> None:
+        if not raw:
+            return
+        d = Path(raw).expanduser().resolve()
+        if not d.is_dir():
+            return
+        key = str(d).lower()
+        if key in seen:
+            return
+        # 必须同时存在 ffmpeg 和 ffprobe
+        if (d / ffmpeg_name).is_file() and (d / ffprobe_name).is_file():
+            dirs.append(d)
+            seen.add(key)
+
+    # 1. 环境变量 FFMPEG_BIN_DIR
+    env_dir = os.getenv("FFMPEG_BIN_DIR", "").strip()
+    add_dir(env_dir)
+
+    # 2. 通过 which/where 查找
+    for name in (ffmpeg_name, ffprobe_name):
+        # 在 Windows 上，shutil.which 会找到 .exe
+        found = shutil.which(name)
+        if found:
+            add_dir(Path(found).parent)
+
+    # 3. Windows 常见安装路径
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA", "")
+        program_files = os.environ.get("ProgramFiles", "C:\\Program Files")
+        user_profile = os.environ.get("USERPROFILE", "")
+
+        static_candidates = [
+            Path("C:\\ffmpeg\\bin"),
+            Path(program_files) / "ffmpeg" / "bin",
+            Path(program_files) / "Gyan" / "FFmpeg" / "bin",
+            Path(local_app_data) / "Microsoft" / "WinGet" / "Links",
+            Path(user_profile) / "scoop" / "apps" / "ffmpeg" / "current",
+            Path("C:\\ProgramData\\chocolatey\\bin"),
+            Path(__file__).resolve().parents[3] / "tools" / "ffmpeg" / "bin",
+        ]
+        for candidate in static_candidates:
+            add_dir(candidate)
+
+        # 扫描 WinGet 安装包
+        winget_root = Path(local_app_data) / "Microsoft" / "WinGet" / "Packages"
+        if winget_root.is_dir():
+            for pkg_dir in winget_root.iterdir():
+                if "ffmpeg" not in pkg_dir.name.lower():
+                    continue
+                for bin_dir in pkg_dir.glob("**/bin"):
+                    add_dir(bin_dir)
+
+    return dirs
+
+
+def _resolve_binaries() -> Tuple[Optional[str], Optional[str]]:
+    """查找并缓存 ffmpeg/ffprobe 路径。"""
+    global _ffmpeg_bin, _ffprobe_bin, _resolved
+    if _resolved:
+        return _ffmpeg_bin, _ffprobe_bin
+
+    _resolved = True
+    ffmpeg_name, ffprobe_name = _executable_names()
+
+    for directory in _candidate_bin_dirs():
+        ffmpeg_path = directory / ffmpeg_name
+        ffprobe_path = directory / ffprobe_name
+        if ffmpeg_path.is_file() and ffprobe_path.is_file():
+            _ffmpeg_bin = str(ffmpeg_path)
+            _ffprobe_bin = str(ffprobe_path)
+            return _ffmpeg_bin, _ffprobe_bin
+
+    # 最后尝试系统 PATH
+    _ffmpeg_bin = shutil.which(ffmpeg_name)
+    _ffprobe_bin = shutil.which(ffprobe_name)
+    return _ffmpeg_bin, _ffprobe_bin
+
+
+def ffmpeg_available() -> bool:
+    """检查 FFmpeg 是否可用。"""
+    ffmpeg, ffprobe = _resolve_binaries()
+    return bool(ffmpeg and ffprobe)
+
+
+def ffmpeg_bin_dir() -> Optional[str]:
+    """返回 ffmpeg 所在目录（若有）。"""
+    ffmpeg, _ = _resolve_binaries()
+    return str(Path(ffmpeg).parent) if ffmpeg else None
+
+
+def _ffmpeg_cmd() -> str:
+    """获取 ffmpeg 命令路径，若不可用则抛出异常。"""
+    cmd, _ = _resolve_binaries()
+    if not cmd:
+        raise RuntimeError(ffmpeg_missing_message())
+    return cmd
+
+
+def _ffprobe_cmd() -> str:
+    """获取 ffprobe 命令路径，若不可用则抛出异常。"""
+    _, cmd = _resolve_binaries()
+    if not cmd:
+        raise RuntimeError(ffmpeg_missing_message())
+    return cmd
+
+
+async def run_cmd(args: list[str]) -> Tuple[int, str, str]:
+    """
+    异步执行外部命令，返回 (返回码, stdout, stderr)。
+    Windows 上 uvicorn 的 ProactorEventLoop 不支持 asyncio.create_subprocess_exec，
+    因此回退到 asyncio.to_thread + subprocess.run。
+    """
+    import subprocess as _sp
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        return (
+            process.returncode or 0,
+            stdout.decode("utf-8", errors="ignore"),
+            stderr.decode("utf-8", errors="ignore"),
+        )
+    except NotImplementedError:
+        # Windows + ProactorEventLoop fallback
+        def _sync_run():
+            result = _sp.run(args, capture_output=True, timeout=600)
+            return (
+                result.returncode or 0,
+                result.stdout.decode("utf-8", errors="ignore"),
+                result.stderr.decode("utf-8", errors="ignore"),
+            )
+        return await asyncio.to_thread(_sync_run)
+
+
+async def probe_video(video_path: Path) -> VideoMetadata:
+    """
+    使用 ffprobe 获取视频的时长、分辨率、帧率、编码格式。
+    """
+    code, stdout, _ = await run_cmd([
+        _ffprobe_cmd(),
+        "-v", "error",
+        "-print_format", "json",
+        "-show_format",
+        "-show_streams",
+        str(video_path),
+    ])
+    if code != 0:
+        raise RuntimeError(f"ffprobe failed for {video_path}")
+
+    payload = json.loads(stdout or "{}")
+    video_stream = next(
+        (s for s in payload.get("streams", []) if s.get("codec_type") == "video"),
+        {},
+    )
+    audio_stream = next(
+        (s for s in payload.get("streams", []) if s.get("codec_type") == "audio"),
+        {},
+    )
+    fmt = payload.get("format", {})
+
+    duration = float(fmt.get("duration") or video_stream.get("duration") or 0)
+    fps_parts = str(video_stream.get("avg_frame_rate", "0/1")).split("/")
+    if len(fps_parts) == 2:
+        fps = float(fps_parts[0]) / max(float(fps_parts[1]), 1.0)
+    else:
+        fps = 0.0
+
+    return VideoMetadata(
+        duration_sec=max(duration, 0.0),
+        width=int(video_stream.get("width") or 0),
+        height=int(video_stream.get("height") or 0),
+        fps=fps,
+        codec=str(video_stream.get("codec_name") or "unknown"),
+        audio_codec=str(audio_stream.get("codec_name") or ""),
+        sample_rate=int(audio_stream.get("sample_rate") or 0),
+        channels=int(audio_stream.get("channels") or 0),
+    )
+
+
+async def extract_audio_wav(video_path: Path, output_wav: Path) -> None:
+    """
+    从视频中提取单声道 16kHz WAV 音频。
+    """
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    code, _, stderr = await run_cmd([
+        _ffmpeg_cmd(),
+        "-y",
+        "-i", str(video_path),
+        "-vn",           # 不要视频
+        "-ac", "1",      # 单声道
+        "-ar", "16000",  # 16kHz
+        str(output_wav),
+    ])
+    if code != 0:
+        raise RuntimeError(f"ffmpeg audio extract failed: {stderr[:300]}")
+
+
+_OVERLAY_WARNING_TEXT = "热播短剧 纯属虚构 请勿模仿"
+
+_FONT_DIR_WIN = Path("C:/Windows/Fonts")
+# 字体备选（按 Windows 默认安装）
+_FONT_YAHEI_BOLD = _FONT_DIR_WIN / "msyhbd.ttc"   # 现代/都市，粗黑体
+_FONT_SIMHEI = _FONT_DIR_WIN / "simhei.ttf"        # 戏剧/动作，醒目黑体
+_FONT_SIMKAI = _FONT_DIR_WIN / "simkai.ttf"        # 古装/情感，楷体
+_FONT_SIMFANG = _FONT_DIR_WIN / "simfang.ttf"      # 仿宋，备选
+_FONT_FALLBACKS = [_FONT_SIMHEI, _FONT_YAHEI_BOLD, _FONT_SIMKAI, _FONT_SIMFANG]
+
+
+def _pick_drama_font(
+    drama_name: str = "",
+    drama_synopsis: str = "",
+    asr_text: str = "",
+    hook_type: str = "",
+) -> Path:
+    """
+    根据剧名、剧情简介、ASR 文本和钩子类型，启发式选择适合的中文字体。
+
+    - 古装/历史/江湖关键词 → 楷体 simkai.ttf（书法感）
+    - 动作/反转/悬疑关键词 → 黑体 simhei.ttf（醒目戏剧感）
+    - 情感/爱情/家庭关键词 → 楷体 simkai.ttf（柔和）
+    - 默认（都市现代）→ 微软雅黑粗体 msyhbd.ttc
+    """
+    blob = (drama_name + " " + (drama_synopsis or "") + " " + (asr_text or "")[:600]).lower()
+    classical_kw = ["古代", "古装", "朝代", "将军", "王爷", "皇上", "皇后", "公主", "贵妃",
+                    "宫", "江湖", "侠", "剑", "驸马", "诰命", "王朝", "侯爷", "丞相", "太子", "圣上"]
+    action_kw = ["枪战", "追凶", "追杀", "卧底", "黑帮", "刑警", "悬疑", "惊悚", "复仇"]
+    emotion_kw = ["爱情", "情感", "婚姻", "婆媳", "亲情", "家庭", "总裁", "豪门", "失忆", "重生"]
+
+    if any(kw in blob for kw in classical_kw):
+        font = _FONT_SIMKAI
+    elif hook_type in ("action", "twist", "suspense") or any(kw in blob for kw in action_kw):
+        font = _FONT_SIMHEI
+    elif hook_type == "emotion" or any(kw in blob for kw in emotion_kw):
+        font = _FONT_SIMKAI
+    else:
+        font = _FONT_YAHEI_BOLD
+
+    # 兜底：所选字体不存在时按 fallback 列表选第一个存在的
+    if not font.exists():
+        for f in _FONT_FALLBACKS:
+            if f.exists():
+                return f
+        # 极端兜底：最常见的 simhei
+        return _FONT_SIMHEI
+    return font
+
+
+def _ffmpeg_escape_path(p: Path | str) -> str:
+    r"""drawtext 的 fontfile / textfile 在 Windows 下需要将 `\` → `/` 且 `:` 转义为 `\:`。"""
+    s = str(p).replace("\\", "/")
+    return s.replace(":", r"\:")
+
+
+# 字体名 → 系统字体文件映射（用户可选字体）
+_FONT_NAME_MAP = {
+    "微软雅黑": _FONT_DIR_WIN / "msyh.ttc",
+    "微软雅黑粗体": _FONT_DIR_WIN / "msyhbd.ttc",
+    "宋体": _FONT_DIR_WIN / "simsun.ttc",
+    "黑体": _FONT_SIMHEI,
+    "楷体": _FONT_SIMKAI,
+    "仿宋": _FONT_SIMFANG,
+    "等线": _FONT_DIR_WIN / "Deng.ttf",
+    "华文楷体": _FONT_DIR_WIN / "STKAITI.TTF",
+    "华文宋体": _FONT_DIR_WIN / "STSONG.TTF",
+    "华文中宋": _FONT_DIR_WIN / "STZHONGS.TTF",
+    "华文新魏": _FONT_DIR_WIN / "STXINWEI.TTF",
+    "华文行楷": _FONT_DIR_WIN / "STXINGKAI.TTF",
+    "华文细黑": _FONT_DIR_WIN / "STXIHEI.TTF",
+    "华文琥珀": _FONT_DIR_WIN / "STHUPO.TTF",
+    "方正姚体": _FONT_DIR_WIN / "FZYaoTi.ttf",
+    "Arial": _FONT_DIR_WIN / "arial.ttf",
+}
+
+
+def _resolve_font_path(font_family: str | None) -> Path:
+    """字体名映射到系统字体文件，找不到回退雅黑/黑体。"""
+    if font_family and font_family in _FONT_NAME_MAP:
+        f = _FONT_NAME_MAP[font_family]
+        if f.exists():
+            return f
+    for fb in _FONT_FALLBACKS:
+        if fb.exists():
+            return fb
+    return _FONT_SIMHEI
+
+
+def _parse_overlay_pos(val: str, dim: str) -> str:
+    """解析位置值：纯数字小数(0~1)视为比例 w*val/h*val，否则视为像素或表达式。"""
+    if val is None:
+        return "0"
+    s = str(val).strip()
+    if not s:
+        return "0"
+    try:
+        f = float(s)
+        if 0.0 <= f <= 1.0:
+            return f"{dim}*{f}"
+        return str(int(f))
+    except ValueError:
+        # 已是表达式（如 w-text_w），原样返回
+        return s
+
+
+# 位置预设 → ffmpeg 表达式（text_w/text_h 是 drawtext 变量，overlay_w/overlay_h 是 overlay 变量）
+_PRESET_EXPRS_TEXT = {
+    "左上": ("30", "30"),
+    "中上": ("w/2-text_w/2", "30"),
+    "右上": ("w-text_w-30", "30"),
+    "左中": ("30", "h/2-text_h/2"),
+    "居中": ("w/2-text_w/2", "h/2-text_h/2"),
+    "右中": ("w-text_w-30", "h/2-text_h/2"),
+    "左下": ("30", "h-text_h-30"),
+    "中下": ("w/2-text_w/2", "h-text_h-30"),
+    "右下": ("w-text_w-30", "h-text_h-30"),
+}
+_PRESET_EXPRS_STICKER = {
+    "左上": ("30", "30"),
+    "中上": ("W/2-w/2", "30"),
+    "右上": ("W-w-30", "30"),
+    "左中": ("30", "H/2-h/2"),
+    "居中": ("W/2-w/2", "H/2-h/2"),
+    "右中": ("W-w-30", "H/2-h/2"),
+    "左下": ("30", "H-h-30"),
+    "中下": ("W/2-w/2", "H-h-30"),
+    "右下": ("W-w-30", "H-h-30"),
+}
+
+
+def _preset_with_offset(
+    preset: str | None,
+    x_offset: str | None,
+    y_offset: str | None,
+    is_sticker: bool = False,
+) -> tuple[str, str]:
+    """位置预设 + 偏移量 → ffmpeg x/y 表达式。
+
+    preset 选预设（左上/居中/右下等），x_offset/y_offset 是在该基础上的像素偏移。
+    偏移为正值时往右/下，负值往左/上。
+    """
+    table = _PRESET_EXPRS_STICKER if is_sticker else _PRESET_EXPRS_TEXT
+    px, py = table.get((preset or "").strip(), ("30", "30"))
+
+    def _add_offset(base: str, offset: str | None) -> str:
+        s = str(offset or "").strip()
+        if not s:
+            return base
+        try:
+            n = int(float(s))
+        except ValueError:
+            return base
+        if n == 0:
+            return base
+        sign = "+" if n > 0 else "-"
+        return f"{base}{sign}{abs(n)}"
+
+    return _add_offset(px, x_offset), _add_offset(py, y_offset)
+
+
+def _build_text_overlay_filters(
+    output_dir: Path,
+    stem: str,
+    text_overlays: list[dict] | None,
+) -> tuple[str, list[Path]]:
+    """构造用户文字叠加 drawtext 滤镜链。返回 (vf片段, 临时textfile列表)。
+
+    text_overlays 每项: {text, font_size, x, y, font_family, color, enabled}
+    """
+    if not text_overlays:
+        return "", []
+    output_dir.mkdir(parents=True, exist_ok=True)
+    parts: list[str] = []
+    cleanup: list[Path] = []
+    for idx, ov in enumerate(text_overlays):
+        if not ov.get("enabled", True):
+            continue
+        text = (ov.get("text") or "").strip()
+        if not text:
+            continue
+        font = _resolve_font_path(ov.get("font_family"))
+        font_e = _ffmpeg_escape_path(font)
+        # 用 textfile 避免中文/特殊字符转义
+        tf = output_dir / f"_txt_{stem}_{idx}.txt"
+        tf.write_text(text, encoding="utf-8")
+        cleanup.append(tf)
+        tf_e = _ffmpeg_escape_path(tf)
+        size = int(ov.get("font_size") or 0)
+        size_expr = f"{size}" if size > 0 else "h/26"
+        color = (ov.get("color") or "white").strip() or "white"
+        # 颜色统一小写，#RRGGBB 原样
+        if not color.startswith("#"):
+            color = color.lower()
+        x_expr, y_expr = _preset_with_offset(ov.get("preset"), ov.get("x"), ov.get("y"))
+        parts.append(
+            f"drawtext=fontfile='{font_e}':textfile='{tf_e}':"
+            f"fontsize={size_expr}:fontcolor={color}:"
+            f"bordercolor=black@0.8:borderw=2:shadowcolor=black@0.6:shadowx=1:shadowy=1:"
+            f"x={x_expr}:y={y_expr}"
+        )
+    return ",".join(parts), cleanup
+
+
+def _build_sticker_inputs_and_filters(
+    image_stickers: list[dict] | None,
+) -> tuple[list[Path], str]:
+    """构造贴纸 overlay 滤镜链。返回 (贴纸文件路径列表, vf片段)。
+
+    image_stickers 每项: {folder, size, x, y, enabled}
+    每个贴纸从 folder 取第一张图（轮询由调用方决定 idx，这里简化取首图）。
+    贴纸作为额外输入 -i，用 overlay 叠加。
+    """
+    if not image_stickers:
+        return [], ""
+    img_exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+    sticker_files: list[Path] = []
+    parts: list[str] = []
+    input_idx = 1  # 0 是主视频，贴纸从 1 开始
+    for ov in image_stickers:
+        if not ov.get("enabled", True):
+            continue
+        folder = ov.get("folder") or ""
+        if not folder:
+            continue
+        fdir = Path(folder)
+        if not fdir.is_dir():
+            continue
+        imgs = sorted([p for p in fdir.iterdir() if p.suffix.lower() in img_exts and p.is_file()])
+        if not imgs:
+            continue
+        sticker = imgs[0]
+        sticker_files.append(sticker)
+        size = int(ov.get("size") or 0)
+        # scale 缩放，保持比例；size=0 不缩放
+        if size > 0:
+            scale_part = f"[{input_idx}:v]scale={size}:-1[s{input_idx}]"
+            overlay_input = f"[s{input_idx}]"
+        else:
+            scale_part = f"[{input_idx}:v]null[s{input_idx}]"
+            overlay_input = f"[s{input_idx}]"
+        x_expr, y_expr = _preset_with_offset(ov.get("preset"), ov.get("x"), ov.get("y"), is_sticker=True)
+        # 第一个贴纸 overlay 到主视频 [0:v]，后续 overlay 到前一个结果
+        base = "[0:v]" if not parts else "[vt]"
+        parts.append(f"{scale_part};{base}{overlay_input}overlay={x_expr}:{y_expr}[vt]")
+        input_idx += 1
+    if not parts:
+        return [], ""
+    # 最后一个 [vt] 作为输出，filter_complex 串联
+    return sticker_files, ";".join(parts)
+
+
+def _build_drama_overlay_filters(
+    output_dir: Path,
+    stem: str,
+    drama_name: str,
+    font_path: Path | str | None = None,
+) -> tuple[str, list[Path]]:
+    """
+    构造 drawtext 滤镜链，烧入底部 《剧名》+"热播短剧 纯属虚构 请勿模仿"。
+    返回 (-vf 表达式, 需在渲染后清理的临时 textfile 路径列表)。
+
+    布局（基于 9:16 竖屏样片，参考案例图字号比例）：
+    - 剧名《》：白色 + 黑边/阴影，y ≈ 84% 高度，字号 = h/26（不再过大）
+    - 提示语：白色 + 黑边，y ≈ 90% 高度，字号 = h/44（更小，类似案例图比例）
+    """
+    if not drama_name:
+        return "", []
+
+    title_text = f"《{drama_name}》"
+    warn_text = _OVERLAY_WARNING_TEXT
+
+    # 用 textfile 而不是 text，避免中文/特殊字符（《》）转义问题
+    output_dir.mkdir(parents=True, exist_ok=True)
+    warn_file = output_dir / f"_overlay_warn_{stem}.txt"
+    title_file = output_dir / f"_overlay_title_{stem}.txt"
+    warn_file.write_text(warn_text, encoding="utf-8")
+    title_file.write_text(title_text, encoding="utf-8")
+
+    # 字体选择
+    font = Path(font_path) if font_path else _pick_drama_font(drama_name=drama_name)
+    if not font.exists():
+        font = _FONT_SIMHEI if _FONT_SIMHEI.exists() else _FONT_YAHEI_BOLD
+    # 提示语统一用雅黑粗体（识别度高），剧名用 font 选定值
+    warn_font = _FONT_YAHEI_BOLD if _FONT_YAHEI_BOLD.exists() else font
+
+    font_e = _ffmpeg_escape_path(font)
+    warn_font_e = _ffmpeg_escape_path(warn_font)
+    warn_file_e = _ffmpeg_escape_path(warn_file)
+    title_file_e = _ffmpeg_escape_path(title_file)
+
+    # drawtext 滤镜：先画剧名（中等字号，上方），再画提示语（小字号，下方）
+    # 两行均位于视频底部约 84% / 90% 高度
+    vf = (
+        f"drawtext=fontfile='{font_e}':textfile='{title_file_e}':"
+        f"fontsize=h/26:fontcolor=white:bordercolor=black@0.9:borderw=3:"
+        f"shadowcolor=black@0.6:shadowx=2:shadowy=2:"
+        f"x=(w-text_w)/2:y=h*0.84,"
+        f"drawtext=fontfile='{warn_font_e}':textfile='{warn_file_e}':"
+        f"fontsize=h/44:fontcolor=white:bordercolor=black@0.85:borderw=2:"
+        f"x=(w-text_w)/2:y=h*0.90"
+    )
+    return vf, [warn_file, title_file]
+
+
+async def render_clip(
+    video_path: Path,
+    output_path: Path,
+    start_sec: float,
+    end_sec: float,
+    overlay_drama_name: str | None = None,
+    overlay_font_path: Path | str | None = None,
+    text_overlays: list[dict] | None = None,
+    image_stickers: list[dict] | None = None,
+    convert_to_portrait: bool = False,
+    blur_strength: int = 10,
+) -> None:
+    """
+    渲染视频片段（从 start 到 end）。
+
+    注意：不使用 `-ss` + `-c copy` 的流拷贝方式。输入级 seek 配合流拷贝时，
+    视频会跳到 start 之前最近的关键帧、而音频精确到 start，导致音画内容错位
+    （画面比声音"早"一个 GOP，容器时间戳看不出但播放可感知）。
+    这里用「快速输入 seek + 重编码」：先跳到 start 前的关键帧快速定位，
+    再解码丢弃到 start 精确帧并重编码，音视频同步从 start 开始。
+
+    text_overlays / image_stickers：用户自定义文字叠加 / 图片贴纸（可选）。
+    convert_to_portrait：横屏转竖屏（720×1280，虚化背景），在叠加文字/贴纸前执行。
+    blur_strength：虚化层度 0~30，默认10。
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    duration = max(end_sec - start_sec, 0.5)
+
+    cleanup_paths: list[Path] = []
+    # 构造滤镜链：最小分辨率保障 + 横屏转竖屏 + 剧名叠加 + 用户文字 + 贴纸
+    vf_parts: list[str] = []          # 简单 -vf 滤镜（drawtext 类，无额外输入）
+    filter_complex: str | None = None # 复杂滤镜（贴纸需额外输入）
+    sticker_files: list[Path] = []
+    extra_inputs: list[str] = []
+
+    # 0a. 最小分辨率保障：探测输入视频分辨率，宽不足则放大
+    try:
+        src_meta = await probe_video(video_path)
+        src_w = src_meta.width if src_meta else 0
+        src_h = src_meta.height if src_meta else 0
+    except Exception:
+        src_w, src_h = 0, 0
+    if src_w > 0 and src_h > 0:
+        is_portrait_src = src_h > src_w
+        if convert_to_portrait:
+            # 横屏转竖屏：确保至少 720×1280
+            if src_w < 720 or src_h < 1280:
+                target_w, target_h = 720, 1280
+                vf_parts.append(f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
+                logger.info("min_resolution_upscale", src=f"{src_w}x{src_h}", target=f"{target_w}x{target_h}", mode="portrait")
+        elif is_portrait_src:
+            # 竖屏：宽<720 则放大到 720×1280
+            if src_w < 720:
+                target_w, target_h = 720, 1280
+                vf_parts.append(f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
+                logger.info("min_resolution_upscale", src=f"{src_w}x{src_h}", target=f"{target_w}x{target_h}", mode="portrait")
+        else:
+            # 横屏：宽<1280 则放大到 1280×720
+            if src_w < 1280:
+                target_w, target_h = 1280, 720
+                vf_parts.append(f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
+                logger.info("min_resolution_upscale", src=f"{src_w}x{src_h}", target=f"{target_w}x{target_h}", mode="landscape")
+
+    # 0b. 横屏转竖屏（虚化背景）：split → bg放大模糊 + fg等比缩小 → overlay 居中
+    #    输出固定 720×1280 竖屏，后续 drawtext/overlay 都基于此分辨率
+    if convert_to_portrait:
+        blur_r = max(0, min(int(blur_strength), 30))
+        # 横屏转竖屏滤镜（作为滤镜链第一步，后续 drawtext 接在其后）
+        portrait_vf = (
+            f"split=2[bg][fg];"
+            f"[bg]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,"
+            f"boxblur={blur_r}:{blur_r}[bgb];"
+            f"[fg]scale=720:1280:force_original_aspect_ratio=decrease[fgs];"
+            f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2"
+        )
+        vf_parts.append(portrait_vf)
+        logger.info("convert_to_portrait_applied", blur=blur_r)
+
+    # 1. 剧名叠加（drawtext，无额外输入）
+    if overlay_drama_name:
+        try:
+            vf, cp = _build_drama_overlay_filters(
+                output_dir=output_path.parent,
+                stem=output_path.stem,
+                drama_name=overlay_drama_name,
+                font_path=overlay_font_path,
+            )
+            if vf:
+                vf_parts.append(vf)
+                cleanup_paths.extend(cp)
+        except Exception as exc:
+            logger.warning("drawtext_overlay_skipped", error=str(exc))
+
+    # 2. 用户文字叠加（drawtext，无额外输入）
+    if text_overlays:
+        try:
+            vf, cp = _build_text_overlay_filters(
+                output_dir=output_path.parent,
+                stem=output_path.stem,
+                text_overlays=text_overlays,
+            )
+            if vf:
+                vf_parts.append(vf)
+                cleanup_paths.extend(cp)
+        except Exception as exc:
+            logger.warning("text_overlay_skipped", error=str(exc))
+
+    # 3. 图片贴纸（overlay，需额外输入 -i，用 filter_complex）
+    if image_stickers:
+        try:
+            sticker_files, sticker_fc = _build_sticker_inputs_and_filters(image_stickers)
+            if sticker_files and sticker_fc:
+                # 贴纸 overlay 用 filter_complex，与 drawtext 的 -vf 不能同时用，
+                # 把 drawtext 滤镜并入 filter_complex 的 [0:v] 处理链
+                drawtext_chain = ",".join(vf_parts) if vf_parts else "null"
+                # 主视频先过 drawtext，再依次 overlay 贴纸
+                # sticker_fc 形如 "[1:v]scale=..[s1];[0:v]...overlay..[vt];..."
+                # 需把第一个 [0:v] 替换为带 drawtext 的 [0v2]
+                fc = f"[0:v]{drawtext_chain}[0v2];" + sticker_fc.replace("[0:v]", "[0v2]", 1)
+                # 末尾 [vt] 输出
+                filter_complex = fc
+                extra_inputs = [str(s) for s in sticker_files]
+                vf_parts = []  # 已并入 filter_complex
+        except Exception as exc:
+            logger.warning("sticker_overlay_skipped", error=str(exc))
+
+    cmd = [_ffmpeg_cmd(), "-y", "-ss", f"{start_sec:.3f}", "-i", str(video_path), "-t", f"{duration:.3f}"]
+    # 贴纸额外输入
+    for ei in extra_inputs:
+        cmd += ["-i", ei]
+    # 滤镜
+    if filter_complex:
+        cmd += ["-filter_complex", filter_complex, "-map", "[vt]", "-map", "0:a?"]
+    elif vf_parts:
+        cmd += ["-vf", ",".join(vf_parts)]
+
+    cmd += [
+        *encode_args(),
+        "-c:a", "aac",
+        "-af", "aresample=async=1:first_pts=0",
+        "-t", f"{duration:.3f}",  # 再次限制输出时长（贴纸额外输入会使 -t 对第一输入失效）
+        "-avoid_negative_ts", "make_zero",
+        "-fflags", "+genpts",
+        "-movflags", "+faststart",
+        str(output_path),
+    ]
+
+    # 快速输入 seek + 重编码（精确且音画同步）
+    code, _, stderr = await run_cmd(cmd)
+    # 渲染完成后清理临时 textfile
+    for p in cleanup_paths:
+        try:
+            p.unlink(missing_ok=True)
+        except Exception:
+            pass
+    if code != 0 or not output_path.exists() or output_path.stat().st_size == 0:
+        raise RuntimeError(f"ffmpeg render failed: {stderr[:300]}")
+
+
+async def _scale_to_resolution(
+    src: Path,
+    dst: Path,
+    width: int,
+    height: int,
+) -> None:
+    """把视频缩放/填充对齐到指定分辨率（保持比例，黑边填充），重编码。"""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    vf = (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
+    )
+    cmd = [
+        _ffmpeg_cmd(), "-y", "-i", str(src),
+        "-vf", vf,
+        *encode_args(),
+        "-c:a", "aac",
+        "-r", "30",
+        str(dst),
+    ]
+    code, _, stderr = await run_cmd(cmd)
+    if code != 0 or not dst.exists():
+        raise RuntimeError(f"scale intro/outro failed: {stderr[:300]}")
+
+
+async def concat_intro_outro(
+    main_path: Path,
+    output_path: Path,
+    intro_path: Path | None = None,
+    outro_path: Path | None = None,
+    width: int = 720,
+    height: int = 1280,
+) -> None:
+    """在主视频前后拼接片头/片尾（分辨率对齐到主视频）。
+
+    片头/片尾先 _scale_to_resolution 对齐分辨率，再用 concat demuxer 拼接。
+    intro/outro 为 None 则跳过。无片头片尾则直接复制主视频到输出。
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    parts: list[Path] = []
+    cleanup: list[Path] = []
+    try:
+        if intro_path:
+            intro_scaled = output_path.parent / f"_intro_{output_path.stem}.mp4"
+            await _scale_to_resolution(intro_path, intro_scaled, width, height)
+            parts.append(intro_scaled)
+            cleanup.append(intro_scaled)
+        parts.append(main_path)
+        if outro_path:
+            outro_scaled = output_path.parent / f"_outro_{output_path.stem}.mp4"
+            await _scale_to_resolution(outro_path, outro_scaled, width, height)
+            parts.append(outro_scaled)
+            cleanup.append(outro_scaled)
+
+        if len(parts) == 1:
+            # 无片头片尾，直接复制
+            import shutil
+            shutil.copy2(str(main_path), str(output_path))
+            return
+        await _concat_demuxer(parts, output_path)
+    finally:
+        for p in cleanup:
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+# ============================================================
+# 高光视频拼接与过渡特效
+# ============================================================
+
+async def render_clip_with_fade(
+    video_path: Path,
+    output_path: Path,
+    start_sec: float,
+    end_sec: float,
+    fade_in_sec: float = 0.0,
+    fade_out_sec: float = 0.0,
+) -> None:
+    """
+    渲染视频片段，支持淡入淡出。
+    end_sec=float('inf') 表示取到文件末尾。
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if end_sec == float("inf"):
+        meta = await probe_video(video_path)
+        end_sec = meta.duration_sec
+
+    duration = max(end_sec - start_sec, 0.5)
+
+    video_filters = []
+    audio_filters = []
+
+    if fade_in_sec > 0:
+        video_filters.append(f"fade=t=in:st=0:d={fade_in_sec:.2f}")
+        audio_filters.append(f"afade=t=in:st=0:d={fade_in_sec:.2f}")
+    if fade_out_sec > 0:
+        fade_out_start = max(duration - fade_out_sec, 0)
+        video_filters.append(f"fade=t=out:st={fade_out_start:.2f}:d={fade_out_sec:.2f}")
+        audio_filters.append(f"afade=t=out:st={fade_out_start:.2f}:d={fade_out_sec:.2f}")
+
+    vf_arg = ",".join(video_filters) if video_filters else None
+    af_arg = ",".join(audio_filters) if audio_filters else None
+
+    args = [
+        _ffmpeg_cmd(),
+        "-y",
+        "-ss", f"{start_sec:.3f}",
+        "-i", str(video_path),
+        "-t", f"{duration:.3f}",
+    ]
+
+    if vf_arg or af_arg:
+        if vf_arg:
+            args.extend(["-vf", vf_arg])
+        if af_arg:
+            args.extend(["-af", af_arg])
+        args.extend([
+            *encode_args(),
+            "-c:a", "aac",
+            "-movflags", "+faststart",
+        ])
+    else:
+        args.extend(["-c", "copy"])
+
+    args.append(str(output_path))
+
+    code, _, stderr = await run_cmd(args)
+    if code != 0 or not output_path.exists():
+        await render_clip(video_path, output_path, start_sec, end_sec)
+
+
+async def concat_clips(
+    clip_paths: list[Path],
+    output_path: Path,
+    transition_sec: float = 0.5,
+) -> None:
+    """
+    将多个视频片段拼接为一个连贯长视频。
+    若 transition_sec > 0，则在片段间添加淡入淡出过渡。
+    """
+    if not clip_paths:
+        raise ValueError("No clips to concatenate")
+
+    if len(clip_paths) == 1:
+        import shutil
+        shutil.copy2(str(clip_paths[0]), str(output_path))
+        return
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if transition_sec > 0:
+        await _concat_with_individual_fades(clip_paths, output_path, transition_sec)
+    else:
+        await _concat_demuxer(clip_paths, output_path)
+
+
+async def _concat_demuxer(
+    clip_paths: list[Path],
+    output_path: Path,
+) -> None:
+    """使用 FFmpeg concat demuxer 拼接（要求片段编码一致）。"""
+    list_path = output_path.parent / "_concat_list.txt"
+    try:
+        lines = []
+        for p in clip_paths:
+            safe_path = str(p).replace("\\", "/")
+            lines.append(f"file '{safe_path}'")
+        list_path.write_text("\n".join(lines), encoding="utf-8")
+
+        # 先尝试流拷贝（快速）
+        code, _, stderr = await run_cmd([
+            _ffmpeg_cmd(),
+            "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(list_path),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(output_path),
+        ])
+        if code != 0 or not output_path.exists():
+            # 回退到重新编码；aresample 修正各段首帧 PTS 差异导致的音画漂移
+            code, _, stderr = await run_cmd([
+                _ffmpeg_cmd(),
+                "-y",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", str(list_path),
+                *encode_args(),
+                "-c:a", "aac",
+                "-af", "aresample=async=1:first_pts=0",
+                "-movflags", "+faststart",
+                str(output_path),
+            ])
+            if code != 0 or not output_path.exists():
+                raise RuntimeError(f"ffmpeg concat failed: {stderr[:300]}")
+    finally:
+        if list_path.exists():
+            list_path.unlink()
+
+
+async def _concat_with_individual_fades(
+    clip_paths: list[Path],
+    output_path: Path,
+    transition_sec: float,
+) -> None:
+    """为每个片段添加首尾淡入淡出，然后拼接。"""
+    faded_paths: list[Path] = []
+    fade_dir = output_path.parent / "_faded_tmp"
+    fade_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        for idx, clip_path in enumerate(clip_paths):
+            faded_path = fade_dir / f"faded_{idx:03d}.mp4"
+
+            # 第一段只淡出，最后一段只淡入，中间段淡入+淡出
+            fade_in = transition_sec if idx > 0 else 0.0
+            fade_out = transition_sec if idx < len(clip_paths) - 1 else 0.0
+
+            await render_clip_with_fade(
+                clip_path, faded_path,
+                0.0,
+                float("inf"),
+                fade_in_sec=fade_in,
+                fade_out_sec=fade_out,
+            )
+            faded_paths.append(faded_path)
+
+        # 拼接带淡入淡出的片段
+        await _concat_demuxer(faded_paths, output_path)
+    finally:
+        for p in faded_paths:
+            if p.exists():
+                p.unlink()
+        try:
+            fade_dir.rmdir()
+        except OSError:
+            pass
+
+
+# ============================================================
+# v2.0 多时长切片渲染
+# ============================================================
+
+async def render_clip_with_duration(
+    video_path: Path,
+    output_path: Path,
+    start_sec: float,
+    end_sec: float,
+    target_duration_sec: float,
+) -> tuple[float, float]:
+    """
+    渲染指定目标时长的片段。
+
+    策略：从 start_sec 开始，截取 target_duration_sec 秒。
+    若原片段不够长，取到视频末尾。
+    返回 (actual_start, actual_end)。
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    actual_duration = min(target_duration_sec, end_sec - start_sec)
+    actual_start = start_sec
+    actual_end = actual_start + actual_duration
+
+    if actual_duration < 0.5:
+        # 片段太短，直接用原始起止时间
+        actual_start = start_sec
+        actual_end = end_sec
+        actual_duration = actual_end - actual_start
+
+    # 尝试流拷贝（快速）
+    code, _, stderr = await run_cmd([
+        _ffmpeg_cmd(),
+        "-y",
+        "-ss", f"{actual_start:.3f}",
+        "-i", str(video_path),
+        "-t", f"{actual_duration:.3f}",
+        "-c", "copy",
+        str(output_path),
+    ])
+    if code == 0 and output_path.exists() and output_path.stat().st_size > 0:
+        return (actual_start, actual_end)
+
+    # 回退到重新编码
+    code, _, stderr = await run_cmd([
+        _ffmpeg_cmd(),
+        "-y",
+        "-ss", f"{actual_start:.3f}",
+        "-i", str(video_path),
+        "-t", f"{actual_duration:.3f}",
+        *encode_args(),
+        "-c:a", "aac",
+        "-movflags", "+faststart",
+        str(output_path),
+    ])
+    if code != 0 or not output_path.exists():
+        raise RuntimeError(f"ffmpeg render_with_duration failed: {stderr[:300]}")
+
+    return (actual_start, actual_end)
+
+
+# ============================================================
+# v3.0 智能拼接（多集合并 + 去重 + 去定格）
+# ============================================================
+
+async def _extract_pcm_audio(video_path: Path, start_sec: float, duration_sec: float, output_pcm: Path) -> None:
+    """从视频中提取一段 PCM 原始音频（16kHz 单声道 s16le）。"""
+    output_pcm.parent.mkdir(parents=True, exist_ok=True)
+    code, _, stderr = await run_cmd([
+        _ffmpeg_cmd(),
+        "-y",
+        "-ss", f"{start_sec:.3f}",
+        "-i", str(video_path),
+        "-t", f"{duration_sec:.3f}",
+        "-vn",
+        "-ac", "1",
+        "-ar", "16000",
+        "-f", "s16le",
+        str(output_pcm),
+    ])
+    if code != 0:
+        raise RuntimeError(f"ffmpeg PCM extract failed: {stderr[:300]}")
+
+
+async def _detect_audio_overlap(ep_prev: Path, ep_next: Path, buffer_sec: float = 10.0) -> float:
+    """
+    检测相邻两集之间的音频重叠（片尾重复）。
+    返回重叠的秒数（即 ep_next 开头需要裁剪的量）。0.0 表示无重叠。
+    """
+    import tempfile
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ai_clipper_overlap_"))
+    try:
+        prev_pcm = tmp_dir / "prev_tail.pcm"
+        next_pcm = tmp_dir / "next_head.pcm"
+
+        # 提取前集末尾 buffer_sec 秒
+        prev_meta = await probe_video(ep_prev)
+        prev_start = max(0.0, prev_meta.duration_sec - buffer_sec)
+        await _extract_pcm_audio(ep_prev, prev_start, buffer_sec, prev_pcm)
+
+        # 提取后集开头 buffer_sec 秒
+        await _extract_pcm_audio(ep_next, 0.0, buffer_sec, next_pcm)
+
+        # 使用 numpy 互相关检测重叠
+        try:
+            import numpy as np
+
+            prev_data = np.frombuffer(prev_pcm.read_bytes(), dtype=np.int16).astype(np.float32)
+            next_data = np.frombuffer(next_pcm.read_bytes(), dtype=np.int16).astype(np.float32)
+
+            if len(prev_data) < 16000 or len(next_data) < 16000:
+                return 0.0  # 数据太短，无法判断
+
+            # 归一化
+            prev_data = prev_data / (np.max(np.abs(prev_data)) + 1e-8)
+            next_data = next_data / (np.max(np.abs(next_data)) + 1e-8)
+
+            # 在前集尾部取最后 5 秒作为模板
+            template_len = min(int(5.0 * 16000), len(prev_data))
+            template = prev_data[-template_len:]
+
+            # 在后集开头做互相关
+            corr_len = min(int(buffer_sec * 16000), len(next_data))
+            search_region = next_data[:corr_len]
+
+            correlation = np.correlate(search_region, template, mode="valid")
+            if len(correlation) == 0:
+                return 0.0
+
+            max_corr = np.max(np.abs(correlation))
+            # 自相关归一化：模板与自身的能量
+            template_energy = np.sum(template ** 2)
+            if template_energy < 1e-8:
+                return 0.0
+            normalized_corr = max_corr / np.sqrt(template_energy * np.sum(search_region[:len(template)] ** 2) + 1e-8)
+
+            if normalized_corr > 0.7:
+                # 找到峰值位置
+                peak_idx = np.argmax(np.abs(correlation))
+                # peak_idx 对应后集中模板开始的位置
+                # 重叠时间 = (template_len - peak_idx) / sample_rate
+                # 但更合理的理解：后集从 peak_idx 开始与前集末尾 template_len 匹配
+                # 重叠 = template_len / sample_rate 如果 peak_idx=0（完全匹配）
+                overlap_samples = template_len - peak_idx
+                overlap_sec = max(0.0, overlap_samples / 16000.0)
+                # 只返回合理的重叠范围（1-15秒）
+                if 1.0 <= overlap_sec <= 15.0:
+                    return overlap_sec
+
+        except ImportError:
+            logger.warning("numpy not available, skipping audio overlap detection")
+            return 0.0
+
+    finally:
+        import shutil
+        shutil.rmtree(str(tmp_dir), ignore_errors=True)
+
+    return 0.0
+
+
+async def _detect_freeze_at_end(ep_path: Path, tail_sec: float = 5.0) -> float:
+    """
+    检测视频末尾的定格画面（慢放/静止）。
+    返回定格的秒数。0.0 表示无定格。
+    """
+    import tempfile
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ai_clipper_freeze_"))
+    try:
+        meta = await probe_video(ep_path)
+        if meta.duration_sec < tail_sec + 1.0:
+            return 0.0
+
+        # 提取末尾 tail_sec 秒的帧（1fps）
+        start_sec = meta.duration_sec - tail_sec
+        code, _, stderr = await run_cmd([
+            _ffmpeg_cmd(),
+            "-y",
+            "-ss", f"{start_sec:.3f}",
+            "-i", str(ep_path),
+            "-vframes", str(int(tail_sec) + 1),
+            "-vf", "fps=1",
+            str(tmp_dir / "frame_%03d.png"),
+        ])
+        if code != 0:
+            return 0.0
+
+        # 读取帧图像并计算相邻帧 MSE
+        try:
+            import numpy as np
+            from PIL import Image
+
+            frames = sorted(tmp_dir.glob("frame_*.png"))
+            if len(frames) < 3:
+                return 0.0
+
+            mse_values = []
+            prev_arr = None
+            for frame_path in frames:
+                img = Image.open(frame_path).convert("L").resize((160, 90))  # 缩小加速
+                arr = np.array(img, dtype=np.float32)
+                if prev_arr is not None:
+                    mse = np.mean((arr - prev_arr) ** 2)
+                    mse_values.append(mse)
+                prev_arr = arr
+
+            # 从末尾向前找连续低 MSE 的帧
+            freeze_threshold = 5.0
+            freeze_count = 0
+            for mse in reversed(mse_values):
+                if mse < freeze_threshold:
+                    freeze_count += 1
+                else:
+                    break
+
+            # 至少 3 帧连续定格才认为是定格画面
+            if freeze_count >= 3:
+                freeze_sec = freeze_count * 1.0  # 1fps，每帧1秒
+                return min(freeze_sec, tail_sec)
+
+        except ImportError:
+            # 无 PIL/numpy，跳过检测
+            return 0.0
+
+    finally:
+        import shutil
+        shutil.rmtree(str(tmp_dir), ignore_errors=True)
+
+    return 0.0
+
+
+async def smart_concat(
+    episode_paths: list[Path],
+    output_path: Path,
+    overlap_buffer_sec: float = 10.0,
+) -> list[tuple[float, float, int]]:
+    """
+    智能拼接多集视频：自动去除集间重复和片尾定格。
+    返回 episode_time_map: [(start_sec, end_sec, episode_number), ...]
+    """
+    if not episode_paths:
+        raise ValueError("No episodes to concatenate")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if len(episode_paths) == 1:
+        import shutil
+        shutil.copy2(str(episode_paths[0]), str(output_path))
+        meta = await probe_video(episode_paths[0])
+        return [(0.0, meta.duration_sec, 1)]
+
+    # Step 1: 探测每集时长
+    durations = []
+    for p in episode_paths:
+        meta = await probe_video(p)
+        durations.append(meta.duration_sec)
+
+    # Step 2: 检测重叠和定格
+    trim_starts = [0.0] * len(episode_paths)   # 每集开头裁剪秒数
+    trim_ends = [0.0] * len(episode_paths)      # 每集末尾裁剪秒数
+
+    for i in range(len(episode_paths) - 1):
+        overlap = await _detect_audio_overlap(episode_paths[i], episode_paths[i + 1], overlap_buffer_sec)
+        if overlap > 0:
+            trim_starts[i + 1] = overlap
+            logger.info("smart_concat_overlap", ep=i + 1, ep_next=i + 2, overlap_sec=overlap)
+
+        freeze = await _detect_freeze_at_end(episode_paths[i], tail_sec=5.0)
+        if freeze > 0:
+            trim_ends[i] = freeze
+            logger.info("smart_concat_freeze", ep=i + 1, freeze_sec=freeze)
+
+    # Step 3: 裁剪每集并拼接
+    import tempfile
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ai_clipper_concat_"))
+    try:
+        trimmed_paths: list[Path] = []
+        for i, ep_path in enumerate(episode_paths):
+            trimmed = tmp_dir / f"trimmed_{i:03d}.mp4"
+            ts = trim_starts[i]
+            te = trim_ends[i]
+            effective_duration = durations[i] - ts - te
+
+            if effective_duration <= 0.5:
+                logger.warning("smart_concat_skip_short", ep=i + 1)
+                continue
+
+            # 优先流拷贝（无裁剪时直接 copy，极快且零内存开销）
+            # 只有需要裁剪重叠/定格（ts>0 或 te>0）时才重编码
+            needs_reencode = ts > 0.1 or te > 0.1
+            if not needs_reencode:
+                # 无需裁剪，直接流拷贝（秒级完成，不占编码内存）
+                code, _, stderr = await run_cmd([
+                    _ffmpeg_cmd(),
+                    "-y",
+                    "-i", str(ep_path),
+                    "-c", "copy",
+                    "-movflags", "+faststart",
+                    str(trimmed),
+                ])
+            else:
+                # 需要裁剪，重编码（用 encode_args GPU 加速）
+                code, _, stderr = await run_cmd([
+                    _ffmpeg_cmd(),
+                    "-y",
+                    "-ss", f"{ts:.3f}",
+                    "-i", str(ep_path),
+                    "-t", f"{effective_duration:.3f}",
+                    *encode_args(),
+                    "-c:a", "aac",
+                    "-movflags", "+faststart",
+                    "-avoid_negative_ts", "make_zero",
+                    str(trimmed),
+                ])
+            if code != 0:
+                # 回退：尝试流拷贝
+                code, _, stderr = await run_cmd([
+                    _ffmpeg_cmd(),
+                    "-y",
+                    "-ss", f"{ts:.3f}",
+                    "-i", str(ep_path),
+                    "-t", f"{effective_duration:.3f}",
+                    "-c", "copy",
+                    "-avoid_negative_ts", "make_zero",
+                    str(trimmed),
+                ])
+            if code != 0 or not trimmed.exists():
+                logger.warning("smart_concat_trim_failed", ep=i + 1, error=stderr[:200])
+                continue
+
+            trimmed_paths.append(trimmed)
+
+        if not trimmed_paths:
+            raise RuntimeError("All episodes failed to trim, cannot concatenate")
+
+        # 拼接裁剪后的视频
+        await _concat_demuxer(trimmed_paths, output_path)
+
+    finally:
+        import shutil
+        shutil.rmtree(str(tmp_dir), ignore_errors=True)
+
+    # Step 4: 构建 episode_time_map
+    episode_time_map: list[tuple[float, float, int]] = []
+    current_offset = 0.0
+    for i, ep_path in enumerate(episode_paths):
+        ts = trim_starts[i]
+        te = trim_ends[i]
+        effective_duration = durations[i] - ts - te
+        if effective_duration <= 0.5:
+            continue
+        ep_start = current_offset
+        ep_end = current_offset + effective_duration
+        episode_time_map.append((ep_start, ep_end, i + 1))  # 集号从1开始
+        current_offset = ep_end
+
+    logger.info(
+        "smart_concat_done",
+        episodes=len(episode_paths),
+        total_sec=current_offset,
+        map=episode_time_map,
+    )
+    return episode_time_map
+
+
+# ============================================================
+# v3.0 慢放定格结尾渲染
+# ============================================================
+
+async def render_clip_with_slowmo_freeze(
+    video_path: Path,
+    output_path: Path,
+    start_sec: float,
+    end_sec: float,
+    slowmo_sec: float = 1.5,
+    overlay_drama_name: str | None = None,
+    overlay_font_path: Path | str | None = None,
+    text_overlays: list[dict] | None = None,
+    image_stickers: list[dict] | None = None,
+    intro_path: Path | None = None,
+    outro_path: Path | None = None,
+    convert_to_portrait: bool = False,
+    blur_strength: int = 10,
+) -> None:
+    """
+    渲染视频片段，末尾添加定格+光划过效果。
+    策略：
+    1. 正常渲染完整片段（含顶部"热播短剧 纯属虚构 请勿模仿" + 《剧名》叠加 + 用户文字 + 贴纸）
+    2. 截取最后一帧（已含叠加），生成1秒定格画面+光划过特效
+    3. 拼接主体+定格结尾
+    4. 如有片头/片尾，再拼接到前后（分辨率对齐主视频）
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    clip_duration = max(end_sec - start_sec, 0.5)
+
+    # 直接渲染片段（不再做片尾定格，避免 concat 导致音画不同步）
+    temp_base = output_path.parent / f"_temp_base_{output_path.stem}.mp4"
+    try:
+        await render_clip(
+            video_path, temp_base, start_sec, end_sec,
+            overlay_drama_name=overlay_drama_name,
+            overlay_font_path=overlay_font_path,
+            text_overlays=text_overlays,
+            image_stickers=image_stickers,
+            convert_to_portrait=convert_to_portrait,
+            blur_strength=blur_strength,
+        )
+
+        # 如有片头/片尾，拼接到前后；否则直接复制 temp_base 到 output_path
+        has_intro_outro = intro_path is not None or outro_path is not None
+        if has_intro_outro:
+            try:
+                main_meta = await probe_video(temp_base)
+                vid_w = main_meta.width if main_meta else 720
+                vid_h = main_meta.height if main_meta else 1280
+            except Exception:
+                vid_w, vid_h = 720, 1280
+            await concat_intro_outro(
+                temp_base, output_path,
+                intro_path=intro_path, outro_path=outro_path,
+                width=vid_w, height=vid_h,
+            )
+        else:
+            import shutil
+            shutil.copy2(str(temp_base), str(output_path))
+
+        # 验证输出
+        if not output_path.exists() or output_path.stat().st_size == 0:
+            import shutil
+            shutil.copy2(str(temp_base), str(output_path))
+
+    finally:
+        # 清理临时文件
+        try:
+            if temp_base.exists():
+                temp_base.unlink()
+        except OSError:
+            pass
+        except OSError:
+            pass

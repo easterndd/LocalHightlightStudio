@@ -1,0 +1,1223 @@
+"""
+主窗口模块
+"""
+
+import json
+import math
+import os
+import sys
+import webbrowser
+from PyQt6.QtWidgets import (
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QSplitter, QMenuBar, QMenu, QStatusBar,
+    QMessageBox, QFileDialog, QPushButton, QTabWidget,
+    QDialog,
+    QSizePolicy, QFrame, QLabel
+)
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
+from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap
+
+from ui.widgets.drama_folder_widget import DramaFolderWidget
+from ui.widgets.progress_panel import ProgressPanel
+from ui.widgets.log_viewer import LogViewer
+from ui.widgets.config_panel import ConfigPanel
+from ui.dialogs.recalc_timeline_dialog import RecalcTimelineDialog
+from ui.dialogs.watermark_template_dialog import WatermarkTemplateDialog
+from ui.dialogs.api_key_dialog import ApiKeyDialog
+
+from core.config_manager import ConfigManager, PipelineConfig, get_default_config
+from core.api_job_controller import ApiJobController
+from core.pipeline_controller import PipelineController, EnvironmentChecker, normalize_path
+from core.timeline_processor import TimelineProcessor
+from core.api_client import APIClient, is_api_key_dev_skip_enabled
+from ui.styles.theme_manager import ThemeManager
+from ui.design_system import Spacing, FontSize, ControlSize
+
+
+class MainWindow(QMainWindow):
+    """主窗口"""
+
+    def __init__(self, backend_script_path: str, config_path: str = "config.json"):
+        super().__init__()
+        self.backend_script_path = backend_script_path
+        self.config_manager = ConfigManager(config_path)
+        
+        self.project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if getattr(sys, 'frozen', False):
+            self.project_root = os.path.dirname(sys.executable)
+        
+        self.timeline_file = os.path.join(self.project_root, 'data', 'text.txt')
+        self.pipeline_controller = None
+        self.is_processing = False
+        self.is_paused = False
+        self.resume_from_checkpoint = False
+        self._resume_requested_after_thread_exit = False
+        self.current_drama_index = 0
+        self.drama_folders_to_process = []
+        self.current_theme = ThemeManager.LIGHT_SAPPHIRE
+        self._layout_breakpoint = None
+        self._right_min_sizes = [292, 190, 170]
+        self._right_fallback_sizes = [306, 214, 226]
+
+        self.setup_ui()
+        self.load_config()
+        if self.config_manager.credentials_reset:
+            QTimer.singleShot(300, self._show_api_key_reset_notice)
+        self.check_environment()
+
+    def setup_ui(self):
+        """初始化 UI"""
+        version = "1.0.0"
+        version_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'version_info.txt')
+        if os.path.exists(version_file):
+            try:
+                with open(version_file, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        if line.startswith('version='):
+                            version = line.strip().split('=')[1]
+                            break
+            except Exception:
+                pass
+        self.app_version = version
+        self.setWindowTitle(f"高光自动剪辑工具 v{version}")
+        self.setMinimumSize(1360, 820)
+        self.resize(1680, 940)
+
+        central_widget = QWidget()
+        central_widget.setObjectName("appRoot")
+        self.setCentralWidget(central_widget)
+
+        main_layout = QVBoxLayout(central_widget)
+        main_layout.setContentsMargins(*Spacing.PAGE_MARGIN)
+        main_layout.setSpacing(Spacing.SM)
+        self.setup_menu_bar()
+        self.menuBar().hide()
+        main_layout.addWidget(self._build_header(version))
+
+        self.drama_folder_widget = DramaFolderWidget()
+        self.drama_folder_widget.setObjectName("dramaPanel")
+        self.drama_folder_widget.setMinimumSize(410, 400)
+
+        self.config_panel = ConfigPanel()
+        self.config_panel.setMinimumSize(820, 500)
+
+        self.progress_panel = ProgressPanel()
+        self.progress_panel.setObjectName("progressPanel")
+        self.progress_panel.setMinimumSize(560, 68)
+
+        self.log_viewer = LogViewer()
+        self.log_viewer.setMinimumHeight(112)
+
+        config_frame = self._wrap_panel("任务配置", self.config_panel)
+        log_frame = self._wrap_panel("运行日志", self.log_viewer)
+        self._responsive_frames = {
+            "config": config_frame,
+            "log": log_frame,
+        }
+
+        workspace_frame = QFrame()
+        workspace_frame.setObjectName("workspaceFrame")
+        workspace_layout = QVBoxLayout(workspace_frame)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(Spacing.SM)
+
+        top_splitter = QSplitter(Qt.Orientation.Horizontal)
+        top_splitter.setObjectName("contentSplitter")
+        top_splitter.addWidget(self.drama_folder_widget)
+        top_splitter.addWidget(config_frame)
+        top_splitter.setStretchFactor(0, 3)
+        top_splitter.setStretchFactor(1, 7)
+        top_splitter.setChildrenCollapsible(False)
+        top_splitter.setCollapsible(0, False)
+        top_splitter.setCollapsible(1, False)
+        top_splitter.setSizes([460, 1160])
+        top_splitter.splitterMoved.connect(lambda *_: self._guard_splitter(top_splitter, [420, 820], [460, 1160]))
+
+        process_row = QFrame()
+        process_row.setObjectName("processRow")
+        process_layout = QHBoxLayout(process_row)
+        process_layout.setContentsMargins(0, 0, 0, 0)
+        process_layout.setSpacing(Spacing.SM)
+        self.setup_bottom_buttons(process_layout)
+        process_layout.addWidget(self.progress_panel, 1)
+
+        workspace_layout.addWidget(top_splitter, 5)
+        workspace_layout.addWidget(process_row, 0)
+        workspace_layout.addWidget(log_frame, 2)
+
+        self._layout_splitters = {"top": top_splitter}
+        self._layout_default_sizes = {"top": [460, 1160]}
+
+        main_layout.addWidget(workspace_frame, 1)
+
+        status_bar = self.statusBar()
+        status_bar.showMessage("就绪")
+        status_font = QFont("Microsoft YaHei", 9)
+        status_bar.setFont(status_font)
+
+        self.setup_connections()
+        self.setStyleSheet(ThemeManager.get_prototype_light_style())
+        self.log_viewer.update_theme(ThemeManager.LIGHT_SAPPHIRE)
+        self.progress_panel.update_theme(ThemeManager.LIGHT_SAPPHIRE)
+        self.config_panel.update_theme(False)
+        QTimer.singleShot(0, lambda: self._apply_responsive_layout(force=True))
+
+    def _build_header(self, version: str) -> QFrame:
+        """构建原型图顶部栏。"""
+        header = QFrame()
+        header.setObjectName("appHeader")
+        header.setFixedHeight(32)
+
+        layout = QHBoxLayout(header)
+        layout.setContentsMargins(Spacing.MD, 0, Spacing.MD, 0)
+        layout.setSpacing(Spacing.SM)
+
+        logo = QLabel("")
+        logo.setObjectName("appLogo")
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo.setFixedSize(16, 16)
+        layout.addWidget(logo)
+
+        title = QLabel("高光自动剪辑工具")
+        title.setObjectName("appTitle")
+        title_font = QFont("Microsoft YaHei", FontSize.XL, QFont.Weight.Bold)
+        title_font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        title_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.ForceOutline)
+        title.setFont(title_font)
+        
+        layout.addWidget(title)
+
+        layout.addStretch()
+
+        api_btn = QPushButton("配置 API Key")
+        api_btn.setObjectName("titleActionButton")
+        api_btn.setIcon(self._make_header_icon("key"))
+        api_btn.setIconSize(QSize(14, 14))
+        api_btn.setFixedHeight(24)
+        api_btn.setFont(QFont("Microsoft YaHei", FontSize.BUTTON_TEXT))
+        api_btn.clicked.connect(self.on_open_api_key_dialog)
+        layout.addWidget(api_btn)
+
+        settings_btn = QPushButton("设置")
+        settings_btn.setObjectName("titleActionButton")
+        settings_btn.setIcon(self._make_header_icon("settings"))
+        settings_btn.setIconSize(QSize(14, 14))
+        settings_btn.setFixedHeight(24)
+        settings_btn.setFont(QFont("Microsoft YaHei", FontSize.BUTTON_TEXT))
+        settings_menu = QMenu(settings_btn)
+        settings_menu.addAction(self.reset_config_action)
+        settings_menu.addAction(self.watermark_action)
+        settings_btn.clicked.connect(lambda: self._show_header_menu(settings_btn, settings_menu))
+        layout.addWidget(settings_btn)
+
+        help_btn = QPushButton("帮助")
+        help_btn.setObjectName("titleActionButton")
+        help_btn.setIcon(self._make_header_icon("help"))
+        help_btn.setIconSize(QSize(14, 14))
+        help_btn.setFixedHeight(24)
+        help_btn.setFont(QFont("Microsoft YaHei", FontSize.BUTTON_TEXT))
+        help_menu = QMenu(help_btn)
+        help_menu.addAction(self.env_info_action)
+        help_menu.addAction(self.about_action)
+        help_btn.clicked.connect(lambda: self._show_header_menu(help_btn, help_menu))
+        layout.addWidget(help_btn)
+        return header
+
+    def _show_header_menu(self, button: QPushButton, menu: QMenu):
+        menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
+
+    def _make_header_icon(self, name: str) -> QIcon:
+        pixmap = QPixmap(16, 16)
+        pixmap.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor("#2563eb")
+        pen = QPen(color, 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        if name == "key":
+            painter.drawEllipse(QPointF(5.0, 5.0), 2.6, 2.6)
+            painter.drawLine(QPointF(7.0, 7.0), QPointF(12.4, 12.4))
+            painter.drawLine(QPointF(10.0, 10.0), QPointF(12.8, 7.2))
+            painter.drawLine(QPointF(11.8, 11.8), QPointF(13.8, 9.8))
+        elif name == "settings":
+            center = QPointF(8.0, 8.0)
+            painter.drawEllipse(center, 2.7, 2.7)
+            for index in range(8):
+                angle = math.radians(index * 45)
+                inner = QPointF(8.0 + math.cos(angle) * 5.1, 8.0 + math.sin(angle) * 5.1)
+                outer = QPointF(8.0 + math.cos(angle) * 6.4, 8.0 + math.sin(angle) * 6.4)
+                painter.drawLine(inner, outer)
+        elif name == "help":
+            painter.drawEllipse(QRectF(2.5, 2.5, 11.0, 11.0))
+            font = QFont("Segoe UI", 8, QFont.Weight.DemiBold)
+            painter.setFont(font)
+            painter.drawText(QRectF(2.0, 1.4, 12.0, 12.0), Qt.AlignmentFlag.AlignCenter, "?")
+
+        painter.end()
+        return QIcon(pixmap)
+
+    def _wrap_panel(self, title: str, widget: QWidget, action_widget: QWidget = None) -> QFrame:
+        """把功能组件包装成统一的工作台面板。"""
+        panel = QFrame()
+        panel.setObjectName("sectionFrame")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(8, 6, 8, 6)
+        panel_layout.setSpacing(Spacing.SM)
+
+        title_bar = QHBoxLayout()
+        title_bar.setContentsMargins(0, 0, 0, 0)
+        title_bar.setSpacing(Spacing.SM)
+        title_label = QLabel(title)
+        title_label.setObjectName("panelTitle")
+        title_font = QFont("Microsoft YaHei", FontSize.PAGE_TITLE, QFont.Weight.Bold)
+        title_font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        title_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.ForceOutline)
+        title_label.setFont(title_font)
+        title_bar.addWidget(title_label)
+        title_bar.addStretch(1)
+        if action_widget is not None:
+            title_bar.addWidget(action_widget)
+        panel_layout.addLayout(title_bar)
+        panel_layout.addWidget(widget, 1)
+        return panel
+
+    def _build_sidebar(self) -> QFrame:
+        """构建左侧功能导航。"""
+        sidebar = QFrame()
+        sidebar.setObjectName("sideNav")
+        sidebar.setFixedWidth(132)
+
+        layout = QVBoxLayout(sidebar)
+        layout.setContentsMargins(8, 10, 8, 10)
+        layout.setSpacing(8)
+
+        self._nav_buttons = {}
+        self._add_nav_button(layout, "任务列表", "☰", lambda: self._focus_folders())
+        self._add_nav_button(layout, "文件夹", "▣", self.on_select_root)
+        self._add_nav_button(layout, "设置", "⚙", lambda: self._focus_section(self.config_panel, "设置"))
+        self._add_nav_button(layout, "日志", "≡", lambda: self._focus_logs())
+        layout.addStretch()
+        self._add_nav_button(layout, "帮助", "?", self.on_about)
+        return sidebar
+
+    def _add_nav_button(self, layout: QVBoxLayout, text: str, icon: str, handler):
+        button = QPushButton(f"{icon}  {text}")
+        button.setObjectName("sideNavButton")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setMinimumHeight(42)
+        button.clicked.connect(handler)
+        layout.addWidget(button)
+        self._nav_buttons[text] = button
+
+    def _set_active_nav(self, active_text: str):
+        if not hasattr(self, "_nav_buttons"):
+            return
+        for text, button in self._nav_buttons.items():
+            button.setProperty("active", text == active_text)
+            button.style().unpolish(button)
+            button.style().polish(button)
+
+    def _focus_section(self, widget: QWidget, active_text: str):
+        widget.setFocus()
+        self._set_active_nav(active_text)
+
+    def _focus_folders(self):
+        self.drama_folder_widget.list_widget.setFocus()
+        self._set_active_nav("任务列表")
+
+    def _focus_logs(self):
+        self.log_viewer.log_text.setFocus()
+        self._set_active_nav("日志")
+
+    def _guard_splitter(self, splitter: QSplitter, minimum_sizes: list[int], fallback_sizes: list[int]):
+        sizes = splitter.sizes()
+        if len(sizes) != len(minimum_sizes):
+            return
+
+        if all(size >= minimum for size, minimum in zip(sizes, minimum_sizes)):
+            return
+
+        total = max(sum(sizes), sum(minimum_sizes))
+        repaired = [max(size, minimum) for size, minimum in zip(sizes, minimum_sizes)]
+        extra = total - sum(repaired)
+        if extra > 0:
+            repaired[-1] += extra
+        elif extra < 0:
+            repaired = fallback_sizes
+
+        splitter.blockSignals(True)
+        splitter.setSizes(repaired)
+        splitter.blockSignals(False)
+        self.statusBar().showMessage("已保留面板最小高度，可通过 查看 > 重置布局 恢复默认", 3000)
+
+    def _apply_responsive_layout(self, force: bool = False):
+        if not hasattr(self, "_layout_splitters"):
+            return
+
+        height = self.height()
+        width = self.width()
+        if height <= 840 or width <= 1360:
+            breakpoint = "compact"
+            right_min = [480, 160, 140]
+            right_sizes = [520, 188, 182]
+            compact_config = True
+        elif height <= 980 or width <= 1600:
+            breakpoint = "medium"
+            right_min = [520, 176, 150]
+            right_sizes = [580, 212, 230]
+            compact_config = True
+        else:
+            breakpoint = "large"
+            right_min = [560, 190, 170]
+            right_sizes = [620, 236, 260]
+            compact_config = True
+
+        if not force and breakpoint == self._layout_breakpoint:
+            return
+
+        self._layout_breakpoint = breakpoint
+        self._right_min_sizes = right_min
+        self._right_fallback_sizes = right_sizes
+        self.config_panel.set_compact_mode(compact_config)
+
+        frames = self._responsive_frames
+        frames["config"].setMinimumHeight(right_min[0])
+        frames["log"].setMinimumHeight(right_min[2])
+
+        self._layout_default_sizes["top"] = [460, 1160]
+        self._layout_splitters["top"].setSizes([460, 1160])
+        self.statusBar().showMessage("布局已按当前窗口尺寸适配", 1800)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._apply_responsive_layout)
+
+    def reset_workspace_layout(self):
+        if not hasattr(self, "_layout_splitters"):
+            return
+
+        for name, splitter in self._layout_splitters.items():
+            splitter.setSizes(self._layout_default_sizes[name])
+        self._apply_responsive_layout(force=True)
+        self.statusBar().showMessage("布局已重置", 2500)
+
+    def setup_bottom_buttons(self, layout: QVBoxLayout):
+        """设置底部按钮"""
+        transport = QFrame()
+        transport.setObjectName("transportBar")
+        transport.setMinimumWidth(500)
+        transport.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        btn_layout = QHBoxLayout(transport)
+        btn_layout.setContentsMargins(10, 6, 10, 6)
+        btn_layout.setSpacing(Spacing.SM)
+
+        btn_font = QFont("Microsoft YaHei", FontSize.BUTTON_TEXT, QFont.Weight.Bold)
+        btn_font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        btn_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.ForceOutline)
+
+        self.start_btn = QPushButton("▶ 开始处理")
+        self.start_btn.setObjectName("startBtn")
+        self.start_btn.setFixedHeight(30)
+        self.start_btn.setFixedWidth(160)
+        self.start_btn.setFont(btn_font)
+        self.start_btn.clicked.connect(self.on_start)
+
+        self.stop_btn = QPushButton("■ 停止任务")
+        self.stop_btn.setObjectName("stopBtn")
+        self.stop_btn.setFixedHeight(30)
+        self.stop_btn.setFixedWidth(160)
+        self.stop_btn.setFont(btn_font)
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.on_stop)
+
+        self.open_output_btn = QPushButton("打开输出目录")
+        self.open_output_btn.setObjectName("openOutputBtn")
+        self.open_output_btn.setFixedHeight(30)
+        self.open_output_btn.setFixedWidth(160)
+        self.open_output_btn.setFont(btn_font)
+        self.open_output_btn.clicked.connect(self.on_open_output)
+
+        title_label = QLabel("处理任务")
+        title_label.setObjectName("processTitle")
+        title_label.setFixedWidth(78)
+        title_label.setFont(QFont("Microsoft YaHei", FontSize.BUTTON_TEXT, QFont.Weight.Bold))
+
+        btn_layout.addWidget(title_label)
+        btn_layout.addWidget(self.start_btn)
+        btn_layout.addWidget(self.stop_btn)
+        btn_layout.addWidget(self.open_output_btn)
+
+        layout.addWidget(transport, 1)
+
+    def setup_menu_bar(self):
+        """设置菜单栏"""
+        menubar = self.menuBar()
+
+        file_menu = menubar.addMenu("文件")
+
+        self.select_root_action = QAction("选择根目录", self)
+        self.select_root_action.setShortcut("Ctrl+R")
+        self.select_root_action.triggered.connect(self.on_select_root)
+        file_menu.addAction(self.select_root_action)
+
+        file_menu.addSeparator()
+
+        self.exit_action = QAction("退出", self)
+        self.exit_action.setShortcut("Ctrl+Q")
+        self.exit_action.triggered.connect(self.close)
+        file_menu.addAction(self.exit_action)
+
+        settings_menu = menubar.addMenu("设置")
+
+        self.reset_config_action = QAction("重置配置", self)
+        self.reset_config_action.triggered.connect(self.on_reset_config)
+        settings_menu.addAction(self.reset_config_action)
+
+        view_menu = menubar.addMenu("查看")
+
+        self.reset_layout_action = QAction("重置布局", self)
+        self.reset_layout_action.setShortcut("Ctrl+0")
+        self.reset_layout_action.triggered.connect(self.reset_workspace_layout)
+        view_menu.addAction(self.reset_layout_action)
+
+        tools_menu = menubar.addMenu("工具")
+        
+        self.watermark_action = QAction("水印模板编辑器", self)
+        self.watermark_action.setShortcut("Ctrl+W")
+        self.watermark_action.triggered.connect(self.on_watermark_template)
+        tools_menu.addAction(self.watermark_action)
+
+        help_menu = menubar.addMenu("帮助")
+
+        self.about_action = QAction("关于", self)
+        self.about_action.triggered.connect(self.on_about)
+        help_menu.addAction(self.about_action)
+
+        self.env_info_action = QAction("环境信息", self)
+        self.env_info_action.triggered.connect(self.on_show_env_info)
+        help_menu.addAction(self.env_info_action)
+
+    def setup_connections(self):
+        """连接信号槽"""
+        self.drama_folder_widget.selection_changed.connect(self.on_folder_selection_changed)
+        self.drama_folder_widget.folder_loaded.connect(self.on_folder_loaded)
+        self.config_panel.config_changed.connect(self.on_config_changed)
+
+    def _refresh_optional_panels(self):
+        if hasattr(self, 'statistics_panel'):
+            self.statistics_panel.refresh_data()
+        if hasattr(self, 'task_history'):
+            self.task_history.refresh_data()
+
+    def load_config(self):
+        """加载配置"""
+        config = self.config_manager.load()
+        if not config.input_dir:
+            config = get_default_config()
+            self.config_manager.config = config
+
+        self.config_panel.set_config({
+            'api_key': config.api_key,
+            'ending_video': config.ending_video,
+            'duration_max': config.duration_max,
+            'duration_min': config.duration_min,
+            'output_number': config.output_number,
+            'encode_mode': 0,
+            'watermark_enabled': getattr(config, 'watermark_enabled', True),
+            'watermark_template_id': getattr(config, 'watermark_template_id', ''),
+            'watermark_template_path': getattr(config, 'watermark_template_path', ''),
+            'highlight_mode': getattr(
+                config,
+                'highlight_mode',
+                'trim_source_tail_append_ending',
+            ),
+            'output_resolution_mode': getattr(config, 'output_resolution_mode', 'source'),
+            'output_resolution_preset': getattr(config, 'output_resolution_preset', '720p'),
+            'output_width': getattr(config, 'output_width', 0),
+            'output_height': getattr(config, 'output_height', 0),
+        })
+
+        self._detect_user_type(config.api_key)
+
+        if config.input_dir and os.path.exists(config.input_dir):
+            if os.path.isdir(config.input_dir):
+                self.drama_folder_widget.load_drama_folders(config.input_dir)
+    
+    def _detect_user_type(self, api_key):
+        """根据API密钥检测用户类型"""
+        if api_key:
+            api_client = APIClient(api_key)
+            user_type = api_client.get_user_type()
+            self.config_panel.set_user_type(user_type)
+            if user_type == 'admin':
+                self.log_viewer.set_user_mode(False)
+            else:
+                self.log_viewer.set_user_mode(True)
+        elif is_api_key_dev_skip_enabled():
+            self.config_panel.set_user_type("dev")
+            self.log_viewer.set_user_mode(True)
+        else:
+            self.config_panel.set_user_type("unknown")
+
+    def _show_api_key_reset_notice(self):
+        QMessageBox.information(
+            self,
+            "需要重新填写 API 密钥",
+            "为修复旧版本可能泄露管理员密钥的问题，本次更新已清除旧认证信息。\n\n"
+            "请重新填写您自己的 API 密钥。保存成功后，后续启动无需重复填写。",
+        )
+
+    def save_config(self):
+        """保存配置"""
+        config_dict = self.config_panel.get_config()
+        config_dict['input_dir'] = self.drama_folder_widget.get_root_directory()
+        config_dict['timeline_file'] = self.timeline_file
+
+        if self.config_manager.config:
+            config_dict['client_id'] = self.config_manager.config.client_id
+            config_dict['auth_config_version'] = self.config_manager.config.auth_config_version
+
+        config = PipelineConfig(**config_dict)
+        self.config_manager.save(config)
+
+    def check_environment(self):
+        """检查运行环境"""
+        self.log_viewer.append_log("INFO", "检查运行环境...")
+
+        results = EnvironmentChecker.check()
+        info = EnvironmentChecker.get_system_info()
+
+        self.log_viewer.append_log("INFO", f"Python: {info['python_version'].split()[0]}")
+        self.log_viewer.append_log("INFO", f"FFmpeg: {'已找到' if results['ffmpeg'] else '未找到'}")
+        self.log_viewer.append_log("INFO", f"NVENC: {'支持' if results['nvenc'] else '不支持'}")
+
+        if 'gpu_name' in info:
+            self.log_viewer.append_log("INFO", f"GPU: {info['gpu_name']}")
+
+    def on_select_root(self):
+        """选择根目录"""
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "选择根目录（包含多个剧文件夹）",
+            "",
+            QFileDialog.Option.ShowDirsOnly
+        )
+        if folder:
+            self.drama_folder_widget.load_drama_folders(folder)
+            self.save_config()
+
+    def on_reset_config(self):
+        """重置配置"""
+        reply = QMessageBox.question(
+            self,
+            "确认重置",
+            "确定要重置所有配置吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            config = get_default_config()
+            self.config_manager.config = config
+            self.config_panel.set_config({
+                'duration_max': config.duration_max,
+                'duration_min': config.duration_min,
+                'output_number': config.output_number,
+                'watermark_enabled': config.watermark_enabled,
+                'watermark_template_id': config.watermark_template_id,
+                'watermark_template_path': config.watermark_template_path,
+                'highlight_mode': config.highlight_mode,
+                'output_resolution_mode': config.output_resolution_mode,
+                'output_resolution_preset': config.output_resolution_preset,
+                'output_width': config.output_width,
+                'output_height': config.output_height,
+            })
+            self.log_viewer.append_log("INFO", "配置已重置")
+
+    def on_config_changed(self):
+        """配置发生变化"""
+        config_dict = self.config_panel.get_config()
+        api_key = config_dict.get('api_key', '')
+        self._detect_user_type(api_key)
+        self.save_config()
+
+    def on_folder_selection_changed(self, selected_folders):
+        """文件夹选择改变"""
+        self.log_viewer.append_log("INFO", f"已选择 {len(selected_folders)} 个剧文件夹")
+
+    def on_folder_loaded(self, root_dir):
+        """文件夹加载完成"""
+        count = len(self.drama_folder_widget.drama_folders)
+        self.log_viewer.append_log("INFO", f"已加载 {count} 个剧文件夹")
+        self.log_viewer.append_log("INFO", f"已加载根目录: {root_dir}")
+        self.save_config()
+
+    def on_drama_clicked(self, task_data):
+        """点击任务历史中的剧名"""
+        api_key = self.config_panel.api_key_edit.text()
+        dialog = RecalcTimelineDialog(task_data, api_key, self)
+        dialog.recalculate.connect(self.on_recalc_timeline)
+        dialog.exec()
+
+    def _load_task_result_manifest(self, task_data):
+        manifest_path = (
+            task_data.get("result_manifest")
+            or task_data.get("result_manifest_path")
+            or task_data.get("manifest_path")
+            or ""
+        )
+        if not manifest_path:
+            return None, ""
+        candidates = [manifest_path]
+        output_dir = task_data.get("output_dir") or task_data.get("output_path") or ""
+        if output_dir and not os.path.isabs(manifest_path):
+            candidates.insert(0, os.path.join(output_dir, manifest_path))
+        for candidate in candidates:
+            if candidate and os.path.isfile(candidate):
+                try:
+                    with open(candidate, "r", encoding="utf-8") as handle:
+                        return json.load(handle), candidate
+                except Exception as exc:
+                    self.log_viewer.append_log("WARN", f"结果清单读取失败: {normalize_path(candidate)} - {exc}")
+                    return None, candidate
+        return None, manifest_path
+    def on_recalc_timeline(self, params):
+        """重新计算时间轴并生成高光片段"""
+        drama_name = params.get('drama_name', '')
+        self.log_viewer.append_log("INFO", f"🔄 开始重新计算时间轴: {drama_name}")
+        
+        result = TimelineProcessor.recalculate_timeline(params)
+        
+        if result.get('success'):
+            count = result.get('count', 0)
+            self.log_viewer.append_log("SUCCESS", f"✅ 时间轴计算完成，共生成 {count} 个高光片段")
+            self.log_viewer.append_log("INFO", f"📊 参数: 最短={params.get('Duration_min')}min, 最长={params.get('Duration_max')}min, 期望={params.get('Output_number')}个")
+            
+            start_times = result.get('final_start_time', [])
+            end_times = result.get('final_end_time', [])
+            
+            self.start_recalc_processing(params, start_times, end_times)
+        else:
+            error = result.get('error', '未知错误')
+            self.log_viewer.append_log("ERROR", f"❌ 时间轴计算失败: {error}")
+            QMessageBox.warning(self, "计算失败", f"时间轴计算失败: {error}")
+    
+    def start_recalc_processing(self, params, start_times, end_times):
+        """启动重新计算后的高光片段生成流程"""
+        drama_name = params.get('drama_name', '')
+        input_dir = params.get('input_dir', '')
+        output_dir = params.get('output_dir', '')
+        
+        if not input_dir:
+            input_dir = self.drama_folder_widget.get_root_directory()
+        
+        if not output_dir:
+            output_dir = os.path.join(input_dir, 'output')
+        
+        config_dict = self.config_panel.get_config()
+        config_dict['input_dir'] = input_dir
+        config_dict['drama_folder'] = input_dir
+        config_dict['timeline_file'] = self.timeline_file
+        
+        config = PipelineConfig(**config_dict)
+        
+        self._set_running_state("重新计算处理中...")
+        self.progress_panel.reset()
+        
+        self.log_viewer.append_log("INFO", "=" * 60)
+        self.log_viewer.append_log("INFO", f"🚀 开始生成高光片段: {drama_name}")
+        self.log_viewer.append_log("INFO", f"📂 输入目录: {normalize_path(input_dir)}")
+        self.log_viewer.append_log("INFO", f"📤 输出目录: {normalize_path(output_dir)}")
+        self.log_viewer.append_log("INFO", "=" * 60)
+        
+        self.pipeline_controller = PipelineController(config, self.backend_script_path)
+        self.pipeline_controller.progress_updated.connect(self.on_progress_updated)
+        self.pipeline_controller.log_message.connect(self.on_log_message)
+        self.pipeline_controller.processing_finished.connect(self.on_recalc_finished)
+        
+        self.pipeline_controller.start_recalc_process(start_times, end_times, drama_name, output_dir)
+
+    def on_start(self):
+        """开始处理"""
+        selected_folders = self._get_folders_for_new_run()
+        if not selected_folders:
+            return
+
+        valid, msg = self.config_panel.validate()
+        if not valid:
+            QMessageBox.warning(self, "配置错误", msg)
+            return
+
+        self._cancel_current_task("开始新任务")
+        self._resume_task_id = None
+
+        config_dict = self.config_panel.get_config()
+        config_dict['input_dir'] = self.drama_folder_widget.get_root_directory()
+        config_dict['timeline_file'] = self.timeline_file
+
+        config = PipelineConfig(**config_dict)
+        self.config_manager.config = config
+        self.save_config()
+
+        self._set_running_state("处理中...")
+
+        self.log_viewer.clear()
+        self.progress_panel.reset()
+
+        self.drama_folders_to_process = selected_folders
+        self.current_drama_index = 0
+        self._batch_failed_count = 0
+
+        self.process_next_drama()
+
+    def _get_folders_for_new_run(self):
+        """获取新任务要处理的剧文件夹"""
+        selected_folders = self.drama_folder_widget.get_selected_folders()
+        
+        if not selected_folders:
+            selected_folders = self.drama_folder_widget.get_all_folders()
+        
+        if not selected_folders:
+            QMessageBox.warning(self, "错误", "请先选择根目录并确保存在剧文件夹")
+            return []
+        return selected_folders
+
+    def _get_folders_for_resume(self):
+        """继续时允许用户用当前选择覆盖剩余队列"""
+        selected_folders = self.drama_folder_widget.get_selected_folders()
+        if selected_folders:
+            self.current_drama_index = 0
+            return selected_folders
+
+        remaining_folders = self.drama_folders_to_process[self.current_drama_index:]
+        if remaining_folders:
+            return remaining_folders
+
+        return self.drama_folder_widget.get_all_folders()
+
+    def _set_running_state(self, status_message="处理中..."):
+        self.is_processing = True
+        self.is_paused = False
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.stop_btn.setText("■ 停止任务")
+        self.statusBar().showMessage(status_message)
+
+    def _set_paused_state(self):
+        self.is_processing = False
+        self.is_paused = True
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.stop_btn.setText("▶ 继续")
+        self.statusBar().showMessage("已暂停，可重新选择剧文件夹并调整参数")
+        
+        self._save_current_task_id()
+        self._update_task_status_paused()
+    
+    def _save_current_task_id(self):
+        """保存当前任务ID，用于继续时复用"""
+        if self.pipeline_controller and hasattr(self.pipeline_controller, '_current_task_id'):
+            self._resume_task_id = self.pipeline_controller._current_task_id
+        else:
+            self._resume_task_id = None
+
+    def _set_idle_state(self, status_message="就绪"):
+        self.is_processing = False
+        self.is_paused = False
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setText("■ 停止任务")
+        self.statusBar().showMessage(status_message)
+
+    def _update_task_status_paused(self):
+        """更新任务状态为暂停（不是取消）"""
+        if self.pipeline_controller and hasattr(self.pipeline_controller, '_current_task_id'):
+            task_id = self.pipeline_controller._current_task_id
+            if task_id:
+                try:
+                    self.pipeline_controller._api_client.update_task_status(
+                        task_id=task_id,
+                        status='paused',
+                        stop_reason="任务已暂停，等待继续"
+                    )
+                except Exception as e:
+                    pass
+
+    def _cancel_current_task(self, reason: str = "用户取消"):
+        """取消当前任务，避免数据库资源浪费"""
+        if self.pipeline_controller and hasattr(self.pipeline_controller, '_current_task_id'):
+            task_id = self.pipeline_controller._current_task_id
+            if task_id:
+                try:
+                    self.pipeline_controller._api_client.update_task_status(
+                        task_id=task_id,
+                        status='cancelled',
+                        stop_reason=f"任务已取消: {reason}"
+                    )
+                    self.log_viewer.append_log("INFO", f"📋 已取消任务: {task_id}")
+                except Exception as e:
+                    self.log_viewer.append_log("WARN", f"⚠️ 取消任务失败: {e}")
+
+    def on_resume(self):
+        """继续处理"""
+        if not self.is_paused:
+            return
+
+        valid, msg = self.config_panel.validate()
+        if not valid:
+            QMessageBox.warning(self, "配置错误", msg)
+            return
+
+        folders_to_resume = self._get_folders_for_resume()
+        if not folders_to_resume:
+            QMessageBox.warning(self, "错误", "没有可继续处理的剧文件夹")
+            return
+
+        config_dict = self.config_panel.get_config()
+        config_dict['input_dir'] = self.drama_folder_widget.get_root_directory()
+        config_dict['timeline_file'] = self.timeline_file
+        self.config_manager.config = PipelineConfig(**config_dict)
+        self.save_config()
+
+        self.drama_folders_to_process = folders_to_resume
+        self.resume_from_checkpoint = True
+        self._batch_failed_count = 0
+        if self.current_drama_index >= len(self.drama_folders_to_process):
+            self.current_drama_index = 0
+
+        self.log_viewer.append_log("INFO", "▶ 继续处理，已应用当前选择和参数")
+        self._set_running_state("继续处理中...")
+        if self.pipeline_controller and self.pipeline_controller.isRunning():
+            self._resume_requested_after_thread_exit = True
+            self.log_viewer.append_log("INFO", "正在等待上一个处理线程安全退出...")
+            return
+        self.process_next_drama()
+
+    def process_next_drama(self):
+        """处理下一个剧文件夹"""
+        if self.current_drama_index >= len(self.drama_folders_to_process):
+            self.on_all_dramas_completed()
+            return
+
+        current_folder = self.drama_folders_to_process[self.current_drama_index]
+        drama_name = os.path.basename(current_folder)
+
+        root_dir = self.drama_folder_widget.get_root_directory()
+
+        self.log_viewer.append_log("INFO", "=" * 60)
+        self.log_viewer.append_log("INFO", f"📺 开始处理: {drama_name}")
+        self.log_viewer.append_log("INFO", f"📂 文件夹: {normalize_path(current_folder)}")
+        self.log_viewer.append_log("INFO", f"📊 进度: {self.current_drama_index + 1}/{len(self.drama_folders_to_process)}")
+        self.log_viewer.append_log("INFO", "=" * 60)
+
+        config_dict = self.config_panel.get_config()
+        config_dict['input_dir'] = root_dir
+        config_dict['drama_folder'] = current_folder
+        config_dict['timeline_file'] = self.timeline_file
+        config_dict['resume'] = self.resume_from_checkpoint
+
+        config = PipelineConfig(**config_dict)
+        self.resume_from_checkpoint = False
+
+        controller = ApiJobController(config)
+        self.pipeline_controller = controller
+        
+        if hasattr(self, '_resume_task_id') and self._resume_task_id:
+            controller._resume_task_id = self._resume_task_id
+            self.log_viewer.append_log("INFO", f"🔄 继续原任务: {self._resume_task_id}")
+        
+        controller.progress_updated.connect(self.on_progress_updated)
+        controller.log_message.connect(self.on_log_message)
+        controller.processing_finished.connect(
+            lambda success, message, active=controller: self.on_drama_finished(
+                active, success, message
+            )
+        )
+        controller.finished.connect(
+            lambda active=controller: self.on_pipeline_thread_finished(active)
+        )
+        controller.start()
+
+    def on_drama_finished(
+        self,
+        controller: PipelineController,
+        success: bool,
+        message: str,
+    ):
+        """单个剧处理完成"""
+        was_stopped = bool(controller._stop_flag)
+        controller._continue_batch_after_exit = False
+
+        if was_stopped and self.is_paused:
+            self.log_viewer.append_log("INFO", "⏸️ 当前处理已暂停，等待继续")
+            return
+
+        if success:
+            self.log_viewer.append_log("SUCCESS", message)
+            self.current_drama_index += 1
+        else:
+            self._batch_failed_count = getattr(self, '_batch_failed_count', 0) + 1
+            self.log_viewer.append_log("ERROR", f"❌ {message}")
+            self.current_drama_index += 1
+
+        controller._continue_batch_after_exit = self.is_processing and not was_stopped
+    def on_pipeline_thread_finished(self, controller: PipelineController):
+        """在线程真正退出后释放控制器并决定是否启动下一集。"""
+        should_continue = bool(
+            getattr(controller, "_continue_batch_after_exit", False)
+        )
+        resume_requested = self._resume_requested_after_thread_exit
+        self._resume_requested_after_thread_exit = False
+
+        if self.pipeline_controller is controller:
+            self.pipeline_controller = None
+        controller.deleteLater()
+        if resume_requested or should_continue:
+            QTimer.singleShot(0, self.process_next_drama)
+
+    def on_recalc_finished(self, success: bool, message: str):
+        """重新计算流程完成"""
+        if self.pipeline_controller and self.pipeline_controller._stop_flag and self.is_paused:
+            self.log_viewer.append_log("INFO", "⏸️ 重新计算处理已暂停，等待继续")
+            return
+
+        if success:
+            self.log_viewer.append_log("SUCCESS", message)
+            self._set_idle_state("重新计算完成")
+            self.progress_panel.set_completed()
+        else:
+            self.log_viewer.append_log("ERROR", message)
+            self._set_idle_state("重新计算失败")
+
+        self._refresh_optional_panels()
+
+    def on_all_dramas_completed(self):
+        """所有剧处理完成"""
+        failed_count = getattr(self, '_batch_failed_count', 0)
+        if failed_count:
+            self._set_idle_state("处理结束，有失败")
+            total = len(self.drama_folders_to_process)
+            success_count = max(0, total - failed_count)
+            message = f"❌ 处理结束：成功 {success_count} 个，失败 {failed_count} 个。请查看运行日志中的 error_detail。"
+            self.progress_panel.set_overall_progress(total, total, 99, 0, 0, message)
+            self.log_viewer.append_log("ERROR", message)
+            self._refresh_optional_panels()
+            QMessageBox.warning(self, "处理结束，有失败", message)
+            return
+
+        self._set_idle_state("处理完成")
+
+        self.progress_panel.set_completed()
+
+        total = len(self.drama_folders_to_process)
+        self.log_viewer.append_log("INFO", "=" * 60)
+        self.log_viewer.append_log("SUCCESS", f"🎉 🎉 所有剧处理完成！共 {total} 个")
+        self.log_viewer.append_log("INFO", "=" * 60)
+
+        self._refresh_optional_panels()
+
+        reply = QMessageBox.information(
+            self,
+            "处理完成",
+            f"已完成 {total} 个剧文件夹的处理！\n\n是否打开输出目录？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.on_open_output()
+
+    def on_stop(self):
+        """暂停当前处理，保留继续入口"""
+        if self.is_paused:
+            self.on_resume()
+            return
+
+        if self.pipeline_controller and self.is_processing:
+            reply = QMessageBox.question(
+                self,
+                "确认暂停",
+                "确定要暂停当前处理吗？\n\n暂停会停止当前正在处理的剧，之后可重新选择剧文件夹并调整参数，再点击继续。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self.log_viewer.append_log("INFO", "⏸️ 正在暂停当前处理...")
+                self.pipeline_controller.stop()
+                self._set_paused_state()
+
+    def on_open_output(self):
+        """打开输出目录"""
+        root_dir = self.drama_folder_widget.get_root_directory()
+        if not root_dir:
+            return
+
+        output_dir = os.path.join(root_dir, "高光视频")
+        if os.path.exists(output_dir):
+            webbrowser.open(f"file:///{output_dir}")
+        else:
+            output_dir = os.path.join(root_dir, "highlight_output")
+            if os.path.exists(output_dir):
+                webbrowser.open(f"file:///{output_dir}")
+            else:
+                QMessageBox.information(self, "提示", f"输出目录不存在")
+
+    def on_progress_updated(self, step: int, step_percent: int, overall_percent: int, description: str):
+        """进度更新"""
+        total_dramas = len(self.drama_folders_to_process)
+        current_drama = self.current_drama_index
+
+        is_final_complete = bool(
+            description and (
+                '[COMPLETE]' in description
+                or '部分完成' in description
+                or '所有剧处理完成' in description
+                or '任务已完成' in description
+                or (('🎉' in description or '🎊' in description) and '处理完成' in description)
+            )
+        )
+
+        if is_final_complete:
+            final_overall_percent = 100
+        elif total_dramas > 1:
+            per_drama_weight = 100.0 / total_dramas
+            drama_base = current_drama * per_drama_weight
+            drama_progress = (overall_percent / 100.0) * per_drama_weight
+            final_overall_percent = int(drama_base + drama_progress)
+        else:
+            final_overall_percent = overall_percent
+
+        self.progress_panel.set_overall_progress(
+            current_drama + 1,
+            total_dramas,
+            final_overall_percent,
+            step,
+            step_percent,
+            description
+        )
+
+    def on_log_message(self, level: str, message: str):
+        """日志消息"""
+        self.log_viewer.append_log(level, message)
+
+    def on_finished(self, success: bool, message: str):
+        """处理完成（旧方法，保持兼容性）"""
+        # 任务完成后自动刷新任务历史
+        self._refresh_optional_panels()
+
+    def on_video_selection_changed(self, selected_files):
+        """视频选择改变（旧方法，保持兼容性）"""
+        pass
+
+    def on_toggle_theme(self, theme: str):
+        """切换主题"""
+        self.current_theme = ThemeManager.LIGHT_SAPPHIRE
+        self.setStyleSheet(ThemeManager.get_prototype_light_style())
+        self.log_viewer.update_theme(ThemeManager.LIGHT_SAPPHIRE)
+        self.progress_panel.update_theme(ThemeManager.LIGHT_SAPPHIRE)
+        self.config_panel.update_theme(False)
+        if hasattr(self, 'statistics_panel'):
+            self.statistics_panel.update_theme(False)
+        if hasattr(self, 'task_history'):
+            self.task_history.update_theme(False)
+
+    def on_about(self):
+        """关于"""
+        version = getattr(self, "app_version", "1.0.0")
+        
+        QMessageBox.about(
+            self,
+            "关于",
+            f"高光视频处理工具 v{version}\n\n"
+            "基于 PyQt6 + FFmpeg + CUDA 的高光视频自动剪辑工具\n\n"
+            "功能:\n"
+            "• 批量处理多个剧文件夹\n"
+            "• 大模型 API 视觉理解\n"
+            "• 自动时间轴提取\n"
+            "• 视频拼接与水印\n"
+            "• GPU 加速编码"
+        )   
+
+    def on_show_env_info(self):
+        """显示环境信息"""
+        results = EnvironmentChecker.check()
+        info = EnvironmentChecker.get_system_info()
+
+        msg = f"""环境信息:
+
+Python: {info['python_version'].split()[0]}
+平台: {info['platform']}
+
+FFmpeg: {'已安装' if results['ffmpeg'] else '未安装'}
+NVENC: {'支持' if results['nvenc'] else '不支持'}
+CUDA: {'可用' if results['cuda'] else '不可用'}
+
+GPU: {info.get('gpu_name', 'N/A')}
+显存: {info.get('gpu_memory', 'N/A')}
+"""
+        QMessageBox.information(self, "环境信息", msg)
+
+    def on_refresh_stats(self):
+        """刷新统计"""
+        self._refresh_optional_panels()
+        self.log_viewer.append_log("INFO", "已刷新统计数据")
+
+    def on_refresh_history(self):
+        """刷新任务历史"""
+        self._refresh_optional_panels()
+        self.log_viewer.append_log("INFO", "已刷新任务历史")
+
+    def on_watermark_template(self):
+        """打开水印模板编辑器"""
+        from PyQt6.QtWidgets import QApplication
+
+        original_style = QApplication.instance().styleSheet()
+        QApplication.instance().setStyleSheet("")
+        try:
+            dialog = WatermarkTemplateDialog(self)
+            dialog.templateSaved.connect(lambda template_id, path: self.config_panel.set_watermark_template(template_id, path))
+            dialog.templateSaved.connect(lambda *_: self.save_config())
+            dialog.exec()
+            self.config_panel.set_watermark_template(dialog.store.active_template_id(), dialog.store.path)
+            self.save_config()
+        finally:
+            QApplication.instance().setStyleSheet(original_style)
+
+    def on_open_api_key_dialog(self):
+        """打开 API Key 配置对话框"""
+        config = self.config_panel.get_config()
+        api_key = config.get('api_key', '')
+        dialog = ApiKeyDialog(self, api_key)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            new_api_key = dialog.get_api_key()
+            self.config_panel.api_key = new_api_key
+            self._detect_user_type(new_api_key)
+            self.save_config()
+            self.statusBar().showMessage("API Key 已保存", 2000)
+
+    def closeEvent(self, event):
+        """关闭事件"""
+        if self.is_processing:
+            reply = QMessageBox.question(
+                self,
+                "确认退出",
+                "正在处理中，确定要退出吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            if reply == QMessageBox.StandardButton.No:
+                event.ignore()
+                return
+
+            if self.pipeline_controller:
+                self.pipeline_controller.stop()
+                self.pipeline_controller.quit()
+                if not self.pipeline_controller.wait(10000):
+                    self.pipeline_controller.terminate()
+                    self.pipeline_controller.wait(2000)
+
+        if hasattr(self, 'statistics_panel'):
+            self.statistics_panel.cleanup()
+        if hasattr(self, 'task_history'):
+            self.task_history.cleanup()
+        self.save_config()
+        event.accept()

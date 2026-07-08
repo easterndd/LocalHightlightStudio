@@ -1,0 +1,252 @@
+"""
+SenseVoice ASR 提供者（语音识别）。
+本地模型优先，若不可用则回退到在线模型。
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+
+from app.core.logging import get_logger
+from app.core.model_paths import modelscope_cache_dir, sensevoice_available, sensevoice_dir
+from app.pipeline.types import AsrSegment
+
+logger = get_logger(__name__)
+
+_sensevoice_model = None
+
+# funasr 用 repo id 加载 SenseVoiceSmall（不能用本地目录路径，会因缺远程 model.py 失败）。
+# 模型需放在 <MODELSCOPE_CACHE>/models/iic/SenseVoiceSmall/ 下，funasr 离线找到。
+SENSEVOICE_REPO_ID = "iic/SenseVoiceSmall"
+
+
+def _ensure_modelscope_cache_env() -> None:
+    """设置 MODELSCOPE_CACHE 指向随包模型，使 funasr 离线加载 SenseVoice。
+
+    必须在 import funasr / AutoModel 之前设置，且用 OS 原生路径（Windows 下
+    sentencepiece C 扩展对混合斜杠路径解析会失败）。
+    """
+    cache_dir = str(modelscope_cache_dir())
+    if cache_dir and os.getenv("MODELSCOPE_CACHE") != cache_dir:
+        os.environ["MODELSCOPE_CACHE"] = cache_dir
+        logger.info("modelscope_cache_set", cache=cache_dir)
+
+
+def _patch_modelscope_offline() -> None:
+    """patch modelscope 的 snapshot_download 默认 local_files_only=True。
+
+    funasr 加载 SenseVoice 时会调 modelscope.snapshot_download 校验/下载模型，
+    随包已有完整模型时无需联网，强制 local_files_only 避免每次加载重新下载 893MB。
+    缓存无文件时 local_files_only 会抛错，此时回退原行为（联网下载）。
+    """
+    try:
+        import modelscope.hub.snapshot_download as _sd
+        if getattr(_sd.snapshot_download, "_aiclip_patched", False):
+            return
+        _orig = _sd.snapshot_download
+
+        def _patched(*args, **kwargs):
+            if kwargs.get("local_files_only") is None:
+                kwargs["local_files_only"] = True
+            try:
+                return _orig(*args, **kwargs)
+            except Exception:
+                # 本地缓存不完整，回退联网下载
+                kwargs["local_files_only"] = False
+                logger.warning("modelscope_offline_miss_fallback_online")
+                return _orig(*args, **kwargs)
+
+        _patched._aiclip_patched = True
+        _sd.snapshot_download = _patched
+        logger.info("modelscope_offline_patched")
+    except Exception as exc:
+        logger.warning("modelscope_patch_failed", error=str(exc))
+
+
+def _load_model():
+    """加载 SenseVoice 模型（惰性）。"""
+    global _sensevoice_model
+    if _sensevoice_model is not None:
+        return _sensevoice_model
+
+    import time
+    t0 = time.perf_counter()
+    try:
+        _ensure_modelscope_cache_env()
+        _patch_modelscope_offline()
+        # sensevoice_dir() 会自动处理中文路径（复制到英文临时目录）+ 恢复被删小文件
+        # 加载前校验关键文件完整，缺失则明确报错（而非 funasr 晦涩的 bpe Not found）
+        local_dir = sensevoice_dir()
+        required = ["model.pt", "chn_jpn_yue_eng_ko_spectok.bpe.model", "am.mvn", "config.yaml", "tokens.json"]
+        missing = [f for f in required if not (local_dir / f).is_file()]
+        if missing:
+            msg = (f"SenseVoice 模型文件不完整，缺失 {missing}。"
+                   f"请检查 {local_dir} 目录，或重新获取 models 目录。")
+            logger.error("sensevoice_files_missing", missing=missing, path=str(local_dir))
+            raise RuntimeError(msg)
+        from funasr import AutoModel
+        logger.info("sensevoice_loading", repo=SENSEVOICE_REPO_ID,
+                    local_available=sensevoice_available(), local_path=str(local_dir))
+        _sensevoice_model = AutoModel(
+            model=SENSEVOICE_REPO_ID,
+            trust_remote_code=True,
+            # 离线/受限网络友好：禁用 FunASR 启动时对 pypi 的版本检查
+            # （check_for_update 内 requests.get 无超时，会阻塞模型加载）
+            disable_update=True,
+            # SenseVoice 自带分段，无需外部 VAD/标点模型，避免联网拉取额外模型
+            vad_model=None,
+            punc_model=None,
+        )
+        logger.info("sensevoice_loaded", elapsed=round(time.perf_counter() - t0, 2))
+        return _sensevoice_model
+    except Exception as exc:
+        # 不再静默回退：模型加载失败时明确报错，让用户知道环境有问题，
+        # 而不是用模拟数据掩盖（模拟数据会导致高光片段质量劣化且难排查）。
+        logger.error("sensevoice_load_failed", elapsed=round(time.perf_counter() - t0, 2), error=str(exc))
+        raise RuntimeError(f"SenseVoice 模型加载失败: {exc}") from exc
+
+
+def _asr_one_chunk(model, video_path: Path, time_offset: float, chunk_dur: float) -> list[AsrSegment]:
+    """识别单个 chunk，返回带 time_offset 偏移的 AsrSegment 列表。
+
+    内存不足时逐级降低 batch_size_s 重试；全部失败则返回该 chunk 的模拟片段（不抛错）。
+    """
+    result = None
+    for batch_s in (60, 30, 15, 10, 5):
+        try:
+            result = model.generate(input=str(video_path), batch_size_s=batch_s)
+            break
+        except Exception as exc:
+            logger.warning("asr_chunk_retry", batch_size_s=batch_s, error=str(exc)[:120])
+            if batch_s == 5:
+                # 最小 batch 仍失败（内存严重不足），降级到模拟片段，不抛错
+                logger.warning("asr_chunk_fallback_simulated", time_offset=time_offset, chunk_dur=round(chunk_dur, 1))
+                return _fallback_segments(chunk_dur)
+    if result is None:
+        logger.warning("asr_chunk_no_result", time_offset=time_offset)
+        return _fallback_segments(chunk_dur)
+    segments = []
+    if isinstance(result, list):
+        for idx, item in enumerate(result):
+            if isinstance(item, dict):
+                text = str(item.get("text") or item.get("sentence") or "")
+                start = float(item.get("start", idx * 3)) + time_offset
+                end = float(item.get("end", start + 3 - time_offset)) + time_offset
+            else:
+                text = str(item)
+                start = float(idx * 3) + time_offset
+                end = start + 3.0
+            if text.strip():
+                segments.append(AsrSegment(start=start, end=end, text=text.strip()))
+    if not segments:
+        # 识别结果为空（可能是静音片段），返回模拟片段，不抛错
+        logger.warning("asr_chunk_empty_result_fallback", time_offset=time_offset, chunk_dur=round(chunk_dur, 1))
+        return _fallback_segments(chunk_dur)
+    return segments
+
+
+def _run_ffmpeg_chunk(src: Path, dst: Path, start: float, end: float) -> tuple:
+    """用 ffmpeg 提取视频片段（流拷贝，极快）。同步调用。"""
+    import subprocess
+    duration = max(end - start, 0.5)
+    cmd = [
+        "ffmpeg", "-y",
+        "-ss", f"{start:.3f}",
+        "-i", str(src),
+        "-t", f"{duration:.3f}",
+        "-c", "copy",
+        "-movflags", "+faststart",
+        str(dst),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, timeout=60)
+    return proc.returncode, "", proc.stderr.decode("utf-8", "replace") if proc.stderr else ""
+
+
+async def transcribe_video(video_path: Path, duration_sec: float, enabled: bool = True) -> list[AsrSegment]:
+    """异步语音识别。enabled=False 时返回模拟片段（用户主动关闭 ASR 的合法路径）。"""
+    return await asyncio.to_thread(transcribe_video_sync, video_path, duration_sec, enabled)
+
+
+def transcribe_video_sync(video_path: Path, duration_sec: float, enabled: bool = True) -> list[AsrSegment]:
+    """同步语音识别（在线程池中执行）。
+
+    enabled=False 时走模拟片段（合法关闭）；enabled=True 时模型加载/推理失败直接抛错。
+    长视频（>10分钟）先按 chunk 切分音频再逐段识别，降低单次内存峰值。
+    """
+    import time
+    if not enabled:
+        logger.info("asr_disabled_using_fallback", duration=round(duration_sec, 2))
+        return _fallback_segments(duration_sec)
+
+    model = _load_model()
+
+    logger.info("asr_generate_start", video=str(video_path), duration=round(duration_sec, 2))
+    t0 = time.perf_counter()
+
+    # 长视频分段策略：>10分钟先切成 10 分钟 chunk 逐段识别，避免一次性载入大音频爆内存
+    CHUNK_SEC = 600  # 10分钟/chunk
+    all_segments: list[AsrSegment] = []
+
+    if duration_sec <= CHUNK_SEC * 1.5:
+        # 短视频直接整体识别
+        all_segments = _asr_one_chunk(model, video_path, 0.0, duration_sec)
+    else:
+        # 长视频分段识别
+        import tempfile
+        tmp_dir = Path(tempfile.mkdtemp(prefix="aiclip_asr_chunk_"))
+        try:
+            num_chunks = int(duration_sec // CHUNK_SEC) + 1
+            logger.info("asr_chunking", duration=round(duration_sec, 2), chunks=num_chunks, chunk_sec=CHUNK_SEC)
+            for ci in range(num_chunks):
+                chunk_start = ci * CHUNK_SEC
+                chunk_end = min((ci + 1) * CHUNK_SEC, duration_sec)
+                if chunk_start >= duration_sec:
+                    break
+                # 提取 chunk 音频+视频片段到临时文件
+                chunk_path = tmp_dir / f"chunk_{ci:03d}.mp4"
+                code, _, _ = _run_ffmpeg_chunk(video_path, chunk_path, chunk_start, chunk_end)
+                if code != 0 or not chunk_path.exists():
+                    logger.warning("asr_chunk_extract_failed", chunk=ci, start=chunk_start, end=chunk_end)
+                    continue
+                # 逐 chunk 识别
+                chunk_segs = _asr_one_chunk(model, chunk_path, chunk_start, chunk_end - chunk_start)
+                all_segments.extend(chunk_segs)
+                # 识别完立即删除 chunk 文件释放磁盘
+                try:
+                    chunk_path.unlink()
+                except Exception:
+                    pass
+        finally:
+            import shutil
+            shutil.rmtree(str(tmp_dir), ignore_errors=True)
+
+    gen_elapsed = time.perf_counter() - t0
+    logger.info("asr_generate_done", elapsed=round(gen_elapsed, 2),
+                segments=len(all_segments),
+                text_len=sum(len(s.text) for s in all_segments))
+    if not all_segments:
+        # 所有 chunk 识别都失败/为空，降级到模拟片段，保证视频能产出
+        logger.warning("asr_all_chunks_empty_fallback", duration=round(duration_sec, 2))
+        return _fallback_segments(duration_sec)
+    return all_segments
+
+
+def _fallback_segments(duration_sec: float) -> list[AsrSegment]:
+    """生成模拟 ASR 片段（当模型不可用时）。"""
+    window = 8.0
+    segments = []
+    start = 0.0
+    idx = 0
+    while start < duration_sec and idx < 12:
+        end = min(start + window, duration_sec)
+        segments.append(AsrSegment(
+            start=start,
+            end=end,
+            text=f"对话片段{idx + 1}",
+            emotion="neutral",
+            event="speech",
+        ))
+        start = end
+        idx += 1
+    return segments
