@@ -84,6 +84,9 @@ class PipelineRuntime:
     candidates: list[HighlightCandidate] = field(default_factory=list)
     ranked_highlights: list[HighlightCandidate] = field(default_factory=list)
     rendered_files: list[str] = field(default_factory=list)
+    planned_clip_count: int = 0
+    clip_results: list[dict[str, Any]] = field(default_factory=list)
+    clip_failures: list[dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
     # v2.0 短剧上下文
     drama_name: str = ""

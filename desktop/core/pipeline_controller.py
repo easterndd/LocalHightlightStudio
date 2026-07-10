@@ -762,9 +762,6 @@ class PipelineController(QThread):
                 '--output-number', str(self.config.output_number),
             ]
 
-        if getattr(self.config, 'ending_video', ''):
-            cmd.extend(['-e', self.config.ending_video])
-
         if hasattr(self.config, 'drama_folder') and self.config.drama_folder:
             cmd.extend(['-d', self.config.drama_folder])
 
@@ -864,10 +861,18 @@ class PipelineController(QThread):
             "540p": (540, 960),
             "720p": (720, 1280),
             "1080p": (1080, 1920),
+            "portrait_360p": (360, 640),
+            "portrait_540p": (540, 960),
+            "portrait_720p": (720, 1280),
+            "portrait_1080p": (1080, 1920),
+            "landscape_360p": (640, 360),
+            "landscape_540p": (960, 540),
+            "landscape_720p": (1280, 720),
+            "landscape_1080p": (1920, 1080),
         }
         if mode == "preset":
-            preset = getattr(self.config, "output_resolution_preset", "720p") or "720p"
-            width, height = presets.get(preset, presets["720p"])
+            preset = getattr(self.config, "output_resolution_preset", "portrait_720p") or "portrait_720p"
+            width, height = presets.get(preset, presets["portrait_720p"])
             value = f"{width}x{height}"
         elif mode == "custom":
             width = int(getattr(self.config, "output_width", 0) or 0)
@@ -1625,7 +1630,6 @@ class PipelineController(QThread):
                 python_path,
                 '--backend-worker',
                 '-i', self.config.input_dir,
-                '-e', self.config.ending_video,
                 '--duration-max', str(self.config.duration_max),
                 '--duration-min', str(self.config.duration_min),
                 '--output-number', str(self.config.output_number),
@@ -1640,7 +1644,6 @@ class PipelineController(QThread):
                 python_path,
                 backend_script,
                 '-i', self.config.input_dir,
-                '-e', self.config.ending_video,
                 '--duration-max', str(self.config.duration_max),
                 '--duration-min', str(self.config.duration_min),
                 '--output-number', str(self.config.output_number),

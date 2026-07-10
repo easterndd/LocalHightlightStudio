@@ -17,6 +17,27 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 
+def _subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
+
+
+def _decode_process_output(data: bytes | None) -> str:
+    if not data:
+        return ""
+    encodings = ["utf-8-sig", "utf-8"]
+    if sys.platform == "win32":
+        encodings.extend(["mbcs", "gbk", "cp936"])
+    for encoding in encodings:
+        try:
+            return data.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
 def encode_args() -> list[str]:
     """视频编码参数段（GPU 加速代理）。延迟导入避免与 gpu_accel 的循环依赖。"""
     from app.media.gpu_accel import encode_args as _encode_args
@@ -45,8 +66,9 @@ _resolved: bool = False
 def ffmpeg_missing_message() -> str:
     """返回 FFmpeg 未找到时的友好提示。"""
     return (
-        "未检测到 FFmpeg（ffmpeg/ffprobe）。AI 高光剪辑需要 FFmpeg 进行视频解析与片段导出。"
-        "请安装后重启应用，例如：winget install Gyan.FFmpeg，或将 ffmpeg/bin 目录加入系统 PATH。"
+        "未检测到 FFmpeg（ffmpeg/ffprobe）。AI 高光剪辑需要 FFmpeg "
+        "进行视频解析与片段导出。请安装后重启应用，例如："
+        "winget install Gyan.FFmpeg，或将 ffmpeg/bin 目录加入系统 PATH。"
     )
 
 
@@ -81,14 +103,34 @@ def _candidate_bin_dirs() -> list[Path]:
     env_dir = os.getenv("FFMPEG_BIN_DIR", "").strip()
     add_dir(env_dir)
 
-    # 2. 通过 which/where 查找
+    # 2. 随包 / 项目内置目录。PyInstaller onedir 会把 datas 放到 _MEIPASS。
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        mei_dir = Path(getattr(sys, "_MEIPASS", exe_dir)).resolve()
+        for candidate in (
+            mei_dir / "ffmpeg" / "bin",
+            mei_dir / "_internal" / "ffmpeg" / "bin",
+            exe_dir / "ffmpeg" / "bin",
+            exe_dir / "_internal" / "ffmpeg" / "bin",
+            exe_dir.parent / "ffmpeg" / "bin",
+        ):
+            add_dir(candidate)
+
+    project_root = Path(__file__).resolve().parents[3]
+    for candidate in (
+        project_root / "tools" / "ffmpeg" / "bin",
+        project_root / "ffmpeg" / "bin",
+    ):
+        add_dir(candidate)
+
+    # 3. 通过 which/where 查找
     for name in (ffmpeg_name, ffprobe_name):
         # 在 Windows 上，shutil.which 会找到 .exe
         found = shutil.which(name)
         if found:
             add_dir(Path(found).parent)
 
-    # 3. Windows 常见安装路径
+    # 4. Windows 常见安装路径
     if sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA", "")
         program_files = os.environ.get("ProgramFiles", "C:\\Program Files")
@@ -101,7 +143,6 @@ def _candidate_bin_dirs() -> list[Path]:
             Path(local_app_data) / "Microsoft" / "WinGet" / "Links",
             Path(user_profile) / "scoop" / "apps" / "ffmpeg" / "current",
             Path("C:\\ProgramData\\chocolatey\\bin"),
-            Path(__file__).resolve().parents[3] / "tools" / "ffmpeg" / "bin",
         ]
         for candidate in static_candidates:
             add_dir(candidate)
@@ -181,21 +222,22 @@ async def run_cmd(args: list[str]) -> Tuple[int, str, str]:
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=_subprocess_env(),
         )
         stdout, stderr = await process.communicate()
         return (
             process.returncode or 0,
-            stdout.decode("utf-8", errors="ignore"),
-            stderr.decode("utf-8", errors="ignore"),
+            _decode_process_output(stdout),
+            _decode_process_output(stderr),
         )
     except NotImplementedError:
         # Windows + ProactorEventLoop fallback
         def _sync_run():
-            result = _sp.run(args, capture_output=True, timeout=600)
+            result = _sp.run(args, capture_output=True, timeout=600, env=_subprocess_env())
             return (
                 result.returncode or 0,
-                result.stdout.decode("utf-8", errors="ignore"),
-                result.stderr.decode("utf-8", errors="ignore"),
+                _decode_process_output(result.stdout),
+                _decode_process_output(result.stderr),
             )
         return await asyncio.to_thread(_sync_run)
 

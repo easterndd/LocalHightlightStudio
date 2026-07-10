@@ -4,12 +4,14 @@ YOLOv8 目标检测 + CLIP 语义评分。
 from __future__ import annotations
 
 from pathlib import Path
+import os
 
 import cv2
 import numpy as np
 
 from app.core.logging import get_logger
 from app.core.model_paths import clip_available, clip_weights_path, yolo_available, yolo_weights_path
+from app.core.settings import settings
 from app.media.scene_detect import SceneSegment
 from app.pipeline.performance import SamplingProfile
 from app.pipeline.types import VisionEvent
@@ -29,6 +31,9 @@ def _load_yolo():
         return _yolo_model
 
     try:
+        yolo_config_dir = settings.data_root / "data" / "ultralytics"
+        yolo_config_dir.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("YOLO_CONFIG_DIR", str(yolo_config_dir))
         from ultralytics import YOLO
 
         if yolo_available():

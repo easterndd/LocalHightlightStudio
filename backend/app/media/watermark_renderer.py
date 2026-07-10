@@ -426,12 +426,8 @@ def _run_watermark_encode(
     if os.path.exists(part_path):
         os.remove(part_path)
 
-    use_nvenc = bool(config_module.USE_GPU)
-    if use_nvenc and not _preflight_encoder(common_args, target_bitrate, "nvenc"):
-        print("[WARN] NVENC watermark preflight failed; using CPU encoder.", flush=True)
-        use_nvenc = False
-
-    codec = "nvenc" if use_nvenc else "cpu"
+    use_nvenc = True
+    codec = "nvenc"
     command = list(common_args)
     command.extend(["-map", "0:a?"])
     command.extend(_video_encode_args(codec, target_bitrate))

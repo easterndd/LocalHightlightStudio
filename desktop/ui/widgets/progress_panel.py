@@ -96,7 +96,24 @@ class ProgressPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.current_step = 0
-        self.total_steps = 10
+        self.total_steps = 11
+        self.stage_names = {
+            1: "拼接剧集长视频",
+            2: "读取视频信息",
+            3: "场景检测",
+            4: "语音识别",
+            5: "视觉分析",
+            6: "音频峰值分析",
+            7: "候选片段生成",
+            8: "本地评分",
+            9: "精排与标题生成",
+            10: "切割渲染与片尾拼接",
+        }
+        self.stage_names.update({
+            9: "DeepSeek 语义精排",
+            10: "叙事标题整理",
+            11: "切割渲染与片尾拼接",
+        })
         self.start_time = None
         self.step_start_time = None
         self.step_times = {}
@@ -163,7 +180,7 @@ class ProgressPanel(QWidget):
         self.step_progress_bar = SiliconProgressBar(self._theme_colors)
         self.step_progress_bar.setFixedHeight(8)
         self.step_progress_bar.setFormat("")
-        step_caption = QLabel("当前步骤:")
+        step_caption = QLabel("当前阶段:")
         step_caption.setObjectName("detailLabel")
         step_caption.setFixedWidth(64)
         layout.addWidget(step_caption, 1, 2)
@@ -358,8 +375,8 @@ class ProgressPanel(QWidget):
         if total > 1:
             parts.append(f"[{index}/{total}]")
         
-        if step > 0 and step <= 10:
-            parts.append(f"步骤 {step}/10")
+        if step > 0 and step <= self.total_steps:
+            parts.append(f"阶段 {step}/{self.total_steps}")
         
         if drama_name:
             parts.append(drama_name)
@@ -374,16 +391,11 @@ class ProgressPanel(QWidget):
         self.step_progress_bar.setAnimatedValue(step_percent)
         self.main_percent_label.setText(f"{overall_percent}%")
         self.step_percent_label.setText(f"{step_percent}%")
-        step_name = {
-            1: "识别并提取原片片尾", 2: "预处理正文素材", 3: "上传正文素材",
-            4: "获取时间轴", 5: "写入时间轴", 6: "合并长视频",
-            7: "添加水印", 8: "切割高光正文", 9: "按模式组合结尾",
-            10: "发布并清理文件",
-        }.get(step, "等待")
+        step_name = self.stage_names.get(step, message or "等待")
         self.step_progress_label.setText(
-            f"当前步骤 {step}/10：{step_name} · {step_percent}%"
+            f"当前阶段 {step}/{self.total_steps}：{step_name} · {step_percent}%"
             if step
-            else "当前步骤进度"
+            else "当前阶段进度"
         )
         self._update_detail_info(step, step_percent, description, drama_name)
         self._update_time_estimate(overall_percent)
@@ -392,20 +404,6 @@ class ProgressPanel(QWidget):
             self.timer.start(1000)
 
     def _update_detail_info(self, step: int, step_percent: int, description: str, drama_name: str = ""):
-        step_names = {
-            0: "等待启动...",
-            1: "识别并提取原片片尾",
-            2: "预处理正文素材",
-            3: "上传正文素材",
-            4: "分析时间轴",
-            5: "写入时间轴",
-            6: "拼接长视频",
-            7: "添加水印",
-            8: "切割高光正文",
-            9: "按模式组合结尾",
-            10: "清理文件"
-        }
-
         if description and ('❌' in description or '错误' in description or '失败' in description or '[ERROR]' in description):
             self.detail_label.setText("状态: 处理失败")
             return
@@ -415,14 +413,14 @@ class ProgressPanel(QWidget):
         if self._total_count > 1:
             parts.append(f"剧集 {self._current_index}/{self._total_count}")
 
-        if step > 0 and step <= 10:
-            step_name = step_names.get(step, f"步骤 {step}")
-            parts.append(f"当前步骤: {step_name} ({step}/{self.total_steps})")
+        if step > 0 and step <= self.total_steps:
+            step_name = self.stage_names.get(step, f"阶段 {step}")
+            parts.append(f"当前阶段: {step_name} ({step}/{self.total_steps})")
         else:
-            parts.append("当前步骤: 等待")
+            parts.append("当前阶段: 等待")
 
-        if step_percent > 0 and step < 10:
-            parts.append(f"步骤进度 {step_percent}%")
+        if step_percent > 0 and step < self.total_steps:
+            parts.append(f"阶段进度 {step_percent}%")
 
         self.detail_label.setText(" · ".join(parts))
 

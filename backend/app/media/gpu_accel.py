@@ -1,11 +1,10 @@
 """
 GPU 编码加速检测与编码器选择。
 
-策略：只加速"重编码"段（libx264 → h264_nvenc / h264_amf），解码与滤镜仍走 CPU。
+策略：全局重编码段强制使用 h264_nvenc，解码与滤镜仍走 CPU。
 - 检测显卡厂商与名称（Windows 用 PowerShell Get-CimInstance，避开已废弃的 WMIC）。
-- 查询当前 FFmpeg 是否编译进 h264_nvenc / h264_amf 编码器。
-- 对候选编码器跑一次极小编码测试，确认驱动/硬件确实可用（防"ffmpeg 有 nvenc 但机器无 N卡驱动"）。
-- 优先级：NVIDIA(nvenc) → AMD(amf) → 回退 libx264。
+- 查询当前 FFmpeg 是否编译进 h264_nvenc 编码器。
+- 对 h264_nvenc 跑一次极小编码测试，确认驱动/硬件确实可用。
 
 模块级缓存，整个进程生命周期只检测一次（与 ffmpeg_utils._resolved 同模式）。
 """
@@ -30,7 +29,7 @@ class GpuInfo:
     """显卡检测结果。"""
     vendor: str = "none"     # nvidia / amd / intel / none
     label: str = ""          # 显卡名称，如 "NVIDIA GeForce RTX 3060"
-    encoder: str = "libx264" # 实际使用的视频编码器
+    encoder: str = "h264_nvenc" # 实际使用的视频编码器
     available: bool = False  # 是否启用了 GPU 编码
 
 
@@ -135,52 +134,32 @@ def _test_encoder(encoder: str) -> bool:
 def _detect() -> GpuInfo:
     if not ffmpeg_available():
         logger.info("gpu_accel_disabled", reason="ffmpeg_unavailable")
-        return GpuInfo()
+        return GpuInfo(encoder="h264_nvenc", available=False)
 
     encoders = _ffmpeg_encoders()
     vendor, label = _pick_gpu(_list_video_controllers())
 
-    # 候选编码器按厂商优先级
-    candidates: list[str] = []
-    if vendor == "nvidia" and "h264_nvenc" in encoders:
-        candidates.append("h264_nvenc")
-    if vendor == "amd" and "h264_amf" in encoders:
-        candidates.append("h264_amf")
-    # 兜底：厂商没识别出但 ffmpeg 有 nvenc/amf 也试一下（OEM 名字不规范时）
-    if not candidates and "h264_nvenc" in encoders:
-        candidates.append("h264_nvenc")
-    if not candidates and "h264_amf" in encoders:
-        candidates.append("h264_amf")
-
-    chosen = ""
-    for enc in candidates:
-        if _test_encoder(enc):
-            chosen = enc
-            break
-
-    if chosen:
-        logger.info("gpu_accel_enabled", vendor=vendor, label=label, encoder=chosen)
-        return GpuInfo(vendor=vendor, label=label, encoder=chosen, available=True)
-
-    logger.info("gpu_accel_disabled", reason="no_usable_encoder", vendor=vendor, label=label)
-    return GpuInfo(vendor=vendor, label=label, encoder="libx264", available=False)
+    available = "h264_nvenc" in encoders and _test_encoder("h264_nvenc")
+    if available:
+        logger.info("gpu_accel_enabled", vendor=vendor, label=label, encoder="h264_nvenc")
+    else:
+        logger.warning(
+            "gpu_accel_forced_unavailable",
+            reason="h264_nvenc_unusable",
+            vendor=vendor,
+            label=label,
+        )
+    return GpuInfo(vendor=vendor, label=label, encoder="h264_nvenc", available=available)
 
 
 def encode_args() -> list[str]:
     """返回当前应使用的视频编码参数段，可直接展开进 ffmpeg 命令列表。
 
     nvenc: -c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq 23 -b:v 0
-    amf  : -c:v h264_amf  -quality balanced -rc cqp -qp_i 23 -qp_p 23 -qp_b 23
-    cpu  : -c:v libx264   -crf 23
     """
-    info = _detect()
-    if info.encoder == "h264_nvenc":
-        return ["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
-                "-rc", "vbr", "-cq", "23", "-b:v", "0"]
-    if info.encoder == "h264_amf":
-        return ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp",
-                "-qp_i", "23", "-qp_p", "23", "-qp_b", "23"]
-    return ["-c:v", "libx264", "-crf", "23"]
+    _detect()
+    return ["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
+            "-rc", "vbr", "-cq", "23", "-b:v", "0"]
 
 
 def gpu_info() -> dict:

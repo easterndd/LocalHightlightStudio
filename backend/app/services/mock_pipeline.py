@@ -13,6 +13,7 @@ from pathlib import Path
 from app.core.logging import get_logger
 from app.core.settings import settings
 from app.media.ffmpeg_utils import ffmpeg_available, render_clip
+from app.pipeline.messages import stage_message
 from app.services.config_service import get_app_config
 from app.services.job_repository import (
     get_job,
@@ -22,7 +23,8 @@ from app.services.job_repository import (
     update_job_status,
     update_video_task,
 )
-from app.services.pipeline_service import ensure_concat
+from app.services.artifact_cleanup import ArtifactCleanupPolicy, cleanup_job_artifacts
+from app.services.pipeline_service import _collect_output_documents, ensure_concat
 from app.services.ws_hub import ws_hub
 from shared.protocol.schemas import (
     JobStatus,
@@ -117,21 +119,50 @@ async def run_mock_job(job_id: str) -> None:
         done, failed, skipped, _total = await get_job_counters(job_id)
         output_root = Path(job.output_root)
         output_root.mkdir(parents=True, exist_ok=True)
-        summary_path = output_root / "job_summary.json"
+        config = await get_app_config()
+        outputs = _collect_output_documents(output_root)
+        cleanup_result = cleanup_job_artifacts(
+            output_root,
+            ArtifactCleanupPolicy(
+                cleanup_intermediate_files=bool(getattr(config, "cleanup_intermediate_files", True)),
+                keep_concat_cache=bool(getattr(config, "keep_concat_cache", False)),
+                keep_source_tail_cache=bool(getattr(config, "keep_source_tail_cache", False)),
+                keep_watermark_cache=bool(getattr(config, "keep_watermark_cache", False)),
+                keep_generated_metadata=bool(getattr(config, "keep_generated_metadata", False)),
+                keep_job_summary=False,
+            ),
+        )
+        summary_dir = output_root / "_jobs" / job_id
+        summary_dir.mkdir(parents=True, exist_ok=True)
+        summary_path = summary_dir / "job_summary.json"
         summary_path.write_text(
             json.dumps(
                 {
                     "job_id": job_id,
+                    "output_root": str(output_root),
                     "done": done,
                     "failed": failed,
                     "skipped": skipped,
                     "pipeline": "mock",
+                    "outputs": outputs,
+                    "cleanup": cleanup_result,
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 },
                 ensure_ascii=False,
                 indent=2,
             ),
             encoding="utf-8",
+        )
+        cleanup_job_artifacts(
+            output_root,
+            ArtifactCleanupPolicy(
+                cleanup_intermediate_files=bool(getattr(config, "cleanup_intermediate_files", True)),
+                keep_concat_cache=bool(getattr(config, "keep_concat_cache", False)),
+                keep_source_tail_cache=bool(getattr(config, "keep_source_tail_cache", False)),
+                keep_watermark_cache=bool(getattr(config, "keep_watermark_cache", False)),
+                keep_generated_metadata=False,
+                keep_job_summary=False,
+            ),
         )
         await update_job_status(job_id, status=JobStatus.DONE, summary_path=str(summary_path))
         await ws_hub.broadcast(
@@ -198,9 +229,19 @@ async def run_mock_job(job_id: str) -> None:
 
                 percent = round((stage_index + 1) / len(PIPELINE_STAGES) * 100, 1)
                 await update_video_task(task.id, progress=percent)
+                stage_status = stage_message(stage)
                 await ws_hub.broadcast(
                     job_id,
-                    WsVideoProgressEvent(job_id=job_id, video_stem=video_stem, stage=stage, percent=percent),
+                    WsVideoProgressEvent(
+                        job_id=job_id,
+                        video_stem=video_stem,
+                        stage=stage,
+                        percent=percent,
+                        stage_index=stage_status.step,
+                        stage_total=stage_status.total,
+                        stage_name=stage_status.name,
+                        overall_percent=stage_status.overall_percent(percent),
+                    ),
                 )
 
                 # 模拟处理耗时
@@ -213,6 +254,10 @@ async def run_mock_job(job_id: str) -> None:
                         video_stem=video_stem,
                         stage=stage,
                         duration_ms=int(settings.pipeline_stage_delay_sec * 1000),
+                        stage_index=stage_status.step,
+                        stage_total=stage_status.total,
+                        stage_name=stage_status.name,
+                        overall_percent=stage_status.overall_percent(100),
                     ),
                 )
 
@@ -276,21 +321,49 @@ async def run_mock_job(job_id: str) -> None:
 
     # 所有任务处理完毕，生成最终汇总
     done, failed, skipped, _total = await get_job_counters(job_id)
-    summary_path = output_root / "job_summary.json"
+    outputs = _collect_output_documents(output_root)
+    cleanup_result = cleanup_job_artifacts(
+        output_root,
+        ArtifactCleanupPolicy(
+            cleanup_intermediate_files=bool(getattr(config, "cleanup_intermediate_files", True)),
+            keep_concat_cache=bool(getattr(config, "keep_concat_cache", False)),
+            keep_source_tail_cache=bool(getattr(config, "keep_source_tail_cache", False)),
+            keep_watermark_cache=bool(getattr(config, "keep_watermark_cache", False)),
+            keep_generated_metadata=bool(getattr(config, "keep_generated_metadata", False)),
+            keep_job_summary=False,
+        ),
+    )
+    summary_dir = output_root / "_jobs" / job_id
+    summary_dir.mkdir(parents=True, exist_ok=True)
+    summary_path = summary_dir / "job_summary.json"
     summary_path.write_text(
         json.dumps(
             {
                 "job_id": job_id,
+                "output_root": str(output_root),
                 "done": done,
                 "failed": failed,
                 "skipped": skipped,
                 "pipeline": "mock",
+                "outputs": outputs,
+                "cleanup": cleanup_result,
                 "completed_at": datetime.now(timezone.utc).isoformat(),
             },
             ensure_ascii=False,
             indent=2,
         ),
         encoding="utf-8",
+    )
+    cleanup_job_artifacts(
+        output_root,
+        ArtifactCleanupPolicy(
+            cleanup_intermediate_files=bool(getattr(config, "cleanup_intermediate_files", True)),
+            keep_concat_cache=bool(getattr(config, "keep_concat_cache", False)),
+            keep_source_tail_cache=bool(getattr(config, "keep_source_tail_cache", False)),
+            keep_watermark_cache=bool(getattr(config, "keep_watermark_cache", False)),
+            keep_generated_metadata=False,
+            keep_job_summary=False,
+        ),
     )
 
     final_status = JobStatus.CANCELLED if await is_cancel_requested(job_id) else JobStatus.DONE

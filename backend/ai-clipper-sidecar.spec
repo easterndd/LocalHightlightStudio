@@ -20,10 +20,19 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules, collect_dat
 
 # 本地包源码目录（spec 文件位于 backend/ 下，SPECPATH 即 backend/）
 BACKEND_DIR = SPECPATH  # noqa: F821  (PyInstaller 注入)
+PROJECT_ROOT = os.path.abspath(os.path.join(BACKEND_DIR, os.pardir))
 
 datas = []
 binaries = []
 hiddenimports = []
+
+# ---- 内置 FFmpeg：优先从项目 tools/ffmpeg/bin 随包带走，避免用户手动安装 ----
+_ffmpeg_bin = os.path.join(PROJECT_ROOT, "tools", "ffmpeg", "bin")
+if os.path.isdir(_ffmpeg_bin):
+    for _name in ("ffmpeg.exe", "ffprobe.exe", "ffplay.exe"):
+        _fp = os.path.join(_ffmpeg_bin, _name)
+        if os.path.isfile(_fp):
+            datas.append((_fp, os.path.join("ffmpeg", "bin")))
 
 # ---- 重型 / 动态依赖：用 collect_all 收集数据文件、二进制、子模块 ----
 # collect_all 对未安装的包会抛异常，统一 try 吞掉，保证 spec 可移植。

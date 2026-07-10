@@ -95,7 +95,7 @@ def setup_runtime_environment():
     "client_id": "",
     "auth_config_version": 1,
     "input_dir": "",
-    "ending_video": "",
+    "ending_folder": "",
     "duration_max": 12.0,
     "duration_min": 1.1,
     "output_number": 60
@@ -254,7 +254,7 @@ def main():
                         break
         except Exception:
             pass
-    print(f"[INFO] 高光视频处理工具 v{version}")
+    print(f"[INFO] 高光视频处理工具 ")
     print(f"[INFO] 程序目录: {PROJECT_ROOT}")
     print(f"[INFO] 初始化运行环境...")
 

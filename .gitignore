@@ -23,3 +23,9 @@ backend/*.pt
 backend/*.onnx
 backend/*.bin
 backend/*.safetensors
+backend/build_assets/
+tools/ffmpeg/*
+!tools/ffmpeg/.gitkeep
+!tools/ffmpeg/bin/
+tools/ffmpeg/bin/*
+!tools/ffmpeg/bin/.gitkeep

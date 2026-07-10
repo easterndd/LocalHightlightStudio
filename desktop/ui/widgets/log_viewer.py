@@ -380,6 +380,15 @@ class LogViewer(QWidget):
         self.append_log('ERROR', detail, error_code)
         self._write_to_file(f"[{datetime.now().strftime('%H:%M:%S')}] ERROR    {log_message}")
 
+    def append_visible_log(self, level: str, message: str, error_code: int = None):
+        """Append a log line even when user-mode filtering is enabled."""
+        previous_user_mode = self.user_mode
+        self.user_mode = False
+        try:
+            self.append_log(level, message, error_code)
+        finally:
+            self.user_mode = previous_user_mode
+
     def set_upload_on_exit(self, enabled: bool):
         """设置是否在退出时自动上传日志"""
         self._upload_on_exit = enabled

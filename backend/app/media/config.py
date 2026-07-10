@@ -21,4 +21,4 @@ def _safe_ffprobe() -> str:
 
 FFMPEG_EXE = _safe_ffmpeg()
 FFPROBE_EXE = _safe_ffprobe()
-USE_GPU = False
+USE_GPU = True

@@ -4,12 +4,15 @@ v3.0: 拼接优先架构，新的 CreateJobRequest 参数。
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 
 from app.media.ffmpeg_utils import ffmpeg_available, ffmpeg_missing_message
+from app.media.output_resolution import parse_output_resolution
+from app.media.watermark_template import load_template_data, select_template
 from app.services.config_service import get_app_config
 from app.services.job_repository import (
     create_job,
@@ -41,6 +44,51 @@ from shared.protocol.schemas import (
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
 
+def _read_json_file(path: str | Path | None) -> dict:
+    if not path:
+        return {}
+    json_path = Path(path)
+    if not json_path.is_file():
+        return {}
+    try:
+        return json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _load_job_summary(job: JobDetailResponse) -> dict:
+    summary = _read_json_file(job.summary_path)
+    if summary:
+        return summary
+    if not job.output_root:
+        return {}
+    return _read_json_file(Path(job.output_root) / "job_summary.json")
+
+
+def _load_task_manifest(task_output_dir: str) -> dict:
+    return _read_json_file(Path(task_output_dir) / "manifest.json")
+
+
+def _manifest_results_by_output(outputs: list[dict]) -> dict[str, dict]:
+    result: dict[str, dict] = {}
+    for output in outputs:
+        manifest = _read_json_file(output.get("manifest_path") or "")
+        for item in manifest.get("clip_results") or []:
+            output_path = str(item.get("output_path") or "")
+            if output_path:
+                result[output_path] = item
+                result[Path(output_path).name] = item
+    return result
+
+
+def _summary_metrics(summary: dict) -> dict[str, int]:
+    return {
+        "planned_clips": int(summary.get("planned_clips") or 0),
+        "rendered_clips": int(summary.get("rendered_clips") or 0),
+        "failed_clips": int(summary.get("failed_clips") or 0),
+    }
+
+
 # 文件名非法字符（Windows + POSIX 共同的）
 _USER_NAME_INVALID_RE = re.compile(r'[\\/:*?"<>|]')
 
@@ -57,6 +105,82 @@ def _sanitize_user_name(raw: str | None) -> str:
 
 def _payload_extra(payload: CreateJobRequest, key: str, default=None):
     return (getattr(payload, "model_extra", None) or {}).get(key, default)
+
+
+def _payload_value(payload: CreateJobRequest, key: str, default=None):
+    if hasattr(payload, key):
+        value = getattr(payload, key)
+        return default if value is None else value
+    return _payload_extra(payload, key, default)
+
+
+def _validate_external_ending_config(config) -> None:
+    mode = (getattr(config, "highlight_mode", "") or "").strip()
+    if mode not in {"keep_source_tail_append_ending", "trim_source_tail_append_ending"}:
+        return
+    ending_folder = str(getattr(config, "ending_folder", "") or "").strip()
+    if not ending_folder:
+        raise HTTPException(status_code=400, detail="当前高光处理模式需要选择外部片尾文件夹")
+    folder = Path(ending_folder)
+    if not folder.is_dir():
+        raise HTTPException(status_code=400, detail=f"外部片尾文件夹不存在: {ending_folder}")
+    video_exts = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
+    if not any(path.is_file() and path.suffix.lower() in video_exts for path in folder.iterdir()):
+        raise HTTPException(status_code=400, detail=f"外部片尾文件夹内没有支持的视频文件: {ending_folder}")
+
+
+def _validate_output_dir_writable(output_dir: str | None) -> None:
+    if not output_dir:
+        return
+    path = Path(output_dir)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".lhs_write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"输出目录不可写: {output_dir}") from exc
+
+
+def _validate_watermark_config(config) -> None:
+    if not bool(getattr(config, "watermark_enabled", False)):
+        return
+    template_path = str(getattr(config, "watermark_template_path", "") or "").strip()
+    template_id = str(getattr(config, "watermark_template_id", "") or "").strip()
+    if not template_path:
+        raise HTTPException(status_code=400, detail="已启用水印，但未选择水印模板文件")
+    if not Path(template_path).is_file():
+        raise HTTPException(status_code=400, detail=f"水印模板文件不存在: {template_path}")
+    try:
+        data = load_template_data(template_path)
+        selected = select_template(data, template_id or None, 1080, 1920)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"水印模板无法读取: {template_path}") from exc
+    if template_id and selected.get("id") != template_id:
+        raise HTTPException(status_code=400, detail=f"水印模板不存在: {template_id}")
+
+
+def _validate_output_resolution_config(config) -> None:
+    mode = (getattr(config, "output_resolution_mode", "source") or "source").strip().lower()
+    if mode in {"", "source", "auto", "none"}:
+        return
+    try:
+        if mode == "custom":
+            width = int(getattr(config, "output_width", 0) or 0)
+            height = int(getattr(config, "output_height", 0) or 0)
+            parse_output_resolution(f"{width}x{height}")
+        else:
+            preset = getattr(config, "output_resolution_preset", "portrait_720p") or "portrait_720p"
+            parse_output_resolution(preset)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"输出分辨率配置无效: {exc}") from exc
+
+
+def _validate_create_job_config(config, output_dir: str | None) -> None:
+    _validate_external_ending_config(config)
+    _validate_output_dir_writable(output_dir)
+    _validate_watermark_config(config)
+    _validate_output_resolution_config(config)
 
 
 @router.post("/scan", response_model=ScanPreviewResponse)
@@ -135,16 +259,23 @@ async def create_job_endpoint(payload: CreateJobRequest) -> CreateJobResponse:
     if a + b + c == 0:
         a = 1
 
-    if episode_range != config.episode_range:
+    if episode_range > 0 and episode_range != config.episode_range:
         config_updates["episode_range"] = max(1, min(episode_range, 50))
-    episode_start = int(_payload_extra(payload, "episode_start", getattr(config, "episode_start", 1)) or 1)
-    episode_end = int(_payload_extra(payload, "episode_end", getattr(config, "episode_end", episode_range)) or episode_range)
+    episode_start = int(_payload_value(payload, "episode_start", getattr(config, "episode_start", 1)) or 1)
+    episode_end = int(_payload_value(payload, "episode_end", getattr(config, "episode_end", 0)) or 0)
     episode_start = max(1, min(episode_start, 50))
-    episode_end = max(episode_start, min(episode_end, 50))
+    episode_end = 0 if episode_end <= 0 else max(episode_start, min(episode_end, 50))
     if episode_start != getattr(config, "episode_start", 1):
         config_updates["episode_start"] = episode_start
-    if episode_end != getattr(config, "episode_end", 15):
+    if episode_end != getattr(config, "episode_end", 0):
         config_updates["episode_end"] = episode_end
+    duration_min = max(0.1, min(float(_payload_value(payload, "duration_min", getattr(config, "duration_min", 2.0)) or 2.0), 60.0))
+    duration_max = max(duration_min + 0.1, min(float(_payload_value(payload, "duration_max", getattr(config, "duration_max", 14.0)) or 14.0), 120.0))
+    output_number = max(1, min(int(_payload_value(payload, "output_number", a + b + c) or (a + b + c)), 50))
+    if a + b + c != output_number:
+        a = max(0, min(50, round(output_number * 0.30)))
+        b = max(0, min(50, round(output_number * 0.50)))
+        c = max(0, output_number - a - b)
     if a != config.clip_count_a:
         config_updates["clip_count_a"] = a
     if b != config.clip_count_b:
@@ -157,17 +288,32 @@ async def create_job_endpoint(payload: CreateJobRequest) -> CreateJobResponse:
         config_updates["first_episode_clips"] = fec
     if bool(payload.first_episode_random) != bool(config.first_episode_random):
         config_updates["first_episode_random"] = bool(payload.first_episode_random)
+    if duration_min != getattr(config, "duration_min", 2.0):
+        config_updates["duration_min"] = duration_min
+    if duration_max != getattr(config, "duration_max", 14.0):
+        config_updates["duration_max"] = duration_max
+    if output_number != getattr(config, "output_number", 30):
+        config_updates["output_number"] = output_number
     for key in (
         "watermark_enabled",
         "watermark_template_id",
         "watermark_template_path",
         "highlight_mode",
+        "ending_folder",
         "output_resolution_mode",
         "output_resolution_preset",
         "output_width",
         "output_height",
+        "output_layout_mode",
+        "cleanup_intermediate_files",
+        "keep_concat_cache",
+        "keep_source_tail_cache",
+        "keep_watermark_cache",
+        "deepseek_api_key",
+        "deepseek_base_url",
+        "deepseek_model",
     ):
-        value = _payload_extra(payload, key, None)
+        value = _payload_value(payload, key, None)
         if value is not None and value != getattr(config, key, None):
             config_updates[key] = value
 
@@ -184,6 +330,8 @@ async def create_job_endpoint(payload: CreateJobRequest) -> CreateJobResponse:
     user_name = _sanitize_user_name(raw_name)
     # 输出目录：优先请求参数，其次用 config 中保存的（前端加工配置面板设置），都空则默认时间戳目录
     output_dir = payload.output_dir or getattr(config, "output_dir", None)
+    output_layout_mode = payload.output_layout_mode or getattr(config, "output_layout_mode", "date_flat")
+    _validate_create_job_config(config, output_dir)
     job = await create_job(
         folder_path,
         scan_result,
@@ -192,10 +340,11 @@ async def create_job_endpoint(payload: CreateJobRequest) -> CreateJobResponse:
         episode_end=episode_end,
         user_name=user_name,
         output_dir=output_dir,
+        output_layout_mode=output_layout_mode,
     )
     await job_queue.enqueue(job.id)
 
-    return CreateJobResponse(job_id=job.id, total=job.total, skipped=job.skipped)
+    return CreateJobResponse(job_id=job.id, total=job.total, skipped=job.skipped, output_root=job.output_root)
 
 
 @router.get("/{job_id}", response_model=JobDetailResponse)
@@ -204,7 +353,23 @@ async def get_job_endpoint(job_id: str) -> JobDetailResponse:
     job = await get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    return job
+    summary = _load_job_summary(job)
+    outputs = summary.get("outputs") or []
+    final_status = None
+    if summary.get("final_status"):
+        try:
+            final_status = JobStatus(summary["final_status"])
+        except ValueError:
+            final_status = None
+    return job.model_copy(
+        update={
+            "summary": summary or None,
+            "outputs": outputs,
+            "output_metrics": _summary_metrics(summary),
+            "final_status": final_status,
+            "summary_path": job.summary_path or str(Path(job.output_root) / "job_summary.json"),
+        }
+    )
 
 
 @router.post("/{job_id}/cancel", response_model=CancelJobResponse)
@@ -227,8 +392,62 @@ async def get_job_clips_endpoint(job_id: str):
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
+    summary = _load_job_summary(job)
+    outputs = summary.get("outputs") or []
+    manifest_result_index = _manifest_results_by_output(outputs)
+    clip_results: list[dict] = []
+    clip_failures: list[dict] = []
+
+    if not outputs:
+        for task in job.video_tasks:
+            manifest = _load_task_manifest(task.output_dir)
+            if not manifest:
+                continue
+            outputs.append(
+                {
+                    "drama_name": manifest.get("drama_name") or task.video_stem,
+                    "output_dir": task.output_dir,
+                    "manifest_path": str(Path(task.output_dir) / "manifest.json"),
+                    "planned_clip_count": int(manifest.get("planned_clip_count") or 0),
+                    "rendered_clip_count": int(manifest.get("rendered_clip_count") or 0),
+                    "failed_clip_count": int(manifest.get("failed_clip_count") or 0),
+                    "clip_failures": manifest.get("clip_failures") or [],
+                }
+            )
+            for item in manifest.get("clip_results") or []:
+                output_path = str(item.get("output_path") or "")
+                if output_path:
+                    manifest_result_index[output_path] = item
+                    manifest_result_index[Path(output_path).name] = item
+
+    for output in outputs:
+        manifest = _read_json_file(output.get("manifest_path") or "")
+        clip_results.extend(manifest.get("clip_results") or [])
+        clip_failures.extend(manifest.get("clip_failures") or output.get("clip_failures") or [])
+
     clips = await get_clip_assets_by_job(job_id)
-    return clips
+    enriched_clips = []
+    for clip in clips:
+        item = clip.model_dump()
+        output_path = str(item.get("output_path") or "")
+        postprocess = manifest_result_index.get(output_path) or manifest_result_index.get(Path(output_path).name) or {}
+        item["postprocess"] = postprocess
+        item["watermark_status"] = postprocess.get("watermark_status", "")
+        item["tail_mode"] = postprocess.get("tail_mode", "")
+        item["source_tail_status"] = postprocess.get("source_tail_status", "")
+        item["external_ending_status"] = postprocess.get("external_ending_status", "")
+        item["resolution_status"] = postprocess.get("resolution_status", "")
+        enriched_clips.append(item)
+
+    return {
+        "job_id": job_id,
+        "summary": summary or None,
+        "output_metrics": _summary_metrics(summary),
+        "outputs": outputs,
+        "clips": enriched_clips,
+        "clip_results": clip_results,
+        "clip_failures": clip_failures,
+    }
 
 
 @router.put("/clips/{clip_id}/approve", response_model=ClipAssetActionResponse)

@@ -17,6 +17,12 @@ import requests
 class LocalBackendController:
     """Start or reuse the local FastAPI backend used by LocalHighlightStudio."""
 
+    REQUIRED_CAPABILITIES = {
+        "output_root_contract",
+        "artifact_cleanup",
+        "job_user_name_contract",
+    }
+
     def __init__(self, host: str = "127.0.0.1", port: int = 8765) -> None:
         self.host = host
         self.port = port
@@ -32,7 +38,7 @@ class LocalBackendController:
     def ws_base_url(self) -> str:
         return f"ws://{self.host}:{self.port}"
 
-    def ensure_running(self, timeout_sec: float = 30.0) -> str:
+    def ensure_running(self, timeout_sec: float = 90.0) -> str:
         """Return the backend base URL, starting a local sidecar if needed."""
         if self.is_healthy():
             return self.base_url
@@ -41,7 +47,15 @@ class LocalBackendController:
         backend_dir = self._backend_dir()
         env = os.environ.copy()
         env.setdefault("LICENSE_DEV_SKIP", "on")
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
         env["PYTHONPATH"] = str(backend_dir.parent)
+        build_models_dir = backend_dir / "build_assets" / "models"
+        project_models_dir = backend_dir.parent / "models"
+        env.setdefault(
+            "AICLIP_MODELS_DIR",
+            str(build_models_dir if build_models_dir.is_dir() else project_models_dir),
+        )
         self._prepare_log_file()
 
         self.process = subprocess.Popen(
@@ -60,6 +74,8 @@ class LocalBackendController:
             stdout=self._log_handle or subprocess.DEVNULL,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
 
         deadline = time.time() + timeout_sec
@@ -73,16 +89,31 @@ class LocalBackendController:
                 )
             time.sleep(0.4)
 
+        # Windows can occasionally report transient socket accept failures while
+        # uvicorn is already up. Give a live process one longer final probe
+        # before failing the first job in a batch.
+        if self.process and self.process.poll() is None and self.is_healthy(timeout=10.0):
+            return self.base_url
+
         raise TimeoutError(
             f"Local backend did not become healthy within {timeout_sec:.0f}s"
             f"{self._format_log_tail()}"
         )
 
-    def is_healthy(self) -> bool:
+    def is_healthy(self, timeout: float = 3.0) -> bool:
         try:
-            response = requests.get(f"{self.base_url}/health", timeout=1.0)
-            return response.status_code == 200
+            response = requests.get(f"{self.base_url}/health", timeout=timeout)
+            if response.status_code != 200:
+                return False
+            payload = response.json()
+            capabilities = payload.get("capabilities") or {}
+            return (
+                payload.get("status") == "ok"
+                and all(capabilities.get(name) is True for name in self.REQUIRED_CAPABILITIES)
+            )
         except requests.RequestException:
+            return False
+        except ValueError:
             return False
 
     def stop(self) -> None:

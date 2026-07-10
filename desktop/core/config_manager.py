@@ -39,6 +39,7 @@ LEGACY_HIGHLIGHT_MODE_MAP = {
     "body": HIGHLIGHT_MODE_TRIM_SOURCE_TAIL_APPEND_ENDING,
     "body_tail": HIGHLIGHT_MODE_KEEP_SOURCE_TAIL_APPEND_ENDING,
     "body_independent_tail": HIGHLIGHT_MODE_KEEP_SOURCE_TAIL_ONLY,
+    "save_no_body": HIGHLIGHT_MODE_BODY_ONLY_TO_SOURCE_END,
 }
 
 OUTPUT_RESOLUTION_SOURCE = "source"
@@ -54,6 +55,14 @@ OUTPUT_RESOLUTION_PRESETS = {
     "540p": (540, 960),
     "720p": (720, 1280),
     "1080p": (1080, 1920),
+    "portrait_360p": (360, 640),
+    "portrait_540p": (540, 960),
+    "portrait_720p": (720, 1280),
+    "portrait_1080p": (1080, 1920),
+    "landscape_360p": (640, 360),
+    "landscape_540p": (960, 540),
+    "landscape_720p": (1280, 720),
+    "landscape_1080p": (1920, 1080),
 }
 
 OUTPUT_VARIANT_NORMAL_ONLY = "normal_only"
@@ -70,12 +79,16 @@ class PipelineConfig:
     auth_config_version: int = AUTH_CONFIG_VERSION
     input_dir: str = ""
     ending_video: str = ""
+    ending_folder: str = ""
     timeline_file: str = ""
     duration_max: float = 12.0
     duration_min: float = 1.2
     output_number: int = 60
+    clip_count_a: int = 18
+    clip_count_b: int = 30
+    clip_count_c: int = 12
     episode_start: int = 1
-    episode_end: int = 15
+    episode_end: int = 0
     output_dir: str = ""
     user_name: str = "name"
     ffmpeg_path: str = ""
@@ -88,10 +101,15 @@ class PipelineConfig:
     watermark_template_path: str = ""
     highlight_mode: str = HIGHLIGHT_MODE_KEEP_SOURCE_TAIL_ONLY
     output_resolution_mode: str = OUTPUT_RESOLUTION_SOURCE
-    output_resolution_preset: str = "720p"
+    output_resolution_preset: str = "portrait_720p"
     output_width: int = 0
     output_height: int = 0
     output_variant_mode: str = OUTPUT_VARIANT_NORMAL_ONLY
+    output_layout_mode: str = "date_flat"
+    cleanup_intermediate_files: bool = True
+    keep_concat_cache: bool = False
+    keep_source_tail_cache: bool = False
+    keep_watermark_cache: bool = False
 
 
 class ConfigManager:
@@ -124,10 +142,16 @@ class ConfigManager:
         if migrated_mode:
             data["highlight_mode"] = migrated_mode
             self.config_migrated = True
-        elif not legacy_mode:
+        if not data.get("ending_folder") and data.get("ending_video"):
+            ending_video = str(data.get("ending_video") or "")
+            if os.path.isfile(ending_video):
+                data["ending_folder"] = os.path.dirname(ending_video)
+                data["ending_video"] = ""
+                self.config_migrated = True
+        if not legacy_mode:
             data["highlight_mode"] = (
                 HIGHLIGHT_MODE_TRIM_SOURCE_TAIL_APPEND_ENDING
-                if data.get("ending_video")
+                if data.get("ending_folder")
                 else HIGHLIGHT_MODE_KEEP_SOURCE_TAIL_ONLY
             )
             self.config_migrated = True
@@ -205,11 +229,19 @@ class ConfigManager:
             HIGHLIGHT_MODE_KEEP_SOURCE_TAIL_APPEND_ENDING,
             HIGHLIGHT_MODE_TRIM_SOURCE_TAIL_APPEND_ENDING,
         }
-        if requires_external_ending and not config.ending_video:
-            return False, "当前高光处理模式需要选择外部片尾视频"
+        if requires_external_ending and not config.ending_folder:
+            return False, "当前高光处理模式需要选择外部片尾文件夹"
 
-        if requires_external_ending and config.ending_video and not os.path.exists(config.ending_video):
-            return False, f"片尾视频不存在: {config.ending_video}"
+        if requires_external_ending and not os.path.isdir(config.ending_folder):
+            return False, f"片尾文件夹不存在: {config.ending_folder}"
+        if requires_external_ending:
+            video_exts = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
+            if not any(
+                os.path.isfile(os.path.join(config.ending_folder, name))
+                and os.path.splitext(name)[1].lower() in video_exts
+                for name in os.listdir(config.ending_folder)
+            ):
+                return False, f"片尾文件夹内没有支持的视频文件: {config.ending_folder}"
 
         if config.duration_max <= config.duration_min:
             return False, "Duration_max 必须大于 Duration_min"
@@ -219,6 +251,8 @@ class ConfigManager:
 
         if config.output_number <= 0:
             return False, "输出数量必须大于 0"
+        if config.clip_count_a + config.clip_count_b + config.clip_count_c != config.output_number:
+            return False, "A/B/C 产出数量之和必须等于期望输出数量"
 
         valid, message = self._validate_output_resolution(config)
         if not valid:
@@ -242,7 +276,7 @@ class ConfigManager:
         if mode == OUTPUT_RESOLUTION_SOURCE:
             return True, ""
         if mode == OUTPUT_RESOLUTION_PRESET:
-            preset = getattr(config, "output_resolution_preset", "720p")
+            preset = getattr(config, "output_resolution_preset", "portrait_720p")
             if preset not in OUTPUT_RESOLUTION_PRESETS:
                 return False, f"输出分辨率预设必须是 {list(OUTPUT_RESOLUTION_PRESETS)} 之一"
             return True, ""
@@ -257,8 +291,8 @@ class ConfigManager:
             return False, "输出宽度必须在 180-2160 之间"
         if not (320 <= height <= 3840):
             return False, "输出高度必须在 320-3840 之间"
-        if width * 16 != height * 9:
-            return False, "输出分辨率必须是 9:16，例如 360x640、540x960、720x1280、1080x1920"
+        if width * 16 != height * 9 and width * 9 != height * 16:
+            return False, "输出分辨率必须是 9:16 或 16:9，例如 1080x1920、1920x1080"
         return True, ""
 
 
@@ -276,12 +310,16 @@ def get_default_config() -> PipelineConfig:
         auth_config_version=AUTH_CONFIG_VERSION,
         input_dir="",
         ending_video="",
+        ending_folder="",
         timeline_file=timeline_file,
         duration_max=8.0,
         duration_min=1.2,
         output_number=60,
+        clip_count_a=18,
+        clip_count_b=30,
+        clip_count_c=12,
         episode_start=1,
-        episode_end=15,
+        episode_end=0,
         output_dir="",
         user_name="name",
         ffmpeg_path="",
@@ -290,7 +328,12 @@ def get_default_config() -> PipelineConfig:
         watermark_template_path=os.path.join(project_root, "data", "watermark_templates.json"),
         highlight_mode=HIGHLIGHT_MODE_KEEP_SOURCE_TAIL_ONLY,
         output_resolution_mode=OUTPUT_RESOLUTION_SOURCE,
-        output_resolution_preset="720p",
+        output_resolution_preset="portrait_720p",
         output_width=0,
         output_height=0,
+        output_layout_mode="date_flat",
+        cleanup_intermediate_files=True,
+        keep_concat_cache=False,
+        keep_source_tail_cache=False,
+        keep_watermark_cache=False,
     )

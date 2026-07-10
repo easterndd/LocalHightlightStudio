@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from app.media.ffmpeg_utils import _ffprobe_cmd
 from shared.protocol.schemas import MAX_VIDEO_DURATION_SEC, OUTPUT_FOLDER_NAME
 
 VIDEO_EXTENSIONS = {".m4v", ".mp4", ".webm", ".mkv", ".wmv", ".avi", ".flv", ".mov"}
@@ -57,9 +58,10 @@ async def probe_duration_sec(video_path: Path) -> float:
     """
     import subprocess as _sp
     try:
+        ffprobe = _ffprobe_cmd()
         try:
             process = await asyncio.create_subprocess_exec(
-                "ffprobe",
+                ffprobe,
                 "-v", "error",
                 "-show_entries", "format=duration",
                 "-of", "default=noprint_wrappers=1:nokey=1",
@@ -73,7 +75,7 @@ async def probe_duration_sec(video_path: Path) -> float:
             # Windows + ProactorEventLoop fallback
             def _sync():
                 r = _sp.run(
-                    ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                    [ffprobe, "-v", "error", "-show_entries", "format=duration",
                      "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)],
                     capture_output=True, timeout=30,
                 )
@@ -299,22 +301,40 @@ def is_duration_supported(duration_sec: float) -> bool:
     return duration_sec <= MAX_VIDEO_DURATION_SEC
 
 
-def build_output_root(folder_path: Path, custom: Optional[str] = None) -> Path:
+def build_output_root(
+    folder_path: Path,
+    custom: Optional[str] = None,
+    layout_mode: str = "date_flat",
+    job_id: Optional[str] = None,
+) -> Path:
     """生成输出根目录。
 
     custom 有值：在用户指定目录下再生成时间戳子目录 YYYYMMDD-HH-MM-AI高光输出
                 （与留空时格式一致，避免多次加工覆盖）。
     否则：在源文件夹同级生成时间戳目录 YYYYMMDD-HH-MM-AI高光输出。
     """
+    from datetime import datetime
     from shared.protocol.schemas import build_default_output_folder_name
+
+    now = datetime.now()
     ts_name = build_default_output_folder_name()
+    date_name = now.strftime("%Y%m%d")
+    time_name = now.strftime("%H-%M")
+    job_short = (job_id or "").replace("-", "")[:8] or "local"
+    mode = (layout_mode or "date_flat").strip().lower()
     if custom:
-        p = Path(custom)
+        base = Path(custom)
         # 相对路径：相对源文件夹父目录解析
-        if not p.is_absolute():
-            p = folder_path.parent / p
-        return p / ts_name
-    return folder_path.parent / ts_name
+        if not base.is_absolute():
+            base = folder_path.parent / base
+    else:
+        base = folder_path.parent
+
+    if mode == "date_batch":
+        return base / date_name / f"{time_name}-batch-{job_short}"
+    if mode == "date_flat":
+        return base / date_name
+    return base / ts_name
 
 
 def assert_valid_job_folder(folder_path: Path) -> None:

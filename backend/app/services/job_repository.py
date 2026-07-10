@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.core.database import execute, executemany, fetch_all, fetch_one
-from app.services.video_scan import ScannedVideo, ScannedDrama, ScanResult, build_output_root
+from app.services.video_scan import ScannedVideo, ScannedDrama, ScanResult, build_output_root, sanitize_stem
 from shared.protocol.schemas import (
     ClipAssetStatus,
     ClipAssetSummary,
@@ -27,6 +27,28 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _allocate_drama_output_dir(
+    output_root: Path,
+    safe_drama_name: str,
+    reserved_names: set[str] | None = None,
+) -> tuple[str, Path]:
+    """Allocate a non-destructive output directory for one drama run.
+
+    A date-based output root is shared by repeated jobs.  Never reuse an
+    existing drama directory because it contains clips and manifests from a
+    previous run.  Keep the first run's name unchanged and suffix subsequent
+    runs with ``_1``, ``_2``, ... .
+    """
+    reserved_names = reserved_names or set()
+    index = 0
+    while True:
+        output_name = safe_drama_name if index == 0 else f"{safe_drama_name}_{index}"
+        candidate = output_root / output_name
+        if output_name not in reserved_names and not candidate.exists():
+            return output_name, candidate
+        index += 1
+
+
 def _row_to_job_summary(row) -> JobSummary:
     return JobSummary(
         id=row["id"],
@@ -37,6 +59,7 @@ def _row_to_job_summary(row) -> JobSummary:
         done=row["done"],
         failed=row["failed"],
         skipped=row["skipped"],
+        user_name=row["user_name"] or "name",
     )
 
 
@@ -50,6 +73,7 @@ async def create_job(
     concat_durations: dict[str, float] | None = None,
     user_name: str = "name",
     output_dir: str | None = None,
+    output_layout_mode: str = "date_flat",
 ) -> JobDetailResponse:
     """
     创建新任务记录。
@@ -64,19 +88,33 @@ async def create_job(
         concat_durations = {}
 
     job_id = str(uuid.uuid4())
-    output_root = build_output_root(folder_path, custom=output_dir)
+    output_root = build_output_root(
+        folder_path,
+        custom=output_dir,
+        layout_mode=output_layout_mode,
+        job_id=job_id,
+    )
     now = _now()
     skipped_count = 0
     video_rows = []
     task_summaries = []
     total_tasks = len(scan_result.dramas)
+    used_output_names: set[str] = set()
 
     from app.services.video_scan import is_duration_supported
     ep_start = max(1, int(episode_start or 1))
-    ep_end = max(ep_start, int(episode_end or episode_range or ep_start))
+    requested_ep_end = int(episode_end or 0)
+    fallback_range_end = max(ep_start, int(episode_range or ep_start))
+
+    def _episode_end_for(drama: ScannedDrama) -> int:
+        ep_end = len(drama.episodes) if requested_ep_end <= 0 else max(ep_start, requested_ep_end)
+        if requested_ep_end <= 0 and episode_range:
+            ep_end = max(ep_end, fallback_range_end)
+        return ep_end
 
     for drama in scan_result.dramas:
         # 取前 N 集
+        ep_end = _episode_end_for(drama)
         selected_episodes = drama.episodes[ep_start - 1 : ep_end]
         if not selected_episodes:
             skipped_count += 1
@@ -102,8 +140,14 @@ async def create_job(
 
         task_id = str(uuid.uuid4())
         # 拼接视频路径
-        concat_path = output_root / drama.name / f"_concat_{drama.name}.mp4"
-        output_dir = output_root / drama.name
+        safe_drama_name = sanitize_stem(drama.name)
+        safe_drama_name, output_dir = _allocate_drama_output_dir(
+            output_root,
+            safe_drama_name,
+            used_output_names,
+        )
+        used_output_names.add(safe_drama_name)
+        concat_path = output_dir / f"_concat_{safe_drama_name}.mp4"
 
         # episode_time_map
         time_map = episode_time_maps.get(drama.name, [])
@@ -169,6 +213,7 @@ async def create_job(
     # 更新 drama 关联字段和 episode_time_map
     task_idx = 0
     for drama in scan_result.dramas:
+        ep_end = _episode_end_for(drama)
         selected_episodes = drama.episodes[ep_start - 1 : ep_end]
         if not selected_episodes:
             continue
@@ -213,6 +258,7 @@ async def create_job(
         done=0,
         failed=0,
         skipped=skipped_count,
+        user_name=user_name,
         video_tasks=task_summaries,
     )
 

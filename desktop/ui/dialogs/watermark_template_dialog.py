@@ -13,6 +13,7 @@ from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPen, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QCompleter,
     QColorDialog,
     QComboBox,
     QDialog,
@@ -47,24 +48,34 @@ ROLE_LABELS = {
     "custom_text": "自定义文本",
 }
 
-_FONT_OPTIONS_CACHE: Optional[list] = None
+_FONT_OPTIONS_CACHE: dict[str, list] = {}
 
 
-def get_font_options(force_refresh: bool = False) -> list:
+def get_font_options(force_refresh: bool = False, compatible_text: str = "") -> list:
     global _FONT_OPTIONS_CACHE
-    if _FONT_OPTIONS_CACHE is not None and not force_refresh:
-        return _FONT_OPTIONS_CACHE
+    cache_key = compatible_text or ""
+    if cache_key in _FONT_OPTIONS_CACHE and not force_refresh:
+        return _FONT_OPTIONS_CACHE[cache_key]
     try:
         from core.font_discovery import get_font_list
-        _FONT_OPTIONS_CACHE = get_font_list()
+        _FONT_OPTIONS_CACHE[cache_key] = get_font_list(compatible_text=compatible_text)
     except (ImportError, ModuleNotFoundError):
-        _FONT_OPTIONS_CACHE = [
+        _FONT_OPTIONS_CACHE[cache_key] = [
             "Microsoft YaHei",
             "SimHei",
             "SimSun",
             "思源黑体",
         ]
-    return _FONT_OPTIONS_CACHE
+    return _FONT_OPTIONS_CACHE[cache_key]
+
+
+def compatible_font_family(font_family: str, text: str) -> str:
+    try:
+        from core.font_discovery import resolve_font_for_text
+        family, _ = resolve_font_for_text(font_family or "Microsoft YaHei", text or "")
+        return family
+    except (ImportError, ModuleNotFoundError):
+        return font_family or "Microsoft YaHei"
 
 
 def layer_label(layer, index=0):
@@ -104,6 +115,9 @@ class WatermarkCanvas(QWidget):
         self._update_timer.setInterval(16)
         self._update_timer.timeout.connect(self._do_update)
         self._fast_update = False
+        self._last_hit_pos = QPointF(-9999, -9999)
+        self._hit_cycle_ids = []
+        self._hit_cycle_index = -1
 
     def sizeHint(self):
         return QSize(520, 760)
@@ -152,17 +166,16 @@ class WatermarkCanvas(QWidget):
                 self._resizing = True
                 self._active_handle = handle
                 return
-        for layer in reversed(self.template.get("layers", [])):
-            if not layer.get("enabled", True):
-                continue
+        hit_layers = self._hit_layers_at(event.position())
+        if hit_layers:
+            layer = self._pick_hit_layer(event.position(), hit_layers)
+            self.selected_layer_id = layer.get("id", "")
+            self.layerSelected.emit(self.selected_layer_id)
+            self._dragging = True
             rect = self._layer_rect(layer)
-            if rect.contains(event.position()):
-                self.selected_layer_id = layer.get("id", "")
-                self.layerSelected.emit(self.selected_layer_id)
-                self._dragging = True
-                self._drag_offset = event.position() - rect.center()
-                self.update()
-                return
+            self._drag_offset = event.position() - rect.center()
+            self.update()
+            return
 
     def mouseMoveEvent(self, event):
         layer = self._find_layer(self.selected_layer_id)
@@ -219,12 +232,13 @@ class WatermarkCanvas(QWidget):
 
     def _paint_text_layer(self, painter, layer, selected):
         rect = self._layer_rect(layer)
-        font = QFont(layer.get("font_family", "Microsoft YaHei"), self._widget_font_size(layer))
+        text = render_text(layer.get("text", ""))
+        font_family = compatible_font_family(layer.get("font_family", "Microsoft YaHei"), text)
+        font = QFont(font_family, self._widget_font_size(layer))
         font.setBold(int(layer.get("font_weight", 500)) >= 700)
         font.setItalic(bool(layer.get("italic", False)))
         font.setUnderline(bool(layer.get("underline", False)))
         painter.setFont(font)
-        text = render_text(layer.get("text", ""))
         if layer.get("direction") == "vertical":
             text = "\n".join(list(text))
         align = Qt.AlignmentFlag.AlignVCenter
@@ -344,6 +358,24 @@ class WatermarkCanvas(QWidget):
             if layer.get("id") == layer_id:
                 return layer
         return None
+
+    def _hit_layers_at(self, point):
+        layers = []
+        for layer in reversed(self.template.get("layers", [])):
+            if layer.get("enabled", True) and self._layer_rect(layer).contains(point):
+                layers.append(layer)
+        return layers
+
+    def _pick_hit_layer(self, point, hit_layers):
+        hit_ids = [layer.get("id", "") for layer in hit_layers]
+        same_spot = (point - self._last_hit_pos).manhattanLength() <= 4
+        if same_spot and hit_ids == self._hit_cycle_ids and len(hit_layers) > 1:
+            self._hit_cycle_index = (self._hit_cycle_index + 1) % len(hit_layers)
+        else:
+            self._hit_cycle_ids = hit_ids
+            self._hit_cycle_index = 0
+        self._last_hit_pos = QPointF(point)
+        return hit_layers[self._hit_cycle_index]
 
     def _delete_rect(self, rect):
         return QRectF(rect.right() - 9, rect.top() - 13, 18, 18)
@@ -508,6 +540,72 @@ class TemplatePreviewCard(QFrame):
             painter.drawPixmap(rect, self._thumbnail, QRectF(self._thumbnail.rect()))
 
 
+class LayerListItem(QWidget):
+    changed = pyqtSignal()
+    selected = pyqtSignal(str)
+
+    def __init__(self, layer, index, depth_label, parent=None):
+        super().__init__(parent)
+        self.layer = layer
+        self.index = index
+        self.depth_label = depth_label
+        self.setObjectName("layerListItem")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._build_ui()
+        self.set_layer(layer, index, depth_label)
+
+    def _build_ui(self):
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(8)
+        self.enabled = QCheckBox()
+        self.enabled.toggled.connect(self._on_enabled_changed)
+        text_layout = QVBoxLayout()
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        text_layout.setSpacing(2)
+        self.title = QLabel()
+        self.title.setObjectName("layerListTitle")
+        self.meta = QLabel()
+        self.meta.setObjectName("layerListMeta")
+        text_layout.addWidget(self.title)
+        text_layout.addWidget(self.meta)
+        layout.addWidget(self.enabled)
+        layout.addLayout(text_layout, 1)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.selected.emit(self.layer.get("id", ""))
+        super().mousePressEvent(event)
+
+    def set_layer(self, layer, index=None, depth_label=None):
+        self.layer = layer
+        if index is not None:
+            self.index = index
+        if depth_label is not None:
+            self.depth_label = depth_label
+        self.enabled.blockSignals(True)
+        self.enabled.setChecked(bool(layer.get("enabled", True)))
+        self.enabled.blockSignals(False)
+        icon = "图" if layer.get("type") == "image" else "文"
+        self.title.setText(f"{self.depth_label} · {layer_label(layer, self.index)}")
+        if layer.get("type") == "image":
+            self.meta.setText(f"{icon} · {int(layer.get('width', 0))} × {int(layer.get('height', 0))}")
+        else:
+            self.meta.setText(f"{icon} · {layer.get('font_family', 'Microsoft YaHei')} · {int(layer.get('font_size', 0))} pt")
+
+    def set_selected_state(self, selected):
+        self.setProperty("selected", bool(selected))
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def apply_to_layer(self):
+        self.layer["enabled"] = self.enabled.isChecked()
+
+    def _on_enabled_changed(self, checked):
+        self.layer["enabled"] = checked
+        self.changed.emit()
+
+
 class LayerEditor(QWidget):
     changed = pyqtSignal()
     selected = pyqtSignal(str)
@@ -560,14 +658,19 @@ class LayerEditor(QWidget):
         text_row.addWidget(self.count_label)
         layout.addLayout(text_row)
 
-        self.font_combo = QComboBox()
-        self.font_combo.addItems(get_font_options())
-        self.font_combo.setEditable(True)
-        self.font_combo.setInsertPolicy(QComboBox.InsertPolicy.InsertAlphabetically)
-        # 字号改为下拉框
-        self.font_size = QComboBox()
-        for size in [12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 88, 96, 108, 120, 132, 140]:
-            self.font_size.addItem(str(size), size)
+        self._font_items = list(get_font_options(compatible_text=render_text(layer.get("text", ""))))
+        self.font_search = QLineEdit()
+        self.font_search.setObjectName("fontSearch")
+        self.font_search.setPlaceholderText("搜索字体，例如 YaHei / Arial / 黑体")
+        self.font_search.setClearButtonEnabled(True)
+        self._font_completion = self._font_completer()
+        self.font_search.setCompleter(self._font_completion)
+        self.font_search.setToolTip("输入关键字搜索字体，回车或点击候选后应用")
+        self.font_size = QSpinBox()
+        self.font_size.setRange(8, 220)
+        self.font_size.setSingleStep(2)
+        self.font_size.setSuffix(" pt")
+        self.font_size.setToolTip("直接输入或用上下箭头调整字号")
         self.color_btn = QPushButton()
         self.color_btn.setFixedSize(32, 28)
         font_row = QHBoxLayout()
@@ -575,7 +678,7 @@ class LayerEditor(QWidget):
         font_label = QLabel("字体")
         font_label.setFixedWidth(34)
         font_row.addWidget(font_label)
-        font_row.addWidget(self.font_combo, 1)
+        font_row.addWidget(self.font_search, 1)
         layout.addLayout(font_row)
         size_row = QHBoxLayout()
         size_row.setSpacing(6)
@@ -624,9 +727,10 @@ class LayerEditor(QWidget):
         layout.addLayout(style_row)
 
         self.enabled.toggled.connect(self._emit)
-        self.text.textChanged.connect(self._emit)
-        self.font_combo.currentTextChanged.connect(self._emit)
-        self.font_size.currentIndexChanged.connect(self._emit)
+        self.text.textChanged.connect(self._on_layer_text_changed)
+        self.font_search.textChanged.connect(self._on_font_text_changed)
+        self._font_completion.activated[str].connect(self._on_font_completed)
+        self.font_size.valueChanged.connect(self._emit)
         self.opacity_slider.valueChanged.connect(self.on_opacity_changed)
         self.color_btn.clicked.connect(self.pick_color)
         for button in (self.bold, self.italic, self.underline, self.align_left, self.align_center, self.align_right, self.vertical):
@@ -651,22 +755,16 @@ class LayerEditor(QWidget):
         self.layer = layer
         self.title.setText(layer_label(layer, self.index))
         self.remove_btn.setVisible(layer.get("role") == "custom_text")
-        widgets = [self.enabled, self.text, self.font_combo, self.font_size, self.bold, self.italic, self.underline, self.align_left, self.align_center, self.align_right, self.vertical, self.opacity_slider]
+        widgets = [self.enabled, self.text, self.font_search, self.font_size, self.bold, self.italic, self.underline, self.align_left, self.align_center, self.align_right, self.vertical, self.opacity_slider]
         for widget in widgets:
             widget.blockSignals(True)
         self.enabled.setChecked(bool(layer.get("enabled", True)))
         self.text.setText(str(layer.get("text", "")))
-        family = layer.get("font_family", "Microsoft YaHei")
-        if self.font_combo.findText(family) < 0:
-            self.font_combo.addItem(family)
-        self.font_combo.setCurrentText(family)
-        # 设置字号下拉框
+        family = compatible_font_family(layer.get("font_family", "Microsoft YaHei"), render_text(layer.get("text", "")))
+        layer["font_family"] = family
+        self.font_search.setText(family)
         size_val = int(layer.get("font_size", 42))
-        idx = self.font_size.findData(size_val)
-        if idx < 0:
-            self.font_size.addItem(str(size_val), size_val)
-            idx = self.font_size.findData(size_val)
-        self.font_size.setCurrentIndex(idx)
+        self.font_size.setValue(max(self.font_size.minimum(), min(self.font_size.maximum(), size_val)))
         # 设置透明度
         opacity = int(round(float(layer.get("opacity", 1.0)) * 100))
         self.opacity_slider.setValue(opacity)
@@ -695,9 +793,9 @@ class LayerEditor(QWidget):
         self.layer["enabled"] = self.enabled.isChecked()
         self.layer["text"] = self.text.text()
         self.layer["max_length"] = 30
-        self.layer["font_family"] = self.font_combo.currentText()
-        # 从下拉框获取字号
-        self.layer["font_size"] = self.font_size.currentData() if self.font_size.currentData() else 42
+        raw_font = self.font_search.text().strip() or "Microsoft YaHei"
+        self.layer["font_family"] = compatible_font_family(raw_font, render_text(self.text.text()))
+        self.layer["font_size"] = self.font_size.value()
         self.layer["font_weight"] = 700 if self.bold.isChecked() else 500
         self.layer["italic"] = self.italic.isChecked()
         self.layer["underline"] = self.underline.isChecked()
@@ -711,6 +809,16 @@ class LayerEditor(QWidget):
         self.opacity_label.setText(f"透明度: {value}%")
         self.apply_to_layer()
         self.changed.emit()
+
+    def _font_completer(self):
+        completer = QCompleter(self._font_items, self)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setMaxVisibleItems(8)
+        popup = completer.popup()
+        popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        popup.setTextElideMode(Qt.TextElideMode.ElideRight)
+        return completer
 
     def pick_color(self):
         color = QColorDialog.getColor(QColor(self.layer.get("color", "#FFFFFF")), self, "选择文字颜色")
@@ -732,13 +840,42 @@ class LayerEditor(QWidget):
 
     def _refresh_fonts(self):
         global _FONT_OPTIONS_CACHE
-        _FONT_OPTIONS_CACHE = None
-        items = get_font_options(force_refresh=True)
-        current_font = self.font_combo.currentText()
-        self.font_combo.clear()
-        self.font_combo.addItems(items)
-        self.font_combo.setCurrentText(current_font)
+        _FONT_OPTIONS_CACHE = {}
+        items = get_font_options(force_refresh=True, compatible_text=render_text(self.text.text()))
+        self._font_items = list(items)
+        current_font = self.font_search.text()
+        self._font_completion = self._font_completer()
+        self.font_search.setCompleter(self._font_completion)
+        self._font_completion.activated[str].connect(self._on_font_completed)
+        self.font_search.setText(current_font)
         self.changed.emit()
+
+    def _on_font_text_changed(self, *_):
+        compatible_text = render_text(self.text.text())
+        items = get_font_options(compatible_text=compatible_text)
+        if items != self._font_items:
+            self._font_items = list(items)
+            self._font_completion = self._font_completer()
+            self.font_search.setCompleter(self._font_completion)
+            self._font_completion.activated[str].connect(self._on_font_completed)
+        popup = self.font_search.completer().popup()
+        popup.setFixedWidth(self.font_search.width())
+        self._emit()
+
+    def _on_font_completed(self, font_name):
+        self.font_search.setText(font_name)
+        self.font_search.completer().popup().hide()
+        self._emit()
+
+    def _on_layer_text_changed(self, *_):
+        compatible_text = render_text(self.text.text())
+        items = get_font_options(compatible_text=compatible_text)
+        if items != self._font_items:
+            self._font_items = list(items)
+            self._font_completion = self._font_completer()
+            self.font_search.setCompleter(self._font_completion)
+            self._font_completion.activated[str].connect(self._on_font_completed)
+        self._emit()
 
 
 class ImageLayerEditor(QWidget):
@@ -995,9 +1132,11 @@ class ImageLayerEditor(QWidget):
 class WatermarkTemplateDialog(QDialog):
     templateSaved = pyqtSignal(str, str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, initial_template_id: str = ""):
         super().__init__(parent)
         self.store = WatermarkTemplateStore()
+        if initial_template_id and self.store.get_template(initial_template_id):
+            self.store.set_active(initial_template_id)
         active_template = self.store.active_template()
         self.template = copy.deepcopy(active_template)
         self.layer_editors = {}
@@ -1052,7 +1191,25 @@ class WatermarkTemplateDialog(QDialog):
         self.reset_selected_btn.setToolTip("恢复当前选中图层到默认样式和位置")
         self.reset_selected_btn.setFixedSize(56, 28)
         self.reset_selected_btn.clicked.connect(self.reset_selected_layer)
+        self.layer_to_top_btn = QPushButton("置顶")
+        self.layer_to_top_btn.setObjectName("miniActionButton")
+        self.layer_to_top_btn.setToolTip("把当前图层移到最上方")
+        self.layer_to_top_btn.setFixedSize(50, 28)
+        self.layer_to_top_btn.clicked.connect(lambda: self.move_selected_layer("top"))
+        self.layer_up_btn = QPushButton("上移")
+        self.layer_up_btn.setObjectName("miniActionButton")
+        self.layer_up_btn.setToolTip("当前图层上移一层")
+        self.layer_up_btn.setFixedSize(50, 28)
+        self.layer_up_btn.clicked.connect(lambda: self.move_selected_layer("up"))
+        self.layer_down_btn = QPushButton("下移")
+        self.layer_down_btn.setObjectName("miniActionButton")
+        self.layer_down_btn.setToolTip("当前图层下移一层")
+        self.layer_down_btn.setFixedSize(50, 28)
+        self.layer_down_btn.clicked.connect(lambda: self.move_selected_layer("down"))
         header.addWidget(title, 1)
+        header.addWidget(self.layer_down_btn)
+        header.addWidget(self.layer_up_btn)
+        header.addWidget(self.layer_to_top_btn)
         header.addWidget(self.reset_selected_btn)
         layout.addLayout(header)
         self.layer_scroll = QScrollArea()
@@ -1067,6 +1224,20 @@ class WatermarkTemplateDialog(QDialog):
         self.layer_layout.setSpacing(6)
         self.layer_scroll.setWidget(self.layer_container)
 
+        property_title = QLabel("当前属性")
+        property_title.setObjectName("subSectionTitle")
+        self.property_scroll = QScrollArea()
+        self.property_scroll.setObjectName("propertyScroll")
+        self.property_scroll.setWidgetResizable(True)
+        self.property_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.property_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.property_container = QWidget()
+        self.property_layout = QVBoxLayout(self.property_container)
+        self.property_layout.setContentsMargins(0, 0, 6, 0)
+        self.property_layout.setSpacing(6)
+        self.property_scroll.setWidget(self.property_container)
+        self.property_editor = None
+
         buttons_row = QHBoxLayout()
         buttons_row.setSpacing(8)
         self.add_text_btn = QPushButton("+ 添加文本")
@@ -1079,7 +1250,9 @@ class WatermarkTemplateDialog(QDialog):
         self.add_image_btn.clicked.connect(self.add_image_layer)
         buttons_row.addWidget(self.add_text_btn)
         buttons_row.addWidget(self.add_image_btn)
-        layout.addWidget(self.layer_scroll, 1)
+        layout.addWidget(self.layer_scroll, 2)
+        layout.addWidget(property_title)
+        layout.addWidget(self.property_scroll, 3)
         layout.addLayout(buttons_row)
 
         action_row = QHBoxLayout()
@@ -1192,19 +1365,18 @@ class WatermarkTemplateDialog(QDialog):
             if widget:
                 widget.deleteLater()
         self.layer_editors = {}
-        for index, layer in enumerate(self.template.get("layers", [])):
-            if layer.get("type") == "image":
-                editor = ImageLayerEditor(layer, index)
-                editor.replaceRequested.connect(self.replace_image_layer)
-            else:
-                editor = LayerEditor(layer, index)
+        layers = self.template.get("layers", [])
+        top_index = len(layers) - 1
+        for row, layer in enumerate(reversed(layers)):
+            index = top_index - row
+            depth_label = "顶层" if index == top_index else ("底层" if index == 0 else f"第 {index + 1} 层")
+            editor = LayerListItem(layer, index, depth_label)
             editor.changed.connect(self.on_editor_changed)
             editor.selected.connect(self.select_layer)
-            editor.removeRequested.connect(self.remove_layer)
-            editor.reset_btn.clicked.connect(lambda checked=False, lid=layer.get("id"): self.reset_layer(lid))
             self.layer_layout.addWidget(editor)
             self.layer_editors[layer.get("id")] = editor
         self.layer_layout.addStretch()
+        self._rebuild_property_editor()
         self._update_editor_selection()
 
     def _build_preset_templates(self):
@@ -1275,6 +1447,8 @@ class WatermarkTemplateDialog(QDialog):
     def _sync_current_template_fields(self):
         for editor in self.layer_editors.values():
             editor.apply_to_layer()
+        if self.property_editor:
+            self.property_editor.apply_to_layer()
 
     def on_template_selected(self, template_id):
         if not template_id:
@@ -1302,21 +1476,85 @@ class WatermarkTemplateDialog(QDialog):
             card.set_selected_state(not self.selected_preset_id and tid == selected_id)
 
     def on_editor_changed(self):
+        self._refresh_layer_editor_titles()
+        if self.property_editor:
+            layer = next((item for item in self.template.get("layers", []) if item.get("id") == self.property_editor.layer.get("id")), None)
+            if layer:
+                self.property_editor.set_layer(layer)
         self.canvas.request_update()
 
     def on_canvas_layer_changed(self, layer):
         editor = self.layer_editors.get(layer.get("id"))
         if editor:
-            editor.set_layer(layer)
+            self._refresh_layer_editor_titles()
+        if self.property_editor and self.property_editor.layer.get("id") == layer.get("id"):
+            self.property_editor.set_layer(layer)
+            self._refresh_layer_editor_titles()
 
     def select_layer(self, layer_id):
         self.selected_layer_id = layer_id
         self.canvas.select_layer(layer_id)
+        self._rebuild_property_editor()
         self._update_editor_selection()
 
     def _update_editor_selection(self):
         for layer_id, editor in self.layer_editors.items():
             editor.set_selected_state(layer_id == self.selected_layer_id)
+        self._update_layer_order_buttons()
+
+    def _refresh_layer_editor_titles(self):
+        layers = self.template.get("layers", [])
+        top_index = len(layers) - 1
+        for index, layer in enumerate(layers):
+            editor = self.layer_editors.get(layer.get("id"))
+            if not editor:
+                continue
+            depth_label = "顶层" if index == top_index else ("底层" if index == 0 else f"第 {index + 1} 层")
+            editor.set_layer(layer, index, depth_label)
+
+    def _rebuild_property_editor(self):
+        while self.property_layout.count():
+            item = self.property_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+        self.property_editor = None
+        layer = next((item for item in self.template.get("layers", []) if item.get("id") == self.selected_layer_id), None)
+        if not layer:
+            empty = QLabel("选择一个图层后编辑属性")
+            empty.setObjectName("emptyState")
+            empty.setWordWrap(True)
+            self.property_layout.addWidget(empty)
+            self.property_layout.addStretch()
+            return
+        index = self.template.get("layers", []).index(layer)
+        if layer.get("type") == "image":
+            editor = ImageLayerEditor(layer, index)
+            editor.replaceRequested.connect(self.replace_image_layer)
+        else:
+            editor = LayerEditor(layer, index)
+        editor.changed.connect(self.on_property_editor_changed)
+        editor.selected.connect(self.select_layer)
+        editor.removeRequested.connect(self.remove_layer)
+        editor.reset_btn.clicked.connect(lambda checked=False, lid=layer.get("id"): self.reset_layer(lid))
+        self.property_layout.addWidget(editor)
+        self.property_layout.addStretch()
+        self.property_editor = editor
+
+    def on_property_editor_changed(self):
+        self._refresh_layer_editor_titles()
+        self.canvas.request_update()
+
+    def _update_layer_order_buttons(self):
+        layers = self.template.get("layers", [])
+        index = next((i for i, layer in enumerate(layers) if layer.get("id") == self.selected_layer_id), -1)
+        has_selection = index >= 0
+        for button in (self.layer_to_top_btn, self.layer_up_btn, self.layer_down_btn):
+            button.setEnabled(has_selection)
+        if has_selection:
+            self.layer_up_btn.setEnabled(index < len(layers) - 1)
+            self.layer_to_top_btn.setEnabled(index < len(layers) - 1)
+            self.layer_down_btn.setEnabled(index > 0)
 
     def on_size_changed(self):
         if self.size_portrait.isChecked():
@@ -1458,6 +1696,28 @@ class WatermarkTemplateDialog(QDialog):
     def reset_selected_layer(self):
         if self.selected_layer_id:
             self.reset_layer(self.selected_layer_id)
+
+    def move_selected_layer(self, direction):
+        if not self.selected_layer_id:
+            return
+        layers = self.template.get("layers", [])
+        index = next((i for i, layer in enumerate(layers) if layer.get("id") == self.selected_layer_id), -1)
+        if index < 0:
+            return
+        layer = layers.pop(index)
+        if direction == "top":
+            new_index = len(layers)
+        elif direction == "up":
+            new_index = min(len(layers), index + 1)
+        elif direction == "down":
+            new_index = max(0, index - 1)
+        else:
+            new_index = index
+        layers.insert(new_index, layer)
+        self.canvas.set_template(self.template)
+        self.canvas.select_layer(self.selected_layer_id)
+        self._rebuild_layer_editors()
+        self._update_current_template_card()
 
     def apply_preset_template(self, preset_id):
         preset = next((item for item in self.preset_templates if item.get("id") == preset_id), None)
@@ -1773,6 +2033,12 @@ class WatermarkTemplateDialog(QDialog):
             QFrame#sidePanel, QFrame#mainPanel { background:#182235; border:1px solid #263247; border-radius:8px; }
             QWidget#layerEditor { background:#1F2937; border:1px solid #334155; border-radius:8px; }
             QWidget#layerEditor[selected="true"] { border:1px solid #60A5FA; background:#1D314A; }
+            QWidget#layerListItem { background:#101A2B; border:1px solid #2D3A50; border-radius:7px; }
+            QWidget#layerListItem:hover { background:#17243A; border-color:#4B5E7A; }
+            QWidget#layerListItem[selected="true"] { background:#1E3A5F; border:1px solid #60A5FA; }
+            QLabel#layerListTitle { color:#F8FAFC; font-weight:700; }
+            QLabel#layerListMeta { color:#9CA3AF; font-size:12px; }
+            QLabel#emptyState { color:#94A3B8; background:#0F172A; border:1px dashed #334155; border-radius:7px; padding:14px; }
             QFrame#templateCard { background:#1F2937; border:1px solid #334155; border-radius:7px; }
             QFrame#templateCard:hover { border-color:#64748B; background:#263244; }
             QFrame#templateCard[selected="true"] { border:2px solid #3B82F6; background:#1D314A; }
@@ -1793,7 +2059,10 @@ class WatermarkTemplateDialog(QDialog):
             QPushButton#toolButton:checked { background:#2563EB; border-color:#93C5FD; color:white; }
             QLineEdit, QTextEdit, QSpinBox, QComboBox { background:#0F172A; color:#F8FAFC; border:1px solid #334155; border-radius:6px; padding:5px 7px; min-height:24px; selection-background-color:#2563EB; }
             QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QComboBox:focus { border-color:#60A5FA; }
-            QComboBox::drop-down { border:0; width:24px; }
+            QLineEdit#fontSearch { background:#0B1220; border-color:#2563EB; min-height:24px; max-height:28px; }
+            QComboBox::drop-down { subcontrol-origin:padding; subcontrol-position:top right; border-left:1px solid #334155; width:26px; }
+            QComboBox::down-arrow { image:none; width:0; height:0; border-left:5px solid transparent; border-right:5px solid transparent; border-top:6px solid #CBD5E1; margin-right:8px; }
+            QComboBox QAbstractItemView, QCompleter QAbstractItemView { background:#0F172A; color:#F8FAFC; border:1px solid #60A5FA; selection-background-color:#2563EB; outline:0; }
             QCheckBox, QRadioButton { color:#E5E7EB; spacing:8px; background:transparent; }
             QCheckBox::indicator, QRadioButton::indicator { width:16px; height:16px; border:1px solid #64748B; background:#F8FAFC; }
             QCheckBox::indicator { border-radius:4px; }
@@ -1805,10 +2074,10 @@ class WatermarkTemplateDialog(QDialog):
             QScrollArea { border:0; background:transparent; }
             QScrollArea > QWidget > QWidget { background:transparent; }
             QScrollBar:vertical, QScrollBar:horizontal { width:0px; height:0px; } /* 完全隐藏滚动条 */
-            QScrollArea#layerScroll QScrollBar:vertical { width:6px; background:transparent; margin:2px 0; }
-            QScrollArea#layerScroll QScrollBar::handle:vertical { background:#64748B; border-radius:3px; min-height:28px; }
-            QScrollArea#layerScroll QScrollBar::handle:vertical:hover { background:#94A3B8; }
-            QScrollArea#layerScroll QScrollBar::add-line:vertical, QScrollArea#layerScroll QScrollBar::sub-line:vertical { height:0px; }
+            QScrollArea#layerScroll QScrollBar:vertical, QScrollArea#propertyScroll QScrollBar:vertical { width:6px; background:transparent; margin:2px 0; }
+            QScrollArea#layerScroll QScrollBar::handle:vertical, QScrollArea#propertyScroll QScrollBar::handle:vertical { background:#64748B; border-radius:3px; min-height:28px; }
+            QScrollArea#layerScroll QScrollBar::handle:vertical:hover, QScrollArea#propertyScroll QScrollBar::handle:vertical:hover { background:#94A3B8; }
+            QScrollArea#layerScroll QScrollBar::add-line:vertical, QScrollArea#layerScroll QScrollBar::sub-line:vertical, QScrollArea#propertyScroll QScrollBar::add-line:vertical, QScrollArea#propertyScroll QScrollBar::sub-line:vertical { height:0px; }
             QLabel#tips { color:#CBD5E1; background:#0F172A; border:1px solid #334155; border-radius:8px; padding:10px; }
             """
         )

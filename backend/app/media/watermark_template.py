@@ -253,7 +253,7 @@ def layer_to_drawtext_filters(
     center_y = round(offset_y + float(layer.get("y", design_height / 2)) * scale)
     font_size = max(8, round(float(layer.get("font_size", 42)) * scale))
     border_width = max(0, round(float(layer.get("border_width", 2)) * scale))
-    font_path = get_font_path(layer.get("font_family", "Microsoft YaHei"))
+    _, font_path = resolve_font_for_text(layer.get("font_family", "Microsoft YaHei"), text)
     if layer.get("direction") == "vertical":
         chars = [char for char in text if char not in ("\r", "\n")]
         if not chars:
@@ -308,6 +308,15 @@ def get_font_path(font_family: str = "") -> str:
         elif "simsun" in family or "宋体" in family:
             return "C:/Windows/Fonts/simsun.ttc"
         return "C:/Windows/Fonts/msyh.ttc"
+
+
+def resolve_font_for_text(font_family: str = "", text: str = "") -> Tuple[str, str]:
+    try:
+        from .font_discovery import resolve_font_for_text as _resolve_font
+        return _resolve_font(font_family or "Microsoft YaHei", text or "")
+    except ImportError:
+        path = get_font_path(font_family or "Microsoft YaHei")
+        return font_family or "Microsoft YaHei", path
 
 
 def escape_drawtext_text(text: str) -> str:

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from app.core.database import get_config_value, set_config_value
 from app.core.model_paths import local_models_status
@@ -23,6 +24,23 @@ from app.media.ffmpeg_utils import ffmpeg_available, ffmpeg_bin_dir
 from app.media.gpu_accel import gpu_info
 from app.providers.deepseek import normalize_api_key, validate_deepseek_api_key
 from shared.protocol.schemas import AppConfig, AppConfigView, UpdateAppConfigRequest
+
+
+def _load_local_env() -> None:
+    """Load ignored local .env files so secrets stay out of source control."""
+    try:
+        from dotenv import load_dotenv
+    except Exception:
+        return
+
+    backend_dir = Path(__file__).resolve().parents[2]
+    project_root = backend_dir.parent
+    for env_path in (project_root / ".env", backend_dir / ".env"):
+        if env_path.exists():
+            load_dotenv(env_path, override=False)
+
+
+_load_local_env()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -44,11 +62,13 @@ def _apply_hardcoded_config(config: AppConfig) -> AppConfig:
     （通过前端加工配置面板设置，存 DB），不再强制覆盖。
     enable_drama_overlay 也由用户自行配置。
     """
-    return config.model_copy(update={
-        "deepseek_api_key": _HARDCODED_DEEPSEEK_API_KEY,
+    updates = {
         "deepseek_base_url": _HARDCODED_DEEPSEEK_BASE_URL,
         "deepseek_model": _HARDCODED_DEEPSEEK_MODEL,
-    })
+    }
+    if _HARDCODED_DEEPSEEK_API_KEY:
+        updates["deepseek_api_key"] = _HARDCODED_DEEPSEEK_API_KEY
+    return config.model_copy(update=updates)
 
 
 def mask_api_key(key: str) -> str:
@@ -151,7 +171,13 @@ async def update_app_config(payload: AppConfig) -> AppConfig:
         # 切片配置
         "episode_range": max(1, min(payload.episode_range, 50)),
         "episode_start": max(1, min(int(getattr(payload, "episode_start", 1) or 1), 50)),
-        "episode_end": max(1, min(int(getattr(payload, "episode_end", 15) or 15), 50)),
+        "episode_end": max(0, min(int(getattr(payload, "episode_end", 0) or 0), 50)),
+        "duration_min": max(0.1, min(float(getattr(payload, "duration_min", 2.0) or 2.0), 60.0)),
+        "duration_max": max(
+            max(0.1, min(float(getattr(payload, "duration_min", 2.0) or 2.0), 60.0)) + 0.1,
+            min(float(getattr(payload, "duration_max", 14.0) or 14.0), 120.0),
+        ),
+        "output_number": max(1, min(int(getattr(payload, "output_number", total) or total), 50)),
         "clip_count_a": a,
         "clip_count_b": b,
         "clip_count_c": c,
@@ -179,12 +205,8 @@ async def update_app_config_from_request(payload: UpdateAppConfigRequest) -> App
 
     # 静默剥离硬编码字段——前端即使提交也无效
     # 注：enable_sensevoice/yolo/clip 已改为用户可配置，不再剥离
-    for hardcoded_field in (
-        "deepseek_api_key",
-        "deepseek_base_url",
-        "deepseek_model",
-    ):
-        updates.pop(hardcoded_field, None)
+    if not normalize_api_key(str(updates.get("deepseek_api_key") or "")):
+        updates.pop("deepseek_api_key", None)
 
     merged = current.model_copy(update=updates)
     # 边界值修正
@@ -197,7 +219,13 @@ async def update_app_config_from_request(payload: UpdateAppConfigRequest) -> App
         # 切片配置
         "episode_range": max(1, min(merged.episode_range, 50)),
         "episode_start": max(1, min(getattr(merged, "episode_start", 1) or 1, 50)),
-        "episode_end": max(1, min(getattr(merged, "episode_end", 15) or 15, 50)),
+        "episode_end": max(0, min(getattr(merged, "episode_end", 0) or 0, 50)),
+        "duration_min": max(0.1, min(float(getattr(merged, "duration_min", 2.0) or 2.0), 60.0)),
+        "duration_max": max(
+            max(0.1, min(float(getattr(merged, "duration_min", 2.0) or 2.0), 60.0)) + 0.1,
+            min(float(getattr(merged, "duration_max", 14.0) or 14.0), 120.0),
+        ),
+        "output_number": max(1, min(int(getattr(merged, "output_number", total) or total), 50)),
         "clip_count_a": a,
         "clip_count_b": b,
         "clip_count_c": c,

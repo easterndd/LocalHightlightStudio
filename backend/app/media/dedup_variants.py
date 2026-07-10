@@ -16,6 +16,7 @@ from pathlib import Path
 
 from app.core.logging import get_logger
 from app.media.ffmpeg_utils import _ffmpeg_cmd, run_cmd
+from app.media.gpu_accel import encode_args
 
 logger = get_logger(__name__)
 
@@ -155,8 +156,7 @@ async def render_dedup_variant(
         "-y",
         "-i", str(source_clip_path),
         "-vf", vf_arg,
-        "-c:v", "libx264",
-        "-crf", "23",
+        *encode_args(),
         "-c:a", "copy",
         "-movflags", "+faststart",
         str(output_path),
@@ -169,8 +169,7 @@ async def render_dedup_variant(
             "-y",
             "-i", str(source_clip_path),
             "-vf", vf_arg,
-            "-c:v", "libx264",
-            "-crf", "23",
+            *encode_args(),
             "-c:a", "aac",
             "-movflags", "+faststart",
             str(output_path),

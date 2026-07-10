@@ -4,8 +4,11 @@ v2.0: 增加钩子类型分类、3秒钩子强度评分、悬念结尾检测。
 """
 from __future__ import annotations
 
+from app.core.logging import get_logger
 from app.media.scene_detect import SceneSegment
 from app.pipeline.types import AsrSegment, AudioPeak, HighlightCandidate, VisionEvent
+
+logger = get_logger(__name__)
 
 # 各信号权重
 SIGNAL_WEIGHTS = {
@@ -360,6 +363,13 @@ def expand_candidates_to_duration(
     5. 若总时长超过 target_max_sec，从低分锚点开始裁剪
     """
     if not candidates:
+        return candidates
+    if duration_sec > 0 and duration_sec < target_min_sec * 2:
+        logger.info(
+            "candidate_duration_expand_skipped_short_source",
+            duration=round(duration_sec, 2),
+            target_min=round(target_min_sec, 2),
+        )
         return candidates
 
     sorted_candidates = sorted(candidates, key=lambda x: x.score, reverse=True)

@@ -6,7 +6,6 @@ import json
 import math
 import os
 import sys
-import webbrowser
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QMenuBar, QMenu, QStatusBar,
@@ -14,8 +13,8 @@ from PyQt6.QtWidgets import (
     QDialog,
     QSizePolicy, QFrame, QLabel
 )
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
-from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap
 
 from ui.widgets.drama_folder_widget import DramaFolderWidget
 from ui.widgets.progress_panel import ProgressPanel
@@ -27,6 +26,7 @@ from ui.dialogs.api_key_dialog import ApiKeyDialog
 
 from core.config_manager import ConfigManager, PipelineConfig, get_default_config
 from core.api_job_controller import ApiJobController
+from core.local_backend_controller import LocalBackendController
 from core.pipeline_controller import PipelineController, EnvironmentChecker, normalize_path
 from core.timeline_processor import TimelineProcessor
 from core.api_client import APIClient, is_api_key_dev_skip_enabled
@@ -54,10 +54,12 @@ class MainWindow(QMainWindow):
         self._resume_requested_after_thread_exit = False
         self.current_drama_index = 0
         self.drama_folders_to_process = []
+        self._api_backend_controller = None
+        self._last_output_root = ""
         self.current_theme = ThemeManager.LIGHT_SAPPHIRE
         self._layout_breakpoint = None
-        self._right_min_sizes = [292, 190, 170]
-        self._right_fallback_sizes = [306, 214, 226]
+        self._right_min_sizes = [292, 170]
+        self._right_fallback_sizes = [306, 226]
 
         self.setup_ui()
         self.load_config()
@@ -79,7 +81,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self.app_version = version
-        self.setWindowTitle(f"高光自动剪辑工具 v{version}")
+        self.setWindowTitle(f"高光自动剪辑工具")
         self.setMinimumSize(1360, 820)
         self.resize(1680, 940)
 
@@ -143,7 +145,7 @@ class MainWindow(QMainWindow):
 
         workspace_layout.addWidget(top_splitter, 5)
         workspace_layout.addWidget(process_row, 0)
-        workspace_layout.addWidget(log_frame, 2)
+        workspace_layout.addWidget(log_frame, 3)
 
         self._layout_splitters = {"top": top_splitter}
         self._layout_default_sizes = {"top": [460, 1160]}
@@ -363,18 +365,18 @@ class MainWindow(QMainWindow):
         width = self.width()
         if height <= 840 or width <= 1360:
             breakpoint = "compact"
-            right_min = [480, 160, 140]
-            right_sizes = [520, 188, 182]
+            right_min = [480, 180]
+            right_sizes = [520, 240]
             compact_config = True
         elif height <= 980 or width <= 1600:
             breakpoint = "medium"
-            right_min = [520, 176, 150]
-            right_sizes = [580, 212, 230]
+            right_min = [520, 220]
+            right_sizes = [580, 300]
             compact_config = True
         else:
             breakpoint = "large"
-            right_min = [560, 190, 170]
-            right_sizes = [620, 236, 260]
+            right_min = [560, 260]
+            right_sizes = [620, 340]
             compact_config = True
 
         if not force and breakpoint == self._layout_breakpoint:
@@ -387,7 +389,7 @@ class MainWindow(QMainWindow):
 
         frames = self._responsive_frames
         frames["config"].setMinimumHeight(right_min[0])
-        frames["log"].setMinimumHeight(right_min[2])
+        frames["log"].setMinimumHeight(right_min[1])
 
         self._layout_default_sizes["top"] = [460, 1160]
         self._layout_splitters["top"].setSizes([460, 1160])
@@ -523,7 +525,7 @@ class MainWindow(QMainWindow):
 
         self.config_panel.set_config({
             'api_key': config.api_key,
-            'ending_video': config.ending_video,
+            'ending_folder': getattr(config, 'ending_folder', ''),
             'duration_max': config.duration_max,
             'duration_min': config.duration_min,
             'output_number': config.output_number,
@@ -537,7 +539,7 @@ class MainWindow(QMainWindow):
                 'trim_source_tail_append_ending',
             ),
             'output_resolution_mode': getattr(config, 'output_resolution_mode', 'source'),
-            'output_resolution_preset': getattr(config, 'output_resolution_preset', '720p'),
+            'output_resolution_preset': getattr(config, 'output_resolution_preset', 'portrait_720p'),
             'output_width': getattr(config, 'output_width', 0),
             'output_height': getattr(config, 'output_height', 0),
         })
@@ -766,10 +768,14 @@ class MainWindow(QMainWindow):
 
         self.log_viewer.clear()
         self.progress_panel.reset()
+        self.log_viewer.append_visible_log("INFO", "任务已启动，详细步骤将在运行日志中持续更新")
 
         self.drama_folders_to_process = selected_folders
         self.current_drama_index = 0
         self._batch_failed_count = 0
+        if self._api_backend_controller is not None:
+            self._api_backend_controller.stop()
+        self._api_backend_controller = LocalBackendController()
 
         self.process_next_drama()
 
@@ -922,7 +928,10 @@ class MainWindow(QMainWindow):
         config = PipelineConfig(**config_dict)
         self.resume_from_checkpoint = False
 
-        controller = ApiJobController(config)
+        if self._api_backend_controller is None:
+            self._api_backend_controller = LocalBackendController()
+
+        controller = ApiJobController(config, backend=self._api_backend_controller)
         self.pipeline_controller = controller
         
         if hasattr(self, '_resume_task_id') and self._resume_task_id:
@@ -931,6 +940,8 @@ class MainWindow(QMainWindow):
         
         controller.progress_updated.connect(self.on_progress_updated)
         controller.log_message.connect(self.on_log_message)
+        controller.output_root_updated.connect(self.on_output_root_updated)
+        controller.result_details_ready.connect(self.on_result_details_ready)
         controller.processing_finished.connect(
             lambda success, message, active=controller: self.on_drama_finished(
                 active, success, message
@@ -996,6 +1007,10 @@ class MainWindow(QMainWindow):
 
     def on_all_dramas_completed(self):
         """所有剧处理完成"""
+        if self._api_backend_controller is not None:
+            self._api_backend_controller.stop()
+            self._api_backend_controller = None
+
         failed_count = getattr(self, '_batch_failed_count', 0)
         if failed_count:
             self._set_idle_state("处理结束，有失败")
@@ -1046,7 +1061,7 @@ class MainWindow(QMainWindow):
                 self.pipeline_controller.stop()
                 self._set_paused_state()
 
-    def on_open_output(self):
+    def _legacy_on_open_output(self):
         """打开输出目录"""
         root_dir = self.drama_folder_widget.get_root_directory()
         if not root_dir:
@@ -1054,13 +1069,146 @@ class MainWindow(QMainWindow):
 
         output_dir = os.path.join(root_dir, "高光视频")
         if os.path.exists(output_dir):
-            webbrowser.open(f"file:///{output_dir}")
+            self._open_local_path(output_dir)
         else:
             output_dir = os.path.join(root_dir, "highlight_output")
             if os.path.exists(output_dir):
-                webbrowser.open(f"file:///{output_dir}")
+                self._open_local_path(output_dir)
             else:
-                QMessageBox.information(self, "提示", f"输出目录不存在")
+                QMessageBox.information(self, "提示", "输出目录不存在")
+
+    def on_open_output(self):
+        candidates = []
+        if self._last_output_root:
+            candidates.append(self._last_output_root)
+
+        try:
+            config_dict = self.config_panel.get_config()
+            configured_output = config_dict.get("output_dir") or ""
+            if configured_output:
+                latest = self._find_latest_output_child(configured_output)
+                if latest:
+                    candidates.append(latest)
+                candidates.append(configured_output)
+        except Exception:
+            pass
+
+        root_dir = self.drama_folder_widget.get_root_directory()
+        if root_dir:
+            default_roots = [
+                os.path.join(root_dir, "LocalHighlightStudio_Output"),
+                os.path.join(os.path.dirname(root_dir), "LocalHighlightStudio_Output"),
+            ]
+            for default_root in default_roots:
+                latest = self._find_latest_output_child(default_root)
+                if latest:
+                    candidates.append(latest)
+                candidates.append(default_root)
+            candidates.extend([
+                os.path.join(root_dir, "高光视频"),
+                os.path.join(root_dir, "highlight_output"),
+            ])
+
+        for output_dir in candidates:
+            if output_dir and os.path.exists(output_dir):
+                self._open_local_path(output_dir)
+                return
+
+        QMessageBox.information(self, "提示", "输出目录不存在")
+
+    def _open_local_path(self, path: str) -> None:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+
+    def on_output_root_updated(self, output_root: str):
+        if output_root:
+            self._last_output_root = output_root
+
+    def on_result_details_ready(self, payload: dict):
+        if not payload:
+            return
+        output_root = payload.get("output_root") or ""
+        if output_root:
+            self._last_output_root = output_root
+        self._append_result_details_to_log(payload)
+
+    def _append_result_details_to_log(self, payload: dict):
+        log = self.log_viewer.append_visible_log
+        status_map = {
+            "done": "完成",
+            "partial": "部分完成",
+            "failed": "失败",
+            "cancelled": "已取消",
+            "running": "处理中",
+        }
+        status = str(payload.get("status") or "").lower()
+        status_text = status_map.get(status, status or "完成")
+        planned = int(payload.get("planned") or 0)
+        rendered = int(payload.get("rendered") or 0)
+        failed = int(payload.get("failed") or 0)
+        clips = payload.get("clips") or []
+        clip_total = len(clips) or rendered or planned or 0
+        watermark = int(payload.get("watermark_applied") or 0)
+        source_tail = int(payload.get("source_tail_applied") or 0)
+        external_tail = int(payload.get("external_ending_applied") or 0)
+        output_root = payload.get("output_root") or ""
+
+        log("INFO", "-" * 60)
+        log(
+            "SUCCESS" if failed == 0 and status in {"done", "partial", ""} else "WARN",
+            f"任务结果：{status_text}，计划 {planned} 个，完成 {rendered or clip_total} 个，失败 {failed} 个",
+        )
+        log(
+            "INFO",
+            f"后处理：水印 {watermark}/{clip_total}，原片片尾 {source_tail}/{clip_total}，外部片尾 {external_tail}/{clip_total}",
+        )
+
+        if output_root:
+            log("INFO", f"输出目录：{normalize_path(output_root)}")
+        summary_path = payload.get("summary_path") or ""
+        if summary_path:
+            log("INFO", f"结果清单：{normalize_path(summary_path)}")
+
+        failures = payload.get("clip_failures") or []
+        if failures:
+            log("WARN", f"失败片段：{len(failures)} 个")
+            for index, failure in enumerate(failures[:10], 1):
+                code = failure.get("error_code") or "clip_failed"
+                error = failure.get("error") or failure.get("error_detail") or ""
+                clip_name = failure.get("clip_name") or failure.get("output_name") or failure.get("video_stem") or f"片段 {index}"
+                log("WARN", f"{index}. {clip_name}：{code} {error}".strip())
+            if len(failures) > 10:
+                log("WARN", f"还有 {len(failures) - 10} 个失败片段未展开，请查看结果清单")
+        elif clip_total:
+            log("INFO", "失败片段：无")
+
+        for index, clip in enumerate(clips[:20], 1):
+            output_path = clip.get("output_path") or clip.get("path") or clip.get("file_path") or ""
+            title = clip.get("narrative_title") or clip.get("title") or os.path.basename(output_path) or f"片段 {index}"
+            watermark_status = clip.get("watermark_status") or "-"
+            source_tail_status = clip.get("source_tail_status") or "-"
+            external_status = clip.get("external_ending_status") or "-"
+            log(
+                "INFO",
+                f"{index}. {title}｜水印 {watermark_status}｜原片片尾 {source_tail_status}｜外部片尾 {external_status}",
+            )
+        if len(clips) > 20:
+            log("INFO", f"还有 {len(clips) - 20} 个片段未展开，请查看结果清单")
+        log("INFO", "-" * 60)
+
+    def _find_latest_output_child(self, output_root: str) -> str:
+        if not output_root or not os.path.isdir(output_root):
+            return ""
+        try:
+            children = [
+                os.path.join(output_root, name)
+                for name in os.listdir(output_root)
+                if os.path.isdir(os.path.join(output_root, name))
+            ]
+            if not children:
+                return output_root
+            return max(children, key=lambda path: os.path.getmtime(path))
+        except Exception:
+            return ""
 
     def on_progress_updated(self, step: int, step_percent: int, overall_percent: int, description: str):
         """进度更新"""
@@ -1174,7 +1322,10 @@ GPU: {info.get('gpu_name', 'N/A')}
         original_style = QApplication.instance().styleSheet()
         QApplication.instance().setStyleSheet("")
         try:
-            dialog = WatermarkTemplateDialog(self)
+            dialog = WatermarkTemplateDialog(
+                self,
+                initial_template_id=getattr(self.config_panel, "watermark_template_id", ""),
+            )
             dialog.templateSaved.connect(lambda template_id, path: self.config_panel.set_watermark_template(template_id, path))
             dialog.templateSaved.connect(lambda *_: self.save_config())
             dialog.exec()
@@ -1219,5 +1370,8 @@ GPU: {info.get('gpu_name', 'N/A')}
             self.statistics_panel.cleanup()
         if hasattr(self, 'task_history'):
             self.task_history.cleanup()
+        if self._api_backend_controller is not None:
+            self._api_backend_controller.stop()
+            self._api_backend_controller = None
         self.save_config()
         event.accept()

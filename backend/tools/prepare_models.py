@@ -151,11 +151,14 @@ def prepare_clip() -> bool:
         return True
     _log(f"preparing CLIP ViT-B-32 -> {CLIP_PT}")
     CLIP_DIR.mkdir(parents=True, exist_ok=True)
+    cache_dir = CLIP_DIR / "_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. 优先从 open_clip 缓存拷贝（~/.cache/clip/ViT-B-32.pt）
     candidates = []
     home = Path(os.path.expanduser("~"))
     candidates.append(home / ".cache" / "clip" / "ViT-B-32.pt")
+    candidates.append(cache_dir / "ViT-B-32.pt")
     env_cache = os.getenv("HF_HOME", "")
     if env_cache:
         candidates.append(Path(env_cache) / "clip" / "ViT-B-32.pt")
@@ -176,9 +179,14 @@ def prepare_clip() -> bool:
     try:
         import open_clip  # noqa: F401
         import torch  # noqa: F401
-        model, _, _ = open_clip.create_model_and_transforms("ViT-B-32", pretrained="openai")
+        model, _, _ = open_clip.create_model_and_transforms(
+            "ViT-B-32",
+            pretrained="openai",
+            cache_dir=str(cache_dir),
+        )
         # 下载后缓存应出现，再拷贝
-        for cand in candidates:
+        downloaded_candidates = [*candidates, *cache_dir.rglob("*.pt")]
+        for cand in downloaded_candidates:
             if cand.is_file():
                 shutil.copy2(cand, CLIP_PT)
                 if CLIP_PT.is_file():

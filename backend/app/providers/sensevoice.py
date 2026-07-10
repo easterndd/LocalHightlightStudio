@@ -10,6 +10,7 @@ from pathlib import Path
 
 from app.core.logging import get_logger
 from app.core.model_paths import modelscope_cache_dir, sensevoice_available, sensevoice_dir
+from app.media.ffmpeg_utils import _ffmpeg_cmd
 from app.pipeline.types import AsrSegment
 
 logger = get_logger(__name__)
@@ -151,7 +152,7 @@ def _run_ffmpeg_chunk(src: Path, dst: Path, start: float, end: float) -> tuple:
     import subprocess
     duration = max(end - start, 0.5)
     cmd = [
-        "ffmpeg", "-y",
+        _ffmpeg_cmd(), "-y",
         "-ss", f"{start:.3f}",
         "-i", str(src),
         "-t", f"{duration:.3f}",

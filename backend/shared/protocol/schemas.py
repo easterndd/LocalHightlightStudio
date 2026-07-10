@@ -27,6 +27,7 @@ class JobStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
     DONE = "done"
+    PARTIAL = "partial"
     FAILED = "failed"
     CANCELLED = "cancelled"
     SKIPPED = "skipped"
@@ -52,6 +53,7 @@ class ClipAssetStatus(str, Enum):
 
 
 class PipelineStage(str, Enum):
+    CONCAT = "concat"
     INGEST = "ingest"
     SCENE_DETECT = "scene_detect"
     ASR = "asr"
@@ -91,6 +93,11 @@ class WsVideoProgressEvent(WsEvent):
     video_stem: str
     stage: PipelineStage
     percent: float
+    message: Optional[str] = None
+    stage_index: Optional[int] = None
+    stage_total: Optional[int] = None
+    stage_name: Optional[str] = None
+    overall_percent: Optional[float] = None
 
 
 class WsStageCompleteEvent(WsEvent):
@@ -99,6 +106,10 @@ class WsStageCompleteEvent(WsEvent):
     video_stem: str
     stage: PipelineStage
     duration_ms: int
+    stage_index: Optional[int] = None
+    stage_total: Optional[int] = None
+    stage_name: Optional[str] = None
+    overall_percent: Optional[float] = None
 
 
 class WsHighlightScoredEvent(WsEvent):
@@ -140,12 +151,15 @@ class WsJobCompleteEvent(WsEvent):
     failed: int
     skipped: int
     summary_path: str
+    output_root: str = ""
+    final_status: Optional[JobStatus] = None
 
 
 class WsErrorEvent(WsEvent):
     type: WsEventType = WsEventType.ERROR
     job_id: str
     message: str
+    code: Optional[str] = None
     detail: Optional[str] = None
 
 
@@ -155,12 +169,14 @@ class WsNoticeEvent(WsEvent):
     job_id: str
     message: str
     level: str = "warning"   # info | warning | error
+    code: Optional[str] = None
 
 
 # ===== REST 模型 =====
 class HealthResponse(BaseModel):
     status: str
     version: str
+    capabilities: dict[str, bool] = {}
 
 
 class TextOverlay(BaseModel):
@@ -211,7 +227,10 @@ class AppConfig(BaseModel):
     # 切片配置
     episode_range: int = 20             # 兼容旧字段（前 N 集），新逻辑用 episode_start/episode_end
     episode_start: int = 1              # 加工起始集 n（含）
-    episode_end: int = 15               # 加工结束集 m（含）
+    episode_end: int = 0                # 加工结束集 m（含）；0 表示当前最新集
+    duration_min: float = 2.0           # 单个高光最短时长（分钟）
+    duration_max: float = 14.0          # 单个高光最长时长（分钟）
+    output_number: int = 30             # 期望输出数量（1-50）
     # 三档时长产出个数（取代旧 output_clips_count），三者之和上限 50
     clip_count_a: int = 5               # 2~3 分钟视频个数 a
     clip_count_b: int = 15              # 3~8 分钟视频个数 b
@@ -221,7 +240,15 @@ class AppConfig(BaseModel):
     enable_subtitle_burn: bool = False   # 字幕烧录（Phase 2 预留）
     enable_drama_overlay: bool = False   # 是否在视频底部叠加剧名 + 提示语（默认关闭）
     output_dir: Optional[str] = None     # 自定义输出目录；None=默认时间戳目录
+    output_layout_mode: str = "date_flat"  # run_timestamp | date_batch | date_flat
+    cleanup_intermediate_files: bool = True
+    keep_concat_cache: bool = False
+    keep_source_tail_cache: bool = False
+    keep_watermark_cache: bool = False
     user_name: str = "name"              # 用户名（输出文件名标识）
+    highlight_mode: str = "keep_source_tail_only"  # 四种高光正文/原片片尾/外部片尾组合模式
+    ending_video: str = ""               # Deprecated: kept only for legacy config migration.
+    ending_folder: str = ""              # 外部片尾文件夹，A/B 模式按输出片段顺序轮询
     # 视频加工增强：竖屏/横屏两套方案，加工时按视频方向自动选
     portrait: OverlayConfig = OverlayConfig()    # 竖屏方案（width<height）
     landscape: OverlayConfig = OverlayConfig()   # 横屏方案（width>=height）
@@ -256,6 +283,9 @@ class UpdateAppConfigRequest(BaseModel):
     episode_range: Optional[int] = None
     episode_start: Optional[int] = None
     episode_end: Optional[int] = None
+    duration_min: Optional[float] = None
+    duration_max: Optional[float] = None
+    output_number: Optional[int] = None
     clip_count_a: Optional[int] = None
     clip_count_b: Optional[int] = None
     clip_count_c: Optional[int] = None
@@ -264,7 +294,14 @@ class UpdateAppConfigRequest(BaseModel):
     enable_subtitle_burn: Optional[bool] = None
     enable_drama_overlay: Optional[bool] = None
     output_dir: Optional[str] = None
+    output_layout_mode: Optional[str] = None
+    cleanup_intermediate_files: Optional[bool] = None
+    keep_concat_cache: Optional[bool] = None
+    keep_source_tail_cache: Optional[bool] = None
+    keep_watermark_cache: Optional[bool] = None
     user_name: Optional[str] = None
+    highlight_mode: Optional[str] = None
+    ending_folder: Optional[str] = None
     # 视频加工增强：竖屏/横屏两套方案
     portrait: Optional[OverlayConfig] = None
     landscape: Optional[OverlayConfig] = None
@@ -277,19 +314,28 @@ class CreateJobRequest(BaseModel):
 
     folder_path: str
     episode_range: int = 20
+    episode_start: int = 1
+    episode_end: int = 0
+    duration_min: float = 2.0
+    duration_max: float = 14.0
+    output_number: int = 30
     clip_count_a: int = 5
     clip_count_b: int = 15
     clip_count_c: int = 10
     first_episode_clips: int = 1
     first_episode_random: bool = False
     user_name: str = "name"
+    highlight_mode: str = "keep_source_tail_only"
+    ending_folder: str = ""
     output_dir: Optional[str] = None  # 自定义输出目录；为空则在输入文件夹同级生成时间戳目录
+    output_layout_mode: Optional[str] = None
 
 
 class CreateJobResponse(BaseModel):
     job_id: str
     total: int
     skipped: int
+    output_root: str
 
 
 class VideoTaskSummary(BaseModel):
@@ -313,11 +359,16 @@ class JobSummary(BaseModel):
     done: int
     failed: int
     skipped: int
+    user_name: str = "name"
 
 
 class JobDetailResponse(JobSummary):
     video_tasks: List[VideoTaskSummary] = []
     summary_path: Optional[str] = None
+    final_status: Optional[JobStatus] = None
+    summary: Optional[dict[str, Any]] = None
+    output_metrics: dict[str, int] = {}
+    outputs: List[dict[str, Any]] = []
 
 
 class CancelJobResponse(BaseModel):

@@ -85,7 +85,18 @@ app.include_router(ws_jobs.router, prefix="/api")
 @app.get("/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
     """健康检查端点。"""
-    return HealthResponse(status="ok", version=API_VERSION)
+    return HealthResponse(
+        status="ok",
+        version=API_VERSION,
+        capabilities={
+            "output_root_contract": True,
+            "date_batch_output_layout": True,
+            "date_flat_output_layout": True,
+            "artifact_cleanup": True,
+            "stage_progress_mapping": True,
+            "job_user_name_contract": True,
+        },
+    )
 
 
 @app.exception_handler(Exception)
