@@ -7,8 +7,6 @@ import asyncio
 
 from app.core.logging import get_logger
 from app.services.config_service import get_app_config
-from app.services.mock_pipeline import emit_job_error, run_mock_job
-from app.services.pipeline_service import run_ai_job
 
 logger = get_logger(__name__)
 
@@ -96,10 +94,16 @@ class JobQueue:
                 try:
                     config = await get_app_config()
                     if config.pipeline_mode == "mock":
+                        from app.services.mock_pipeline import run_mock_job
+
                         await run_mock_job(job_id)
                     else:
+                        from app.services.pipeline_service import run_ai_job
+
                         await run_ai_job(job_id)
                 except Exception as exc:
+                    from app.services.mock_pipeline import emit_job_error
+
                     logger.exception("job_worker_failed", job_id=job_id)
                     await emit_job_error(job_id, "Job worker failed", str(exc))
                 finally:

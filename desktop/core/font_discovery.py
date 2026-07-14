@@ -37,8 +37,18 @@ FALLBACK_FONTS = (
     "Arial",
 )
 
+FAST_FALLBACK_FONTS = ["Microsoft YaHei", "SimHei", "SimSun", "Arial"]
+
 CJK_COMPATIBILITY_SAMPLE = "剧情纯属虚构 请勿模仿致命考场"
 _CODEPOINT_CACHE: Dict[str, Set[int]] = {}
+_FONT_SUPPORT_CACHE: Dict[Tuple[str, int, str], bool] = {}
+_FONT_LIST_CACHE: Dict[str, List[str]] = {}
+_FONT_PATH_CACHE: Dict[str, str] = {}
+# A malformed or intentionally broad cmap range must not expand into millions
+# of Python integers while the watermark editor is opening. Normal CJK font
+# ranges are far below this limit; oversized ranges are treated as unsupported
+# and the caller can select a fallback font.
+_MAX_CMAP_RANGE = 200_000
 
 
 def _get_display_name_from_registry() -> Dict[str, str]:
@@ -163,7 +173,7 @@ def _read_cmap_format_4(data: bytes) -> Set[int]:
                 continue
             if range_offset == 0 and delta == 0:
                 continue
-            if start_code <= end_code:
+            if start_code <= end_code and end_code - start_code <= _MAX_CMAP_RANGE:
                 codepoints.update(range(start_code, end_code + 1))
         return codepoints
     except (struct.error, ValueError):
@@ -182,7 +192,7 @@ def _read_cmap_format_12(data: bytes) -> Set[int]:
                 break
             start_char, end_char, _ = struct.unpack(">III", data[cursor : cursor + 12])
             cursor += 12
-            if start_char <= end_char:
+            if start_char <= end_char and end_char - start_char <= _MAX_CMAP_RANGE:
                 codepoints.update(range(start_char, end_char + 1))
         return codepoints
     except (struct.error, ValueError):
@@ -230,7 +240,7 @@ def _font_codepoints(filepath: str) -> Set[int]:
                         length = struct.unpack(">I", raw_header[4:8])[0]
                         handle.seek(cmap_offset + offset)
                         codepoints.update(_read_cmap_format_12(handle.read(length)))
-    except (OSError, struct.error):
+    except (OSError, struct.error, MemoryError):
         return set()
     return codepoints
 
@@ -272,6 +282,21 @@ def _load_cache() -> Optional[Dict[str, str]]:
     if not os.path.exists(CACHE_FILE):
         return None
     try:
+        cache_mtime = os.path.getmtime(CACHE_FILE)
+        latest_font_mtime = 0.0
+        for font_dir in FONT_DIRS:
+            if not os.path.isdir(font_dir):
+                continue
+            for filename in os.listdir(font_dir):
+                if Path(filename).suffix.lower() not in SUPPORTED_EXTENSIONS:
+                    continue
+                filepath = os.path.join(font_dir, filename)
+                try:
+                    latest_font_mtime = max(latest_font_mtime, os.path.getmtime(filepath))
+                except OSError:
+                    continue
+        if latest_font_mtime > cache_mtime:
+            return None
         with open(CACHE_FILE, "r", encoding="utf-8") as handle:
             data = json.load(handle)
         if not isinstance(data, dict):
@@ -290,17 +315,24 @@ def _save_cache(font_map: Dict[str, str]):
 
 
 def discover_fonts(force_scan: bool = False) -> Dict[str, str]:
+    global _FONT_PATH_CACHE
     if not force_scan:
         cached = _load_cache()
         if cached is not None:
+            _FONT_PATH_CACHE = cached
             return cached
     font_map = _build_font_map()
     _save_cache(font_map)
+    _FONT_PATH_CACHE = font_map
+    _FONT_LIST_CACHE.clear()
+    _FONT_SUPPORT_CACHE.clear()
     return font_map
 
 
 def get_font_path(font_family: str) -> str:
-    font_map = discover_fonts()
+    if not _FONT_PATH_CACHE:
+        discover_fonts()
+    font_map = _FONT_PATH_CACHE
     if font_family in font_map:
         return font_map[font_family]
     lower_family = (font_family or "").lower()
@@ -327,11 +359,21 @@ def font_supports_text(font_family: str, text: str) -> bool:
     path = get_font_path(font_family)
     if not path or not os.path.isfile(path):
         return False
-    required = {ord(char) for char in str(text or "") if not char.isspace()}
+    text_value = str(text or "")
+    required = {ord(char) for char in text_value if not char.isspace()}
     if not required:
         return True
+    try:
+        mtime = int(os.path.getmtime(path))
+    except OSError:
+        mtime = 0
+    cache_key = (path, mtime, text_value)
+    if cache_key in _FONT_SUPPORT_CACHE:
+        return _FONT_SUPPORT_CACHE[cache_key]
     codepoints = _get_codepoints(path)
-    return bool(codepoints) and required.issubset(codepoints)
+    result = bool(codepoints) and required.issubset(codepoints)
+    _FONT_SUPPORT_CACHE[cache_key] = result
+    return result
 
 
 def resolve_font_for_text(font_family: str, text: str) -> Tuple[str, str]:
@@ -345,6 +387,9 @@ def resolve_font_for_text(font_family: str, text: str) -> Tuple[str, str]:
 
 
 def get_font_list(compatible_text: str = "") -> List[str]:
+    cache_key = str(compatible_text or "")
+    if cache_key in _FONT_LIST_CACHE:
+        return list(_FONT_LIST_CACHE[cache_key])
     names = list(discover_fonts().keys())
     if compatible_text:
         names = [name for name in names if font_supports_text(name, compatible_text)]
@@ -353,7 +398,36 @@ def get_font_list(compatible_text: str = "") -> List[str]:
         has_cjk = 0 if any("\u4e00" <= char <= "\u9fff" for char in name) else 1
         return (has_cjk, name.lower())
 
-    return sorted(names, key=sort_key)
+    result = sorted(names, key=sort_key)
+    _FONT_LIST_CACHE[cache_key] = result
+    return list(result)
+
+
+def get_fast_font_list() -> List[str]:
+    """Return editor-ready font names without parsing cmap tables."""
+    if _FONT_PATH_CACHE:
+        names = list(_FONT_PATH_CACHE)
+    else:
+        cached = _load_cache()
+        if cached is not None:
+            _FONT_PATH_CACHE.update(cached)
+            names = list(cached)
+        else:
+            names = list(FAST_FALLBACK_FONTS)
+    return sorted(set(names), key=lambda name: name.lower())
+
+
+def clear_runtime_caches() -> None:
+    """Clear in-memory font matching caches without deleting the disk cache."""
+    _CODEPOINT_CACHE.clear()
+    _FONT_SUPPORT_CACHE.clear()
+    _FONT_LIST_CACHE.clear()
+
+
+def refresh_fonts() -> Dict[str, str]:
+    """Force a system font scan and invalidate derived in-memory results."""
+    clear_runtime_caches()
+    return discover_fonts(force_scan=True)
 
 
 def is_font_available(font_family: str) -> bool:
@@ -367,9 +441,12 @@ def is_font_available(font_family: str) -> bool:
 __all__ = [
     "CJK_COMPATIBILITY_SAMPLE",
     "discover_fonts",
+    "clear_runtime_caches",
     "font_supports_text",
     "get_font_list",
+    "get_fast_font_list",
     "get_font_path",
     "is_font_available",
     "resolve_font_for_text",
+    "refresh_fonts",
 ]

@@ -8,15 +8,15 @@ PyInstaller spec —— AI Highlight Clipper 后端 sidecar。
 
 构建命令（在 backend/ 目录下，使用项目 venv 的 python）：
     .venv\\Scripts\\python -m PyInstaller ai-clipper-sidecar.spec \
-        --distpath ../dist/sidecar_build --workpath ../build/sidecar_work --noconfirm --clean
+        --distpath ../build/pyinstaller_dist/sidecar --workpath ../build/sidecar_work --noconfirm --clean
 
 随后 electron-builder 通过 package.json 的 extraResources 把
-    dist/sidecar_build/ai-clipper-sidecar
+    build/pyinstaller_dist/sidecar/ai-clipper-sidecar
 整体拷贝到 resources/sidecar/ai-clipper-sidecar，由
 frontend/out/main/index.js::resolvePackagedSidecarExe 定位启动。
 """
 import os
-from PyInstaller.utils.hooks import collect_all, collect_submodules, collect_data_files
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 # 本地包源码目录（spec 文件位于 backend/ 下，SPECPATH 即 backend/）
 BACKEND_DIR = SPECPATH  # noqa: F821  (PyInstaller 注入)
@@ -27,34 +27,14 @@ binaries = []
 hiddenimports = []
 
 # ---- 内置 FFmpeg：优先从项目 tools/ffmpeg/bin 随包带走，避免用户手动安装 ----
-_ffmpeg_bin = os.path.join(PROJECT_ROOT, "tools", "ffmpeg", "bin")
-if os.path.isdir(_ffmpeg_bin):
-    for _name in ("ffmpeg.exe", "ffprobe.exe", "ffplay.exe"):
-        _fp = os.path.join(_ffmpeg_bin, _name)
-        if os.path.isfile(_fp):
-            datas.append((_fp, os.path.join("ffmpeg", "bin")))
+# FFmpeg is a release-level component.  It is placed once in
+# <release>/ffmpeg/bin; ffmpeg_utils already searches the sidecar's parent
+# directory, so bundling it here would duplicate roughly 400 MB.
 
-# ---- 重型 / 动态依赖：用 collect_all 收集数据文件、二进制、子模块 ----
-# collect_all 对未安装的包会抛异常，统一 try 吞掉，保证 spec 可移植。
-_HEAVY_PACKAGES = [
-    "uvicorn", "fastapi", "starlette", "pydantic", "pydantic_core",
-    "aiosqlite", "structlog", "httpx", "httpcore", "h11", "anyio", "sniffio",
-    "numpy", "cv2", "PIL",
-    "torch", "torchvision", "torchaudio",
-    "ultralytics", "funasr", "open_clip",
-    "chromadb", "langgraph", "langchain_core", "langchain_core.language_models",
-    "onnxruntime", "tokenizers", "transformers", "huggingface_hub", "safetensors",
-    "scenedetect", "multipart", "python_multipart",
-    "yaml", "pandas", "requests", "tqdm", "sympy", "networkx",
-    "pypika", "tenacity", "bcrypt", "orjson", "posthog", "mmh3",
-    "opentelemetry", "cryptography",
-]
-for _pkg in _HEAVY_PACKAGES:
+# ---- Runtime data for libraries that load templates/configuration dynamically. ----
+for _pkg in ("funasr", "modelscope", "open_clip", "ultralytics", "torchaudio"):
     try:
-        _d, _b, _h = collect_all(_pkg)
-        datas += _d
-        binaries += _b
-        hiddenimports += _h
+        datas += collect_data_files(_pkg, include_py_files=False)
     except Exception:
         pass
 
@@ -75,6 +55,29 @@ for _local in ("app", "shared"):
         hiddenimports += collect_submodules(_local)
     except Exception:
         pass
+
+# ChromaDB imports telemetry and embedding providers dynamically. Collect the
+# complete package so frozen builds contain modules such as
+# chromadb.telemetry.product.posthog. Runtime also has a no-op fallback when
+# an optional ChromaDB component is unavailable.
+try:
+    hiddenimports += collect_submodules("chromadb")
+    datas += collect_data_files("chromadb", include_py_files=False)
+except Exception:
+    pass
+
+# Runtime provider modules imported dynamically by model loaders. Keep this
+# explicit; collecting every submodule also collects training tools and docs.
+hiddenimports += [
+    "websockets", "wsproto", "multipart", "python_multipart",
+    "orjson", "yaml", "regex", "cv2", "PIL", "numpy", "torch",
+    "torchvision", "torchaudio", "ultralytics", "funasr", "modelscope", "open_clip",
+    "chromadb", "langgraph", "langchain_core", "scenedetect", "requests",
+    "httpx", "cryptography",
+    "chromadb.utils.embedding_functions",
+    "chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2",
+    "onnxruntime", "onnxruntime.capi.onnxruntime_pybind11_state",
+]
 
 # ---- regex 模块循环导入修复（CLIP/open_clip 依赖 regex，PyInstaller 打包后 _regex 循环导入）----
 for _pkg in ("regex",):
@@ -103,7 +106,11 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        "PyQt5", "PyQt6", "PySide2", "PySide6",
+        "sphinx", "IPython", "jupyter", "notebook", "tensorflow",
+        "pythoncom", "pywintypes", "win32com",
+    ],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
@@ -114,7 +121,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="ai-clipper-sidecar",
-    console=True,           # 控制台程序；Electron spawn 时 windowsHide:true 不会弹出黑窗
+    console=False,           # 控制台程序；Electron spawn 时 windowsHide:true 不会弹出黑窗
     disable_windowed_traceback=False,
     target_arch=None,
     codesign_identity=None,

@@ -14,6 +14,7 @@ from .watermark_asset_store import resolve_asset_path
 
 
 MAX_CACHE_PIXELS = 128 * 1024 * 1024 // 4
+PREVIEW_SIZE_BUCKETS = (64, 128, 256, 512, 1024)
 
 
 def render_text(text: str) -> str:
@@ -45,8 +46,10 @@ class WatermarkPreviewCache:
             return None
 
         file_mtime = int(os.path.getmtime(abs_path))
-        scaled_w = int(target_width * device_pixel_ratio)
-        scaled_h = int(target_height * device_pixel_ratio)
+        scaled_w, scaled_h = self._quantize_size(
+            int(target_width * device_pixel_ratio),
+            int(target_height * device_pixel_ratio),
+        )
 
         cache_key = f"{source}_{file_mtime}_{scaled_w}_{scaled_h}"
 
@@ -130,6 +133,18 @@ class WatermarkPreviewCache:
             return reader.read()
         except Exception:
             return None
+
+    def _quantize_size(self, width: int, height: int) -> Tuple[int, int]:
+        """Use a small set of preview sizes to avoid cache churn while dragging."""
+        width = max(1, int(width))
+        height = max(1, int(height))
+        longest = max(width, height)
+        bucket = next(
+            (size for size in reversed(PREVIEW_SIZE_BUCKETS) if longest >= size),
+            PREVIEW_SIZE_BUCKETS[0],
+        )
+        scale = min(1.0, bucket / longest)
+        return max(1, int(width * scale)), max(1, int(height * scale))
 
     def _ensure_capacity(self, required_pixels: int):
         while self._total_pixels + required_pixels > MAX_CACHE_PIXELS and self._preview_cache:

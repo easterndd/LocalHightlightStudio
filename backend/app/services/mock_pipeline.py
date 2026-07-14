@@ -24,7 +24,7 @@ from app.services.job_repository import (
     update_video_task,
 )
 from app.services.artifact_cleanup import ArtifactCleanupPolicy, cleanup_job_artifacts
-from app.services.pipeline_service import _collect_output_documents, ensure_concat
+from app.services.pipeline_service import _collect_output_documents, _remove_job_temp_roots, ensure_concat
 from app.services.ws_hub import ws_hub
 from shared.protocol.schemas import (
     JobStatus,
@@ -132,9 +132,7 @@ async def run_mock_job(job_id: str) -> None:
                 keep_job_summary=False,
             ),
         )
-        summary_dir = output_root / "_jobs" / job_id
-        summary_dir.mkdir(parents=True, exist_ok=True)
-        summary_path = summary_dir / "job_summary.json"
+        summary_path = output_root / f"job_summary_{job_id}.json"
         summary_path.write_text(
             json.dumps(
                 {
@@ -164,6 +162,7 @@ async def run_mock_job(job_id: str) -> None:
                 keep_job_summary=False,
             ),
         )
+        _remove_job_temp_roots(job, job_id)
         await update_job_status(job_id, status=JobStatus.DONE, summary_path=str(summary_path))
         await ws_hub.broadcast(
             job_id,
@@ -189,7 +188,7 @@ async def run_mock_job(job_id: str) -> None:
 
         # 拼接源视频（worker 内执行，与 AI 流水线共用）
         try:
-            duration_sec, _ = await ensure_concat(task, job, config)
+            duration_sec, _, _ = await ensure_concat(task, job, config)
             task.duration_sec = duration_sec  # 供后续 mock 剪辑使用
         except Exception as exc:
             logger.exception("mock_concat_failed", job_id=job_id, video_stem=video_stem)
@@ -333,9 +332,7 @@ async def run_mock_job(job_id: str) -> None:
             keep_job_summary=False,
         ),
     )
-    summary_dir = output_root / "_jobs" / job_id
-    summary_dir.mkdir(parents=True, exist_ok=True)
-    summary_path = summary_dir / "job_summary.json"
+    summary_path = output_root / f"job_summary_{job_id}.json"
     summary_path.write_text(
         json.dumps(
             {
@@ -365,6 +362,7 @@ async def run_mock_job(job_id: str) -> None:
             keep_job_summary=False,
         ),
     )
+    _remove_job_temp_roots(job, job_id)
 
     final_status = JobStatus.CANCELLED if await is_cancel_requested(job_id) else JobStatus.DONE
     await update_job_status(job_id, status=final_status, summary_path=str(summary_path))

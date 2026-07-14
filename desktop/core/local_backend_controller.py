@@ -14,6 +14,19 @@ from typing import IO, Optional
 import requests
 
 
+def _hidden_process_kwargs() -> dict[str, object]:
+    """Prevent the bundled backend and its console children from flashing."""
+    if os.name != "nt":
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    return {
+        "creationflags": subprocess.CREATE_NO_WINDOW,
+        "startupinfo": startupinfo,
+    }
+
+
 class LocalBackendController:
     """Start or reuse the local FastAPI backend used by LocalHighlightStudio."""
 
@@ -21,6 +34,7 @@ class LocalBackendController:
         "output_root_contract",
         "artifact_cleanup",
         "job_user_name_contract",
+        "model_download",
     }
 
     def __init__(self, host: str = "127.0.0.1", port: int = 8765) -> None:
@@ -46,36 +60,53 @@ class LocalBackendController:
         self.port = self._find_available_port(self.port)
         backend_dir = self._backend_dir()
         env = os.environ.copy()
-        env.setdefault("LICENSE_DEV_SKIP", "on")
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
+        if getattr(sys, "frozen", False):
+            data_root = Path(sys.executable).resolve().parent / "data"
+        else:
+            data_root = backend_dir.parent / "backend" / "data"
+        env.setdefault("AI_CLIPPER_DATA_DIR", str(data_root))
+        # Keep downloaded models and framework caches off the system drive.
+        # These defaults are used only when the user has not configured a path.
+        e_drive_data = Path("E:/LocalHighlightStudioData")
+        env.setdefault("HF_HOME", str(e_drive_data / "cache" / "huggingface"))
+        env.setdefault("MODELSCOPE_CACHE", str(e_drive_data / "cache" / "modelscope"))
         env["PYTHONPATH"] = str(backend_dir.parent)
-        build_models_dir = backend_dir / "build_assets" / "models"
         project_models_dir = backend_dir.parent / "models"
+        packaged_models_dir = self._packaged_root() / "models"
+        user_models_dir = Path(
+            os.environ.get(
+                "LOCALHIGHLIGHTSTUDIO_MODELS_DIR",
+                str(Path("E:/LocalHighlightStudioData") / "models"),
+            )
+        )
         env.setdefault(
             "AICLIP_MODELS_DIR",
-            str(build_models_dir if build_models_dir.is_dir() else project_models_dir),
+            str(
+                packaged_models_dir
+                if packaged_models_dir.is_dir()
+                else (
+                    # Development UI and backend must share the same project-level
+                    # models directory. build_assets is a release/build input,
+                    # not the user's download destination.
+                    project_models_dir if not getattr(sys, "frozen", False) else user_models_dir
+                )
+            ),
         )
         self._prepare_log_file()
 
+        command = self._backend_command(backend_dir)
         self.process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "uvicorn",
-                "app.main:app",
-                "--host",
-                self.host,
-                "--port",
-                str(self.port),
-            ],
-            cwd=str(backend_dir),
+            [*command, "--host", self.host, "--port", str(self.port)],
+            cwd=str(self._packaged_root() if getattr(sys, "frozen", False) else backend_dir),
             env=env,
             stdout=self._log_handle or subprocess.DEVNULL,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
+            **_hidden_process_kwargs(),
         )
 
         deadline = time.time() + timeout_sec
@@ -130,6 +161,27 @@ class LocalBackendController:
     @staticmethod
     def _backend_dir() -> Path:
         return Path(__file__).resolve().parents[2] / "backend"
+
+    @staticmethod
+    def _packaged_root() -> Path:
+        """Return the release directory containing the desktop executable."""
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).resolve().parent
+            # PyInstaller onedir keeps _MEIPASS at <release>/_internal, but
+            # the application components are siblings of the executable.
+            if (exe_dir / "sidecar").is_dir():
+                return exe_dir
+            return Path(getattr(sys, "_MEIPASS", exe_dir))
+        return Path(__file__).resolve().parents[2]
+
+    def _backend_command(self, backend_dir: Path) -> list[str]:
+        """Use the bundled sidecar in a frozen release, Python in development."""
+        if getattr(sys, "frozen", False):
+            sidecar = self._packaged_root() / "sidecar" / "ai-clipper-sidecar.exe"
+            if not sidecar.is_file():
+                raise FileNotFoundError(f"Bundled backend sidecar not found: {sidecar}")
+            return [str(sidecar), str(self.port)]
+        return [sys.executable, "-m", "uvicorn", "app.main:app"]
 
     def _prepare_log_file(self) -> None:
         self._close_log_file()

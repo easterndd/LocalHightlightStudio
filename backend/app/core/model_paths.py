@@ -168,8 +168,10 @@ def modelscope_cache_dir() -> Path:
     使 <CACHE>/models/iic/SenseVoiceSmall 指向准备好的目录。
     """
     sv = sensevoice_dir()  # .../models/iic/SenseVoiceSmall
-    # sv.parent.parent = .../models 的父目录 = <CACHE>
-    return sv.parent.parent.parent if sv.name == "SenseVoiceSmall" else sv.parent.parent
+    # ModelScope stores this repository directly below its cache root:
+    # <CACHE>/iic/SenseVoiceSmall. Our local layout is <models>/iic/..., so
+    # the parent of "iic" is the cache root.
+    return sv.parent.parent if sv.name == "SenseVoiceSmall" else sv.parent.parent
 
 
 def yolo_weights_path() -> Path:

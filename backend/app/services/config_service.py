@@ -183,6 +183,10 @@ async def update_app_config(payload: AppConfig) -> AppConfig:
         "clip_count_c": c,
         "first_episode_clips": max(0, min(payload.first_episode_clips, total if total > 0 else 0)),
         "first_episode_random": bool(payload.first_episode_random),
+        "tail_probe_seconds": max(5.0, min(float(getattr(payload, "tail_probe_seconds", 30.0) or 30.0), 45.0)),
+        "video_bitrate_min_kbps": max(800, min(int(getattr(payload, "video_bitrate_min_kbps", 3000) or 3000), 50000)),
+        "video_bitrate_target_kbps": max(800, min(int(getattr(payload, "video_bitrate_target_kbps", 4000) or 4000), 50000)),
+        "video_bitrate_max_kbps": max(800, min(int(getattr(payload, "video_bitrate_max_kbps", 5400) or 5400), 50000)),
     })
     # 强制覆盖硬编码字段
     config = _apply_hardcoded_config(config)
@@ -233,6 +237,10 @@ async def update_app_config_from_request(payload: UpdateAppConfigRequest) -> App
         "first_episode_random": bool(merged.first_episode_random),
         "convert_to_portrait": bool(getattr(merged, "convert_to_portrait", False)),
         "blur_strength": max(0, min(int(getattr(merged, "blur_strength", 10) or 10), 30)),
+        "tail_probe_seconds": max(5.0, min(float(getattr(merged, "tail_probe_seconds", 30.0) or 30.0), 45.0)),
+        "video_bitrate_min_kbps": max(800, min(int(getattr(merged, "video_bitrate_min_kbps", 3000) or 3000), 50000)),
+        "video_bitrate_target_kbps": max(800, min(int(getattr(merged, "video_bitrate_target_kbps", 4000) or 4000), 50000)),
+        "video_bitrate_max_kbps": max(800, min(int(getattr(merged, "video_bitrate_max_kbps", 5400) or 5400), 50000)),
     })
 
     # 持久化前再次强制覆盖硬编码字段（防止历史脏数据被写回）

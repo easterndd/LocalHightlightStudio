@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 from app.core.logging import get_logger
+from app.media.process_utils import hidden_process_kwargs
 
 logger = get_logger(__name__)
 
@@ -38,10 +39,10 @@ def _decode_process_output(data: bytes | None) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def encode_args() -> list[str]:
+def encode_args(bitrate_kbps: int = 4000, max_bitrate_kbps: int | None = None) -> list[str]:
     """视频编码参数段（GPU 加速代理）。延迟导入避免与 gpu_accel 的循环依赖。"""
     from app.media.gpu_accel import encode_args as _encode_args
-    return _encode_args()
+    return _encode_args(bitrate_kbps, max_bitrate_kbps)
 
 
 @dataclass
@@ -223,6 +224,7 @@ async def run_cmd(args: list[str]) -> Tuple[int, str, str]:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=_subprocess_env(),
+            **hidden_process_kwargs(),
         )
         stdout, stderr = await process.communicate()
         return (
@@ -233,7 +235,7 @@ async def run_cmd(args: list[str]) -> Tuple[int, str, str]:
     except NotImplementedError:
         # Windows + ProactorEventLoop fallback
         def _sync_run():
-            result = _sp.run(args, capture_output=True, timeout=600, env=_subprocess_env())
+            result = _sp.run(args, capture_output=True, timeout=600, env=_subprocess_env(), **hidden_process_kwargs())
             return (
                 result.returncode or 0,
                 _decode_process_output(result.stdout),

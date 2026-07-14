@@ -6,6 +6,41 @@
 from ui.design_system import Spacing, FontSize, ControlSize, Radius, Color
 
 
+def apply_light_platform_theme(app) -> None:
+    """Keep Qt widgets readable when Windows is using a dark system theme.
+
+    Qt's native style can inherit the OS palette before the application's QSS
+    is applied.  That is especially visible in QMessageBox, whose internal
+    widgets are created by Qt.  The desktop product intentionally uses a
+    light theme, so make the platform palette deterministic at startup.
+    """
+    from PyQt6.QtGui import QColor, QPalette
+    from PyQt6.QtWidgets import QStyleFactory
+
+    fusion = QStyleFactory.create("Fusion")
+    if fusion is not None:
+        app.setStyle(fusion)
+
+    palette = QPalette()
+    palette.setColor(QPalette.ColorRole.Window, QColor(Color.BG_PAGE))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor(Color.TEXT_PRIMARY))
+    palette.setColor(QPalette.ColorRole.Base, QColor(Color.BG_INPUT))
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor(Color.BG_CARD))
+    palette.setColor(QPalette.ColorRole.Text, QColor(Color.TEXT_PRIMARY))
+    palette.setColor(QPalette.ColorRole.Button, QColor(Color.BG_CARD))
+    palette.setColor(QPalette.ColorRole.ButtonText, QColor(Color.TEXT_PRIMARY))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(Color.BG_CARD))
+    palette.setColor(QPalette.ColorRole.ToolTipText, QColor(Color.TEXT_PRIMARY))
+    palette.setColor(QPalette.ColorRole.Highlight, QColor(Color.PRIMARY))
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.Link, QColor(Color.PRIMARY))
+    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(Color.TEXT_PLACEHOLDER))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor(Color.DISABLED_TEXT))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor(Color.DISABLED_TEXT))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor(Color.DISABLED_TEXT))
+    app.setPalette(palette)
+
+
 class ThemeManager:
     """主题管理类"""
 
@@ -2012,27 +2047,38 @@ QSpinBox::up-button, QSpinBox::down-button {{
 QPushButton {{
     background: {Color.BG_CARD};
     border: 1px solid {Color.BORDER};
-    border-radius: {Radius.BUTTON}px;
+    border-radius: 8px;
     color: {Color.TEXT_PRIMARY};
     font-size: {FontSize.BUTTON_TEXT}pt;
-    min-height: {ControlSize.BUTTON_DEFAULT}px;
-    padding: 4px 12px;
+    min-height: 32px;
+    padding: 5px 14px;
     font-weight: 600;
 }}
 QPushButton:hover {{
-    border-color: {Color.PRIMARY};
-    background: #f0e8da;
+    border-color: #8eb5f5;
+    background: {Color.PRIMARY_SOFT};
     color: {Color.PRIMARY_HOVER};
 }}
 QPushButton:pressed {{
     background: {Color.PRIMARY_TINT};
+    border-color: {Color.PRIMARY};
+}}
+QPushButton:focus {{
+    border: 1px solid {Color.PRIMARY};
+    background: {Color.PRIMARY_SOFT};
+}}
+QPushButton:disabled {{
+    background: {Color.DISABLED_BG};
+    border-color: {Color.BORDER};
+    color: {Color.DISABLED_TEXT};
 }}
 QPushButton#startBtn {{
     background: {Color.PRIMARY};
     border-color: {Color.PRIMARY};
     color: #ffffff;
     min-width: 160px;
-    min-height: 30px;
+    min-height: 34px;
+    font-weight: 700;
 }}
 QPushButton#startBtn:hover {{ background: {Color.PRIMARY_HOVER}; }}
 QPushButton#stopBtn {{
@@ -2040,7 +2086,7 @@ QPushButton#stopBtn {{
     color: {Color.DISABLED_TEXT};
     border-color: {Color.BORDER};
     min-width: 160px;
-    min-height: 30px;
+    min-height: 34px;
 }}
 QPushButton#stopBtn:enabled {{
     background: #fff3ed;
@@ -2054,7 +2100,7 @@ QPushButton#stopBtn:enabled:hover {{
 QPushButton#openOutputBtn {{
     background: {Color.BG_CARD};
     min-width: 160px;
-    min-height: 30px;
+    min-height: 34px;
 }}
 QPushButton#ghostButton, QPushButton#dramaRootBtn, QPushButton#dramaSelectBtn {{
     color: {Color.PRIMARY};
@@ -2088,6 +2134,17 @@ QPushButton#modeButton:checked, QToolButton#modeButton:checked {{
     border: 1px solid {Color.PRIMARY};
     color: {Color.PRIMARY_HOVER};
 }}
+QToolButton {{
+    background: {Color.BG_CARD};
+    border: 1px solid {Color.BORDER};
+    border-radius: 8px;
+    color: {Color.TEXT_PRIMARY};
+    min-width: 30px;
+    min-height: 30px;
+    padding: 3px 8px;
+}}
+QToolButton:hover {{ background: {Color.PRIMARY_SOFT}; border-color: #8eb5f5; }}
+QToolButton:pressed, QToolButton:checked {{ background: {Color.PRIMARY_TINT}; border-color: {Color.PRIMARY}; }}
 QListWidget {{
     background: {Color.BG_CARD};
     border: 1px solid {Color.BORDER};
@@ -2173,6 +2230,34 @@ QStatusBar {{
     background: {Color.BG_PAGE};
     color: {Color.TEXT_SECONDARY};
     border-top: 1px solid {Color.DIVIDER};
+}}
+QDialog, QMessageBox {{
+    background: {Color.BG_PAGE};
+    color: {Color.TEXT_PRIMARY};
+}}
+QDialog QWidget, QMessageBox QWidget {{
+    color: {Color.TEXT_PRIMARY};
+}}
+QMessageBox QLabel,
+QMessageBox QLabel#qt_msgbox_label,
+QMessageBox QLabel#qt_msgbox_informativelabel {{
+    background: transparent;
+    color: {Color.TEXT_PRIMARY};
+    font-size: {FontSize.BASE}pt;
+}}
+QMessageBox QPushButton {{
+    background: {Color.BG_CARD};
+    border: 1px solid {Color.BORDER};
+    border-radius: {Radius.BUTTON}px;
+    color: {Color.TEXT_PRIMARY};
+    min-width: 72px;
+    min-height: 30px;
+    padding: 2px 14px;
+}}
+QMessageBox QPushButton:hover {{
+    background: {Color.PRIMARY_SOFT};
+    border-color: {Color.PRIMARY};
+    color: {Color.PRIMARY_HOVER};
 }}
 QLabel#dialogTitle {{
     font-size: {FontSize.XXXL}pt;

@@ -114,6 +114,7 @@ def analyze_scenes(
     profile: SamplingProfile,
     enable_yolo: bool,
     enable_clip: bool,
+    text_prompts: list[str] | None = None,
 ) -> tuple[list[VisionEvent], list[list[float]]]:
     """
     对每个场景采样帧，进行 YOLO 检测和 CLIP 评分。
@@ -148,7 +149,7 @@ def analyze_scenes(
     # 准备 CLIP 文本提示
     prompt = None
     if clip_tokenizer is not None:
-        prompt = clip_tokenizer(["精彩瞬间", "highlight moment"])
+        prompt = clip_tokenizer(text_prompts or ["精彩瞬间", "highlight moment"])
 
     total_frames = len(scenes) * max(profile.frames_per_scene, 1)
     logger.info("vision_plan", scenes=len(scenes),
@@ -263,3 +264,65 @@ def _frame_motion_score(frame: np.ndarray) -> float:
     """基于灰度图像标准差估算画面活跃度。"""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     return float(min(np.std(gray) / 64.0, 1.0))
+
+
+def analyze_tail_window(
+    video_path: Path,
+    duration_sec: float,
+    enable_yolo: bool = True,
+    enable_clip: bool = True,
+) -> dict:
+    """Analyze the final window with YOLO and end-card-specific CLIP prompts."""
+    duration = max(float(duration_sec or 0.0), 0.0)
+    if duration <= 0.0:
+        return {"status": "unknown", "signals": []}
+    profile = SamplingProfile(
+        frames_per_scene=max(8, min(20, int(duration / 0.5))),
+        scene_window_sec=duration,
+        min_scene_sec=0.5,
+        enable_yolo=bool(enable_yolo),
+        enable_clip=bool(enable_clip),
+        enable_sensevoice=False,
+        asr_chunk_sec=60,
+    )
+    events, _ = analyze_scenes(
+        video_path,
+        [SceneSegment(0, 0.0, duration)],
+        profile,
+        enable_yolo=enable_yolo,
+        enable_clip=enable_clip,
+        text_prompts=["片尾字幕 片尾卡 广告结束画面", "正常剧情画面"],
+    )
+    if not events:
+        return {"status": "unknown", "signals": []}
+
+    card_flags = []
+    no_person_flags = []
+    for event in events:
+        labels = {str(label).lower() for label in event.labels}
+        has_person = bool(labels & {"person", "人", "人类"})
+        card_flags.append(float(event.clip_score) >= 0.58 and not has_person)
+        no_person_flags.append(not has_person)
+
+    # A tail must be stable through at least two consecutive samples and end
+    # close to the source end; this avoids cutting on a single dark scene.
+    run = 0
+    card_start = None
+    for index, flag in enumerate(card_flags):
+        run = run + 1 if flag else 0
+        if run >= 2:
+            card_start = events[index - run + 1].timestamp
+            break
+    if card_start is None:
+        return {"status": "ok", "signals": [], "samples": len(events)}
+
+    signals = ["clip_end_card"]
+    if all(no_person_flags[max(0, len(no_person_flags) - max(2, run)):]):
+        signals.append("yolo_no_person")
+    return {
+        "status": "ok",
+        "semantic_tail_start_seconds": round(float(card_start), 3),
+        "signals": signals,
+        "samples": len(events),
+        "clip_scores": [round(float(event.clip_score), 4) for event in events],
+    }

@@ -199,7 +199,7 @@ def _resolve_boundary_status(boundary_record: Optional[Dict], duration: float) -
     if not boundary_record:
         return BOUNDARY_STATUS_UNRESOLVED
 
-    # Check for explicit boundary_status from Coze or previous stage.
+    # Check for explicit boundary_status from the previous local stage.
     explicit = boundary_record.get("boundary_status", "")
     if explicit in ALLOWED_STATUSES:
         return explicit

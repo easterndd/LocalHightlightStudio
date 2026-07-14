@@ -5,7 +5,9 @@
 import copy
 import json
 import os
+import time
 import uuid
+from collections import OrderedDict
 from typing import Optional
 
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal, QTimer
@@ -51,14 +53,40 @@ ROLE_LABELS = {
 _FONT_OPTIONS_CACHE: dict[str, list] = {}
 
 
+class WheelFontLineEdit(QLineEdit):
+    """Font field that changes one cached font per wheel step."""
+
+    wheelStepRequested = pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._wheel_delta = 0
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta:
+            self._wheel_delta += delta
+            while abs(self._wheel_delta) >= 120:
+                self.wheelStepRequested.emit(-1 if self._wheel_delta > 0 else 1)
+                self._wheel_delta -= 120 if self._wheel_delta > 0 else -120
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
 def get_font_options(force_refresh: bool = False, compatible_text: str = "") -> list:
     global _FONT_OPTIONS_CACHE
     cache_key = compatible_text or ""
     if cache_key in _FONT_OPTIONS_CACHE and not force_refresh:
         return _FONT_OPTIONS_CACHE[cache_key]
     try:
-        from core.font_discovery import get_font_list
-        _FONT_OPTIONS_CACHE[cache_key] = get_font_list(compatible_text=compatible_text)
+        from core.font_discovery import get_fast_font_list, get_font_list
+        if not compatible_text:
+            _FONT_OPTIONS_CACHE[cache_key] = get_fast_font_list()
+        elif force_refresh:
+            _FONT_OPTIONS_CACHE[cache_key] = get_font_list(compatible_text=compatible_text)
+        else:
+            return get_font_options(compatible_text="")
     except (ImportError, ModuleNotFoundError):
         _FONT_OPTIONS_CACHE[cache_key] = [
             "Microsoft YaHei",
@@ -94,6 +122,7 @@ def render_text(text):
 
 class WatermarkCanvas(QWidget):
     layerChanged = pyqtSignal(dict)
+    layerInteractionFinished = pyqtSignal(dict)
     layerSelected = pyqtSignal(str)
     deleteRequested = pyqtSignal(str)
 
@@ -115,6 +144,12 @@ class WatermarkCanvas(QWidget):
         self._update_timer.setInterval(16)
         self._update_timer.timeout.connect(self._do_update)
         self._fast_update = False
+        self._checkerboard_pixmap = QPixmap()
+        self._checkerboard_key = None
+        self._text_render_cache = OrderedDict()
+        self._paint_count = 0
+        self._last_paint_ms = 0.0
+        self._max_paint_ms = 0.0
         self._last_hit_pos = QPointF(-9999, -9999)
         self._hit_cycle_ids = []
         self._hit_cycle_index = -1
@@ -142,6 +177,7 @@ class WatermarkCanvas(QWidget):
         self.update()
 
     def paintEvent(self, event):
+        started = time.perf_counter()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.fillRect(self.rect(), QColor("#151515"))
@@ -150,6 +186,18 @@ class WatermarkCanvas(QWidget):
         for layer in self.template.get("layers", []):
             if layer.get("enabled", True):
                 self._paint_layer(painter, layer, layer.get("id") == self.selected_layer_id)
+        painter.end()
+        self._paint_count += 1
+        self._last_paint_ms = (time.perf_counter() - started) * 1000.0
+        self._max_paint_ms = max(self._max_paint_ms, self._last_paint_ms)
+
+    def performance_snapshot(self):
+        return {
+            "paint_count": self._paint_count,
+            "last_paint_ms": round(self._last_paint_ms, 3),
+            "max_paint_ms": round(self._max_paint_ms, 3),
+            "text_cache_size": len(self._text_render_cache),
+        }
 
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
@@ -187,20 +235,24 @@ class WatermarkCanvas(QWidget):
             layer["x"] = int(center.x())
             layer["y"] = int(center.y())
             self._clamp_layer(layer)
-            self.layerChanged.emit(layer)
             self.request_update()
         elif self._resizing:
             self._fast_update = True
             self._resize_layer(layer, event.position())
-            self.layerChanged.emit(layer)
             self.request_update()
 
     def mouseReleaseEvent(self, event):
+        was_interacting = self._dragging or self._resizing
         self._dragging = False
         self._resizing = False
         self._active_handle = ""
         self._fast_update = False
         self._do_update()
+        if was_interacting:
+            layer = self._find_layer(self.selected_layer_id)
+            if layer:
+                self.layerChanged.emit(layer)
+                self.layerInteractionFinished.emit(layer)
 
     def request_update(self):
         if not self._update_timer.isActive():
@@ -210,16 +262,22 @@ class WatermarkCanvas(QWidget):
         self.update()
 
     def _paint_video_frame(self, painter, frame):
-        painter.fillRect(frame, QColor("#252525"))
-        cell = 18
-        y = int(frame.top())
-        while y < frame.bottom():
-            x = int(frame.left())
-            while x < frame.right():
-                color = QColor("#303030") if ((x + y) // cell) % 2 == 0 else QColor("#242424")
-                painter.fillRect(QRectF(x, y, cell, cell), color)
-                x += cell
-            y += cell
+        width = max(1, int(frame.width()))
+        height = max(1, int(frame.height()))
+        cache_key = (width, height)
+        if self._checkerboard_key != cache_key or self._checkerboard_pixmap.isNull():
+            pixmap = QPixmap(width, height)
+            pixmap.fill(QColor("#252525"))
+            background_painter = QPainter(pixmap)
+            cell = 18
+            for y in range(0, height, cell):
+                for x in range(0, width, cell):
+                    color = QColor("#303030") if ((x + y) // cell) % 2 == 0 else QColor("#242424")
+                    background_painter.fillRect(x, y, cell, cell, color)
+            background_painter.end()
+            self._checkerboard_pixmap = pixmap
+            self._checkerboard_key = cache_key
+        painter.drawPixmap(int(frame.left()), int(frame.top()), self._checkerboard_pixmap)
         painter.setPen(QPen(QColor("#3A3A3A"), 1))
         painter.drawRect(frame)
 
@@ -232,35 +290,62 @@ class WatermarkCanvas(QWidget):
 
     def _paint_text_layer(self, painter, layer, selected):
         rect = self._layer_rect(layer)
+        image = self._get_text_render_image(layer, int(rect.width()), int(rect.height()))
+        if image and not image.isNull():
+            painter.drawImage(rect.topLeft(), image)
+        if selected:
+            self._paint_selection(painter, rect)
+
+    def _get_text_render_image(self, layer, width, height):
+        width = max(1, width)
+        height = max(1, height)
         text = render_text(layer.get("text", ""))
-        font_family = compatible_font_family(layer.get("font_family", "Microsoft YaHei"), text)
+        font_family = layer.get("font_family", "Microsoft YaHei") or "Microsoft YaHei"
+        key = (
+            text, font_family, self._widget_font_size(layer), width, height,
+            int(layer.get("font_weight", 500)), bool(layer.get("italic", False)),
+            bool(layer.get("underline", False)), layer.get("direction", "horizontal"),
+            layer.get("align", "center"), layer.get("color", "#FFFFFF"),
+            layer.get("border_color", "#000000"), int(layer.get("border_width", 2)),
+            round(float(layer.get("opacity", 1.0)), 3),
+        )
+        if key in self._text_render_cache:
+            image = self._text_render_cache.pop(key)
+            self._text_render_cache[key] = image
+            return image
+
+        image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        render_painter = QPainter(image)
+        render_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        text = "\n".join(list(text)) if layer.get("direction") == "vertical" else text
         font = QFont(font_family, self._widget_font_size(layer))
         font.setBold(int(layer.get("font_weight", 500)) >= 700)
         font.setItalic(bool(layer.get("italic", False)))
         font.setUnderline(bool(layer.get("underline", False)))
-        painter.setFont(font)
-        if layer.get("direction") == "vertical":
-            text = "\n".join(list(text))
+        render_painter.setFont(font)
         align = Qt.AlignmentFlag.AlignVCenter
-        if layer.get("align") == "left":
-            align |= Qt.AlignmentFlag.AlignLeft
-        elif layer.get("align") == "right":
-            align |= Qt.AlignmentFlag.AlignRight
-        else:
-            align |= Qt.AlignmentFlag.AlignCenter
-        border_width = max(1, int(layer.get("border_width", 2)))
+        align |= {
+            "left": Qt.AlignmentFlag.AlignLeft,
+            "right": Qt.AlignmentFlag.AlignRight,
+        }.get(layer.get("align", "center"), Qt.AlignmentFlag.AlignCenter)
         opacity = max(0.0, min(1.0, float(layer.get("opacity", 1.0))))
         border_color = QColor(layer.get("border_color", "#000000"))
         border_color.setAlphaF(opacity)
         text_color = QColor(layer.get("color", "#FFFFFF"))
         text_color.setAlphaF(opacity)
+        border_width = max(1, int(layer.get("border_width", 2)))
+        text_rect = QRectF(0, 0, width, height)
         for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            painter.setPen(QPen(border_color, border_width))
-            painter.drawText(rect.adjusted(dx, dy, dx, dy), align, text)
-        painter.setPen(text_color)
-        painter.drawText(rect, align, text)
-        if selected:
-            self._paint_selection(painter, rect)
+            render_painter.setPen(QPen(border_color, border_width))
+            render_painter.drawText(text_rect.adjusted(dx, dy, dx, dy), align, text)
+        render_painter.setPen(text_color)
+        render_painter.drawText(text_rect, align, text)
+        render_painter.end()
+        self._text_render_cache[key] = image
+        while len(self._text_render_cache) > 128:
+            self._text_render_cache.popitem(last=False)
+        return image
 
     def _paint_image_layer(self, painter, layer, selected):
         rect = self._layer_rect(layer)
@@ -515,6 +600,12 @@ class TemplatePreviewCard(QFrame):
         self._thumbnail = None
         self.update()
 
+    def update_template(self, template):
+        self.template = template
+        self.title = template.get("name", self.title)
+        self.subtitle = template.get("description", self.subtitle)
+        self.invalidate_thumbnail()
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit(self.template_id)
@@ -658,21 +749,30 @@ class LayerEditor(QWidget):
         text_row.addWidget(self.count_label)
         layout.addLayout(text_row)
 
-        self._font_items = list(get_font_options(compatible_text=render_text(layer.get("text", ""))))
-        self.font_search = QLineEdit()
+        self._font_items = list(get_font_options())
+        self._font_syncing = False
+        self._font_scan_manager = None
+        self._font_filter_timer = QTimer(self)
+        self._font_filter_timer.setSingleShot(True)
+        self._font_filter_timer.setInterval(220)
+        self._font_filter_timer.timeout.connect(self._refresh_font_candidates)
+        self.font_search = WheelFontLineEdit()
         self.font_search.setObjectName("fontSearch")
         self.font_search.setPlaceholderText("搜索字体，例如 YaHei / Arial / 黑体")
         self.font_search.setClearButtonEnabled(True)
         self._font_completion = self._font_completer()
         self.font_search.setCompleter(self._font_completion)
-        self.font_search.setToolTip("输入关键字搜索字体，回车或点击候选后应用")
+        self.font_search.wheelStepRequested.connect(self._on_font_wheel)
+        self.font_search.setToolTip("输入关键字搜索字体，回车、点击候选或滚轮切换字体")
         self.font_size = QSpinBox()
         self.font_size.setRange(8, 220)
         self.font_size.setSingleStep(2)
         self.font_size.setSuffix(" pt")
         self.font_size.setToolTip("直接输入或用上下箭头调整字号")
         self.color_btn = QPushButton()
+        self.color_btn.setObjectName("colorButton")
         self.color_btn.setFixedSize(32, 28)
+        self.color_btn.setToolTip("点击选择文字颜色")
         font_row = QHBoxLayout()
         font_row.setSpacing(6)
         font_label = QLabel("字体")
@@ -729,6 +829,7 @@ class LayerEditor(QWidget):
         self.enabled.toggled.connect(self._emit)
         self.text.textChanged.connect(self._on_layer_text_changed)
         self.font_search.textChanged.connect(self._on_font_text_changed)
+        self.font_search.returnPressed.connect(self._on_font_returned)
         self._font_completion.activated[str].connect(self._on_font_completed)
         self.font_size.valueChanged.connect(self._emit)
         self.opacity_slider.valueChanged.connect(self.on_opacity_changed)
@@ -760,9 +861,7 @@ class LayerEditor(QWidget):
             widget.blockSignals(True)
         self.enabled.setChecked(bool(layer.get("enabled", True)))
         self.text.setText(str(layer.get("text", "")))
-        family = compatible_font_family(layer.get("font_family", "Microsoft YaHei"), render_text(layer.get("text", "")))
-        layer["font_family"] = family
-        self.font_search.setText(family)
+        self.font_search.setText(layer.get("font_family", "Microsoft YaHei") or "Microsoft YaHei")
         size_val = int(layer.get("font_size", 42))
         self.font_size.setValue(max(self.font_size.minimum(), min(self.font_size.maximum(), size_val)))
         # 设置透明度
@@ -794,7 +893,10 @@ class LayerEditor(QWidget):
         self.layer["text"] = self.text.text()
         self.layer["max_length"] = 30
         raw_font = self.font_search.text().strip() or "Microsoft YaHei"
-        self.layer["font_family"] = compatible_font_family(raw_font, render_text(self.text.text()))
+        # Compatibility is computed asynchronously.  Keeping the user's
+        # requested family here also prevents every keystroke from parsing a
+        # font cmap on the UI thread.
+        self.layer["font_family"] = raw_font
         self.layer["font_size"] = self.font_size.value()
         self.layer["font_weight"] = 700 if self.bold.isChecked() else 500
         self.layer["italic"] = self.italic.isChecked()
@@ -828,7 +930,12 @@ class LayerEditor(QWidget):
             self.changed.emit()
 
     def _set_color_btn(self, color):
-        self.color_btn.setStyleSheet(f"background:{color}; border:1px solid #666; border-radius:5px;")
+        self.color_btn.setStyleSheet(
+            "QPushButton#colorButton "
+            f"{{ background-color:{color}; border:2px solid #94A3B8; border-radius:8px; }} "
+            "QPushButton#colorButton:hover { border-color:#60A5FA; } "
+            "QPushButton#colorButton:pressed { border-color:#2563EB; }"
+        )
 
     def _emit(self, *_):
         self.apply_to_layer()
@@ -840,42 +947,89 @@ class LayerEditor(QWidget):
 
     def _refresh_fonts(self):
         global _FONT_OPTIONS_CACHE
-        _FONT_OPTIONS_CACHE = {}
-        items = get_font_options(force_refresh=True, compatible_text=render_text(self.text.text()))
-        self._font_items = list(items)
-        current_font = self.font_search.text()
-        self._font_completion = self._font_completer()
-        self.font_search.setCompleter(self._font_completion)
-        self._font_completion.activated[str].connect(self._on_font_completed)
-        self.font_search.setText(current_font)
-        self.changed.emit()
+        self._start_font_scan(render_text(self.text.text()), force_refresh=True)
 
-    def _on_font_text_changed(self, *_):
-        compatible_text = render_text(self.text.text())
-        items = get_font_options(compatible_text=compatible_text)
-        if items != self._font_items:
+    def _on_font_scan_finished(self, compatible_text, items, error):
+        global _FONT_OPTIONS_CACHE
+        if compatible_text != render_text(self.text.text()):
+            self.refresh_fonts_btn.setEnabled(True)
+            return
+        if items:
+            _FONT_OPTIONS_CACHE[compatible_text] = list(items)
             self._font_items = list(items)
+            current_font = self.font_search.text()
             self._font_completion = self._font_completer()
             self.font_search.setCompleter(self._font_completion)
             self._font_completion.activated[str].connect(self._on_font_completed)
+            self.font_search.blockSignals(True)
+            self.font_search.setText(current_font)
+            self.font_search.blockSignals(False)
+        self.refresh_fonts_btn.setEnabled(True)
+        self.refresh_fonts_btn.setToolTip("重新扫描系统字体")
+        if error:
+            self.refresh_fonts_btn.setToolTip(f"字体扫描失败：{error}")
+        self.changed.emit()
+
+    def _on_font_text_changed(self, *_):
+        if self._font_syncing:
+            return
         popup = self.font_search.completer().popup()
         popup.setFixedWidth(self.font_search.width())
-        self._emit()
+        self._font_filter_timer.start()
+
+    def _refresh_font_candidates(self):
+        compatible_text = render_text(self.text.text())
+        if compatible_text not in _FONT_OPTIONS_CACHE:
+            self._start_font_scan(compatible_text)
+            return
+        items = get_font_options(compatible_text=compatible_text)
+        if items == self._font_items:
+            return
+        self._font_items = list(items)
+        self._font_completion = self._font_completer()
+        self.font_search.setCompleter(self._font_completion)
+        self._font_completion.activated[str].connect(self._on_font_completed)
+
+    def _on_font_returned(self):
+        self._apply_selected_font()
+
+    def _on_font_wheel(self, step):
+        if not self._font_items:
+            return
+        current = self.font_search.text().strip()
+        try:
+            index = self._font_items.index(current)
+        except ValueError:
+            index = 0 if step > 0 else len(self._font_items) - 1
+        next_index = (index + step) % len(self._font_items)
+        self._font_syncing = True
+        self.font_search.blockSignals(True)
+        self.font_search.setText(self._font_items[next_index])
+        self.font_search.blockSignals(False)
+        self._font_syncing = False
+        self._apply_selected_font()
+
+    def _apply_selected_font(self):
+        if self.font_search.text().strip():
+            self._emit()
 
     def _on_font_completed(self, font_name):
         self.font_search.setText(font_name)
         self.font_search.completer().popup().hide()
-        self._emit()
+        self._apply_selected_font()
 
     def _on_layer_text_changed(self, *_):
-        compatible_text = render_text(self.text.text())
-        items = get_font_options(compatible_text=compatible_text)
-        if items != self._font_items:
-            self._font_items = list(items)
-            self._font_completion = self._font_completer()
-            self.font_search.setCompleter(self._font_completion)
-            self._font_completion.activated[str].connect(self._on_font_completed)
+        self._font_filter_timer.start()
         self._emit()
+
+    def _start_font_scan(self, compatible_text: str, force_refresh: bool = False):
+        if self._font_scan_manager is None:
+            from core.font_scan_worker import FontScanManager
+            self._font_scan_manager = FontScanManager(self)
+            self._font_scan_manager.finished.connect(self._on_font_scan_finished)
+        self.refresh_fonts_btn.setEnabled(False)
+        self.refresh_fonts_btn.setToolTip("正在后台扫描系统字体")
+        self._font_scan_manager.start(compatible_text, force_refresh=force_refresh)
 
 
 class ImageLayerEditor(QWidget):
@@ -1149,8 +1303,31 @@ class WatermarkTemplateDialog(QDialog):
         self._build_ui()
         self._refresh_template_cards()
         self._load_template(self.template)
+        self._start_initial_font_scan()
         self._apply_style()
         self.setAcceptDrops(True)
+
+    def _start_initial_font_scan(self):
+        try:
+            from core.font_scan_worker import FontScanManager
+            self._initial_font_scan_manager = FontScanManager(self)
+            self._initial_font_scan_manager.finished.connect(self._on_initial_font_scan_finished)
+            layers = self.template.get("layers") or [{}]
+            text = render_text(layers[0].get("text", ""))
+            # Keep cached names for immediate UI creation.  Compatibility
+            # (cmap) work always happens after the dialog is visible; when the
+            # name cache is absent, get_font_list builds it in this worker.
+            self._initial_font_scan_manager.start(text, force_refresh=False)
+        except (ImportError, ModuleNotFoundError):
+            self._initial_font_scan_manager = None
+
+    def _on_initial_font_scan_finished(self, compatible_text, items, error):
+        if not items or not self.property_editor:
+            return
+        if hasattr(self.property_editor, "_on_font_scan_finished"):
+            self.property_editor._on_font_scan_finished(
+                compatible_text, items, error
+            )
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -1439,7 +1616,9 @@ class WatermarkTemplateDialog(QDialog):
         if ok and new_name.strip():
             template["name"] = new_name.strip()
             self.store.update_template(template)
-            self._refresh_template_cards()
+            card = self.template_cards.get(template_id)
+            if card:
+                card.update_template(template)
             
             if template_id == self.template.get("id"):
                 self.template["name"] = new_name.strip()
@@ -1460,12 +1639,11 @@ class WatermarkTemplateDialog(QDialog):
             self._update_template_card_selection(template_id)
             return
         self._sync_current_template_fields()
-        self.store.update_template(self.template)
+        self.store.update_template_and_activate(self.template, template_id)
         template = self.store.get_template(template_id)
         if not template:
             return
         self.template = copy.deepcopy(template)
-        self.store.set_active(template_id)
         self.selected_preset_id = ""
         self.selected_layer_id = ""
         self._load_template(self.template)
@@ -1541,6 +1719,17 @@ class WatermarkTemplateDialog(QDialog):
         self.property_layout.addStretch()
         self.property_editor = editor
 
+    def closeEvent(self, event):
+        for manager_name in ("_initial_font_scan_manager",):
+            manager = getattr(self, manager_name, None)
+            if manager is not None:
+                manager.stop()
+        for editor in self.layer_editors.values():
+            manager = getattr(editor, "_font_scan_manager", None)
+            if manager is not None:
+                manager.stop()
+        super().closeEvent(event)
+
     def on_property_editor_changed(self):
         self._refresh_layer_editor_titles()
         self.canvas.request_update()
@@ -1602,8 +1791,6 @@ class WatermarkTemplateDialog(QDialog):
         self._start_batch_import(paths)
 
     def replace_image_layer(self, layer_id):
-        from core.watermark_asset_store import import_image
-
         layer = next((item for item in self.template.get("layers", []) if item.get("id") == layer_id), None)
         if not layer or layer.get("type") != "image":
             return
@@ -1614,27 +1801,9 @@ class WatermarkTemplateDialog(QDialog):
         if not path:
             return
 
-        ok, msg, asset_name, (orig_w, orig_h) = import_image(path, self.store.path)
-        if not ok:
-            QMessageBox.warning(self, "替换失败", f"无法导入图片：{msg}")
-            return
+        self._start_batch_import([path], replace_layer_id=layer_id)
+        return
 
-        layer["source"] = asset_name
-        layer["original_width"] = orig_w
-        layer["original_height"] = orig_h
-        layer["name"] = os.path.splitext(os.path.basename(path))[0]
-
-        design_w = self.template.get("design_width", 1080)
-        max_size = design_w * 0.35
-        if orig_w > max_size:
-            scale = max_size / orig_w
-            layer["width"] = max(20, int(orig_w * scale))
-            layer["height"] = max(20, int(orig_h * scale))
-        else:
-            layer["width"] = orig_w
-            layer["height"] = orig_h
-
-        self._load_template(self.template)
 
     def remove_layer(self, layer_id):
         layer = next((item for item in self.template.get("layers", []) if item.get("id") == layer_id), None)
@@ -1823,9 +1992,10 @@ class WatermarkTemplateDialog(QDialog):
             self._load_template(self.template)
             self._refresh_template_cards()
 
-    def _start_batch_import(self, paths):
+    def _start_batch_import(self, paths, replace_layer_id=""):
         from core.watermark_import_worker import WatermarkImportManager
 
+        self._replace_import_layer_id = replace_layer_id
         self._import_manager = WatermarkImportManager(self)
         self._import_manager.progressChanged.connect(self._on_import_progress)
         self._import_manager.finished.connect(self._on_import_finished)
@@ -1885,6 +2055,15 @@ class WatermarkTemplateDialog(QDialog):
         success_count = sum(1 for r in results if r["success"])
         fail_count = len(results) - success_count
 
+        replace_layer_id = getattr(self, "_replace_import_layer_id", "")
+        self._replace_import_layer_id = ""
+        if replace_layer_id:
+            if results and results[0]["success"]:
+                self._apply_replaced_image(replace_layer_id, results[0])
+            elif results:
+                QMessageBox.warning(self, "鏇挎崲澶辫触", results[0]["error"] or "图片导入失败")
+            return
+
         if fail_count == 0:
             self._add_imported_layers(results)
             QMessageBox.information(self, "导入完成", f"成功导入 {success_count} 张图片！")
@@ -1896,6 +2075,28 @@ class WatermarkTemplateDialog(QDialog):
                 if not r["success"]
             )
             QMessageBox.warning(self, "导入完成", f"成功导入 {success_count} 张图片，失败 {fail_count} 张：\n\n{fail_details}")
+
+    def _apply_replaced_image(self, layer_id, result):
+        layer = next((item for item in self.template.get("layers", []) if item.get("id") == layer_id), None)
+        if not layer:
+            return
+        orig_w = result["original_width"]
+        orig_h = result["original_height"]
+        layer["source"] = result["asset_name"]
+        layer["original_width"] = orig_w
+        layer["original_height"] = orig_h
+        layer["name"] = os.path.splitext(os.path.basename(result["source_path"]))[0]
+
+        design_w = self.template.get("design_width", 1080)
+        max_size = design_w * 0.35
+        if orig_w > max_size:
+            scale = max_size / orig_w
+            layer["width"] = max(20, int(orig_w * scale))
+            layer["height"] = max(20, int(orig_h * scale))
+        else:
+            layer["width"] = orig_w
+            layer["height"] = orig_h
+        self._load_template(self.template)
 
     def _cancel_import(self):
         if hasattr(self, '_import_manager') and self._import_manager:
@@ -2043,20 +2244,23 @@ class WatermarkTemplateDialog(QDialog):
             QFrame#templateCard:hover { border-color:#64748B; background:#263244; }
             QFrame#templateCard[selected="true"] { border:2px solid #3B82F6; background:#1D314A; }
             QFrame#divider { color:#334155; background:#334155; max-height:1px; }
-            QPushButton { background:#253247; color:#F8FAFC; border:1px solid #3B4A63; border-radius:6px; padding:7px 12px; }
-            QPushButton:hover { background:#30415A; border-color:#64748B; }
+            QPushButton { background:#253247; color:#F8FAFC; border:1px solid #3B4A63; border-radius:8px; padding:7px 12px; min-height:32px; }
+            QPushButton:hover { background:#30415A; border-color:#60A5FA; }
+            QPushButton:pressed { background:#1E3A5F; border-color:#93C5FD; }
+            QPushButton:focus { border:1px solid #93C5FD; background:#30415A; }
             QPushButton:disabled { color:#64748B; background:#1E293B; border-color:#334155; }
-            QPushButton#primaryButton { background:#2563EB; border-color:#2563EB; color:#FFFFFF; font-weight:700; }
-            QPushButton#primaryButton:hover { background:#1D4ED8; border-color:#60A5FA; }
-            QPushButton#wideButton { min-height:30px; max-height:36px; padding:4px 10px; }
-            QPushButton#smallButton { min-height:28px; padding:4px 9px; color:#93C5FD; }
+            QPushButton#primaryButton { background:#2563EB; border-color:#60A5FA; color:#FFFFFF; font-weight:700; min-height:34px; padding:6px 16px; border-radius:8px; }
+            QPushButton#primaryButton:hover { background:#1D4ED8; border-color:#93C5FD; }
+            QPushButton#wideButton { min-height:34px; max-height:38px; padding:6px 12px; border-radius:8px; }
+            QPushButton#smallButton { min-height:30px; padding:5px 10px; color:#93C5FD; }
             QPushButton#dangerButton { min-height:32px; color:#FCA5A5; border-color:#7F1D1D; background:#2A1C22; }
             QPushButton#dangerButton:hover { background:#3F1D28; border-color:#EF4444; }
             QPushButton#layerTitle { text-align:left; border:0; background:transparent; padding:0; font-weight:700; color:#F8FAFC; }
-            QPushButton#miniActionButton { min-height:0; max-height:28px; padding:0; font-size:12px; color:#DDE7F3; background:#243044; border:1px solid #3B4A63; border-radius:5px; }
-            QPushButton#miniActionButton:hover { color:#FFFFFF; background:#30415A; border-color:#64748B; }
-            QPushButton#toolButton { min-width:32px; max-width:32px; min-height:28px; max-height:28px; padding:0; font-weight:700; border-radius:6px; }
+            QPushButton#miniActionButton { min-height:30px; max-height:30px; padding:4px 10px; font-size:12px; color:#DDE7F3; background:#243044; border:1px solid #3B4A63; border-radius:7px; }
+            QPushButton#miniActionButton:hover { color:#FFFFFF; background:#30415A; border-color:#60A5FA; }
+            QPushButton#toolButton { min-width:38px; max-width:38px; min-height:34px; max-height:34px; padding:0; font-weight:700; border-radius:8px; }
             QPushButton#toolButton:checked { background:#2563EB; border-color:#93C5FD; color:white; }
+            QPushButton#colorButton { min-width:36px; max-width:36px; min-height:36px; max-height:36px; padding:0; border-radius:8px; }
             QLineEdit, QTextEdit, QSpinBox, QComboBox { background:#0F172A; color:#F8FAFC; border:1px solid #334155; border-radius:6px; padding:5px 7px; min-height:24px; selection-background-color:#2563EB; }
             QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QComboBox:focus { border-color:#60A5FA; }
             QLineEdit#fontSearch { background:#0B1220; border-color:#2563EB; min-height:24px; max-height:28px; }
@@ -2068,9 +2272,13 @@ class WatermarkTemplateDialog(QDialog):
             QCheckBox::indicator { border-radius:4px; }
             QRadioButton::indicator { border-radius:8px; }
             QCheckBox::indicator:checked, QRadioButton::indicator:checked { background:#3B82F6; border-color:#93C5FD; }
-            QSlider::groove:horizontal { height:4px; background:#475569; border-radius:2px; }
-            QSlider::handle:horizontal { background:#F8FAFC; border:1px solid #93C5FD; width:14px; height:14px; margin:-6px 0; border-radius:7px; }
-            QSlider::sub-page:horizontal { background:#3B82F6; border-radius:2px; }
+            QSlider { min-height:24px; }
+            QSlider::groove:horizontal { height:6px; background:#334155; border-radius:3px; }
+            QSlider::sub-page:horizontal { background:#3B82F6; border-radius:3px; }
+            QSlider::add-page:horizontal { background:#263247; border-radius:3px; }
+            QSlider::handle:horizontal { background:#F8FAFC; border:2px solid #60A5FA; width:18px; height:18px; margin:-7px 0; border-radius:9px; }
+            QSlider::handle:horizontal:hover { border-color:#BFDBFE; background:#FFFFFF; }
+            QSlider::handle:horizontal:pressed { border-color:#2563EB; background:#DBEAFE; }
             QScrollArea { border:0; background:transparent; }
             QScrollArea > QWidget > QWidget { background:transparent; }
             QScrollBar:vertical, QScrollBar:horizontal { width:0px; height:0px; } /* 完全隐藏滚动条 */

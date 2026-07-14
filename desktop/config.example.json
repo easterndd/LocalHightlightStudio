@@ -26,5 +26,9 @@
     "output_resolution_preset": "portrait_720p",
     "output_width": 0,
     "output_height": 0,
-    "output_layout_mode": "date_flat"
+    "video_bitrate_min_kbps": 3000,
+    "video_bitrate_target_kbps": 4000,
+    "video_bitrate_max_kbps": 5400,
+    "output_layout_mode": "date_flat",
+    "tail_probe_seconds": 5.5
 }

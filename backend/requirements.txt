@@ -10,7 +10,9 @@ opencv-python==4.10.0.84
 ultralytics==8.3.32
 open-clip-torch==2.26.1
 torch==2.5.1
+torchaudio==2.5.1
 funasr==1.2.7
+modelscope==1.22.0
 scenedetect==0.6.4
 langgraph==0.2.60
 python-multipart==0.0.20

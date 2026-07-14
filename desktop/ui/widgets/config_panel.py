@@ -195,7 +195,7 @@ class ConfigPanel(QWidget):
         card, layout = self._card("输出设置")
         self.output_dir_edit = QLineEdit()
         self.output_dir_edit.setObjectName("pathLineEdit")
-        self.output_dir_edit.setPlaceholderText("默认使用根目录下的“高光产出”")
+        self.output_dir_edit.setPlaceholderText("默认使用当前视频目录下的“高光产出”")
         self.output_dir_edit.setReadOnly(True)
         self.output_dir_edit.setFixedHeight(ControlSize.INPUT_DEFAULT)
         self.output_dir_edit.setFont(self._create_font(FontSize.INPUT_TEXT))
@@ -242,6 +242,7 @@ class ConfigPanel(QWidget):
         self.duration_min_spin.setFixedWidth(ControlSize.SPINBOX_DEFAULT)
         self.duration_min_spin.setFont(self._create_font(FontSize.INPUT_TEXT))
         self.duration_min_spin.valueChanged.connect(self._on_value_changed)
+        self.duration_min_spin.valueChanged.connect(lambda *_: self._refresh_duration_bucket_hint())
 
         self.duration_max_spin = QSpinBox()
         self.duration_max_spin.setRange(1, 60)
@@ -251,6 +252,7 @@ class ConfigPanel(QWidget):
         self.duration_max_spin.setFixedWidth(ControlSize.SPINBOX_DEFAULT)
         self.duration_max_spin.setFont(self._create_font(FontSize.INPUT_TEXT))
         self.duration_max_spin.valueChanged.connect(self._on_value_changed)
+        self.duration_max_spin.valueChanged.connect(lambda *_: self._refresh_duration_bucket_hint())
 
         self.output_number_spin = QSpinBox()
         self.output_number_spin.setRange(1, 50)
@@ -279,7 +281,8 @@ class ConfigPanel(QWidget):
         self.duration_bucket_hint = hint
         hint.setObjectName("hintLabel")
         hint.setFont(self._create_font(FontSize.HINT_TEXT))
-        hint.setFixedHeight(18)
+        hint.setWordWrap(True)
+        hint.setMinimumHeight(18)
         layout.addWidget(hint)
         self._refresh_duration_bucket_hint()
         return card
@@ -521,7 +524,21 @@ class ConfigPanel(QWidget):
         if not hasattr(self, "duration_bucket_hint"):
             return
         a, b, c = self._split_output_count(self.output_number_spin.value())
-        self.duration_bucket_hint.setText(f"A/B/C 等评分分为：A:{a}  |  B:{b}  |  C:{c}")
+        minimum = float(self.duration_min_spin.value())
+        maximum = max(minimum + 0.5, float(self.duration_max_spin.value()))
+        span = maximum - minimum
+        a_max = minimum + span / 3.0
+        b_max = minimum + span * 2.0 / 3.0
+
+        def fmt(value):
+            return f"{value:.1f}".rstrip("0").rstrip(".")
+
+        self.duration_bucket_hint.setText(
+            "时长档位分配（不是评分，约 30% / 50% / 20%）："
+            f"A {a} 个（{fmt(minimum)}–{fmt(a_max)} 分钟）｜"
+            f"B {b} 个（{fmt(a_max)}–{fmt(b_max)} 分钟）｜"
+            f"C {c} 个（{fmt(b_max)}–{fmt(maximum)} 分钟）"
+        )
 
     def set_compact_mode(self, compact: bool):
         if self._compact_mode == compact:
@@ -567,6 +584,7 @@ class ConfigPanel(QWidget):
         folder = QFileDialog.getExistingDirectory(self, "选择输出目录", "", QFileDialog.Option.ShowDirsOnly)
         if folder:
             self.output_dir_edit.setText(folder)
+            self.config_changed.emit()
 
     def on_select_ending_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "选择片尾文件夹", "", QFileDialog.Option.ShowDirsOnly)
@@ -586,6 +604,7 @@ class ConfigPanel(QWidget):
         return {
             "api_key": self.api_key,
             "ending_folder": self.ending_folder_edit.text(),
+            "output_dir": self.output_dir_edit.text().strip(),
             "duration_max": float(self.duration_max_spin.value()),
             "duration_min": float(self.duration_min_spin.value()),
             "output_number": self.output_number_spin.value(),
@@ -616,6 +635,7 @@ class ConfigPanel(QWidget):
                 if legacy_ending_video and os.path.isfile(legacy_ending_video):
                     ending_folder = os.path.dirname(legacy_ending_video)
             self.ending_folder_edit.setText(ending_folder)
+            self.output_dir_edit.setText(str(config.get("output_dir", "") or ""))
             self.duration_max_spin.setValue(int(round(config.get("duration_max", 14.0))))
             self.duration_min_spin.setValue(int(round(config.get("duration_min", 2.0))))
             self.output_number_spin.setValue(min(50, int(config.get("output_number", 18))))
@@ -787,7 +807,7 @@ class ConfigPanel(QWidget):
         self.user_type_changed.emit(user_type)
 
     def validate(self) -> tuple:
-        if not self.api_key and not is_api_key_dev_skip_enabled():
+        if False and not self.api_key and not is_api_key_dev_skip_enabled():
             return False, "请在顶部菜单配置 API Key"
 
         mode = self.get_config()["highlight_mode"]

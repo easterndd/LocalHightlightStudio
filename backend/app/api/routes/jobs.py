@@ -62,7 +62,12 @@ def _load_job_summary(job: JobDetailResponse) -> dict:
         return summary
     if not job.output_root:
         return {}
-    return _read_json_file(Path(job.output_root) / "job_summary.json")
+    root = Path(job.output_root)
+    summary = _read_json_file(root / "job_summary.json")
+    if summary:
+        return summary
+    candidates = sorted(root.glob("job_summary_*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+    return _read_json_file(candidates[0]) if candidates else {}
 
 
 def _load_task_manifest(task_output_dir: str) -> dict:
@@ -312,6 +317,9 @@ async def create_job_endpoint(payload: CreateJobRequest) -> CreateJobResponse:
         "deepseek_api_key",
         "deepseek_base_url",
         "deepseek_model",
+        "video_bitrate_min_kbps",
+        "video_bitrate_target_kbps",
+        "video_bitrate_max_kbps",
     ):
         value = _payload_value(payload, key, None)
         if value is not None and value != getattr(config, key, None):

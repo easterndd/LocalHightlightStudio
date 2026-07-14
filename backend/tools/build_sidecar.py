@@ -23,7 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = PROJECT_ROOT / "backend"
 VENV_PYTHON = BACKEND_DIR / ".venv" / "Scripts" / "python.exe"
 SPEC_FILE = BACKEND_DIR / "ai-clipper-sidecar.spec"
-DIST_DIR = PROJECT_ROOT / "dist" / "sidecar_build"
+DIST_DIR = PROJECT_ROOT / "build" / "pyinstaller_dist" / "sidecar"
 WORK_DIR = PROJECT_ROOT / "build" / "sidecar_work"
 SIDECAR_EXE = DIST_DIR / "ai-clipper-sidecar" / "ai-clipper-sidecar.exe"
 

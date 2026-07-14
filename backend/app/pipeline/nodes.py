@@ -21,6 +21,8 @@ from app.media.ffmpeg_utils import (
     render_clip_with_slowmo_freeze, _pick_drama_font, _scale_to_resolution,
 )
 from app.media.output_resolution import parse_output_resolution
+from app.media.media_probe import probe_media_info, validate_video_bitrate
+from app.media.bitrate_policy import choose_bitrate_profile, get_active_bitrate_profile
 from app.media.source_tail_assets import extract_tail_segment
 from app.media.tail_service import (
     BODY_ONLY_TO_SOURCE_END,
@@ -108,11 +110,18 @@ def _external_ending_candidates(config, overlay_config, video_exts: set[str]) ->
     return []
 
 
-async def _ensure_source_tail_manifest(runtime: PipelineRuntime, output_dir: Path, tail_seconds: float = 8.0) -> list[dict]:
+async def _ensure_source_tail_manifest(runtime: PipelineRuntime, output_dir: Path, tail_seconds: float = 5.5) -> list[dict]:
     if runtime.source_tail_manifest:
         return runtime.source_tail_manifest
     if not runtime.episode_time_map:
         return []
+
+    # A missing boundary manifest is not permission to invent a fixed tail.
+    # The concat stage owns detection and supplies confirmed_no_tail records.
+    # This legacy fallback is retained only for callers that do not need tail
+    # mode; returning an empty list keeps the normal body timeline intact.
+    logger.warning("source_tail_manifest_missing", video_path=str(runtime.video_path))
+    return []
 
     tail_dir = output_dir / "_source_tail"
     tail_dir.mkdir(parents=True, exist_ok=True)
@@ -673,6 +682,9 @@ def _source_body_end_for_start(
             if (tail_episode is not None and int(tail_episode) == int(ep_num)) or (
                 tail_source_index is not None and int(tail_source_index) == int(ep_num) - 1
             ):
+                global_body_end = tail.get("global_body_end_seconds")
+                if global_body_end is not None:
+                    return min(ep_end, max(ep_start, float(global_body_end)))
                 global_tail_start = tail.get("tail_asset_start_global_seconds")
                 if global_tail_start is not None:
                     return min(ep_end, max(ep_start, float(global_tail_start)))
@@ -718,6 +730,10 @@ def _cross_episode_body_end_for_start(
             if (tail_episode is not None and int(tail_episode) == int(ep_num)) or (
                 tail_source_index is not None and int(tail_source_index) == int(ep_num) - 1
             ):
+                global_body_end = tail.get("global_body_end_seconds")
+                if global_body_end is not None:
+                    candidate_end = min(candidate_end, float(global_body_end))
+                    break
                 global_tail_start = tail.get("tail_asset_start_global_seconds")
                 if global_tail_start is not None:
                     candidate_end = min(candidate_end, float(global_tail_start))
@@ -1534,6 +1550,22 @@ async def clip_render_node(state: GraphState) -> GraphState:
                     external_ending_path,
                 )
                 actual_output_duration = (await probe_video(output_path)).duration_sec
+                output_info = await asyncio.to_thread(probe_media_info, str(output_path))
+                output_profile = get_active_bitrate_profile() or choose_bitrate_profile(
+                    0,
+                    int(output_info.get("width") or 1080),
+                    int(output_info.get("height") or 1920),
+                )
+                bitrate_result = validate_video_bitrate(
+                    output_path,
+                    output_profile.target_kbps,
+                    output_profile.max_kbps,
+                )
+                if bitrate_result["status"] != "within_limit":
+                    raise RuntimeError(
+                        f"最终视频码率超限: actual={bitrate_result['actual_video_kbps']}kbps "
+                        f"allowed={bitrate_result['allowed_video_kbps']}kbps"
+                    )
                 postprocess_result.update({
                     "planned_body_duration_sec": round(actual_end - actual_start, 3),
                     "planned_final_duration_sec": expected_final_duration,
@@ -1541,6 +1573,7 @@ async def clip_render_node(state: GraphState) -> GraphState:
                     "duration_delta_sec": round(actual_output_duration - expected_final_duration, 3),
                     "duration_constraint_status": duration_status,
                     "duration_adjustment_reason": duration_reason,
+                    "bitrate": bitrate_result,
                 })
                 render_elapsed = time.perf_counter() - t_render
                 try:

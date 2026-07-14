@@ -17,6 +17,7 @@ try:
         probe_media_info,
     )
     from .video_commands import _video_encode_args, ffmpeg_resource_args
+    from .process_utils import hidden_process_kwargs
     from .bitrate_policy import choose_bitrate_profile
     from .utils import _esc
     from .watermark_template import (
@@ -36,6 +37,7 @@ except ImportError:
         probe_media_info,
     )
     from video_commands import _video_encode_args, ffmpeg_resource_args
+    from process_utils import hidden_process_kwargs
     from bitrate_policy import choose_bitrate_profile
     from utils import _esc
     from watermark_template import (
@@ -318,6 +320,7 @@ def _render_watermark_canvas(
         text=True,
         encoding="utf-8",
         errors="replace",
+        **hidden_process_kwargs(),
         timeout=30,
     )
     if result.returncode != 0 or not os.path.exists(temp_path):
@@ -470,6 +473,7 @@ def _preflight_encoder(common_args, target_bitrate, codec):
         encoding="utf-8",
         errors="replace",
         timeout=30,
+        **hidden_process_kwargs(),
     )
     return result.returncode == 0
 
@@ -483,6 +487,7 @@ def _run_ffmpeg_progress(command, duration):
         bufsize=1,
         encoding="utf-8",
         errors="replace",
+        **hidden_process_kwargs(),
     )
     last_out_time = 0.0
     last_emit = 0.0

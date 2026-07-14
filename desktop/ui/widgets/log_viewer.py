@@ -138,7 +138,7 @@ class LogViewer(QWidget):
         
         friendly_keywords = [
             '任务已完成',
-            '选择根目录',
+            '选择视频目录',
             '输入目录',
             '输出目录',
             '生成',
@@ -174,7 +174,7 @@ class LogViewer(QWidget):
             '时间轴计算',
             '高光片段',
             '检查运行环境',
-            '已加载根目录',
+            '已加载视频目录',
             'Python:',
             'FFmpeg:',
             'NVENC:',

@@ -22,7 +22,7 @@ Last updated: 2026-06-30.
   the old compatibility packages `desktop/front_project` and
   `desktop/back_project` are no longer part of the project.
 - Watermark font discovery now lives in `desktop/core/font_discovery.py`.
-- Coze is no longer in the primary Start-processing path.
+- Coze compatibility code has been removed; Start-processing uses only FastAPI.
 - CodeGraph is installed and initialized for this project.
 
 ## Current Pipeline

@@ -20,6 +20,7 @@ from typing import Optional
 
 from app.core.logging import get_logger
 from app.media.ffmpeg_utils import _ffmpeg_cmd, ffmpeg_available
+from app.media.process_utils import hidden_process_kwargs
 
 logger = get_logger(__name__)
 
@@ -51,6 +52,7 @@ def _list_video_controllers() -> list[str]:
             ["powershell", "-NoProfile", "-Command",
              "$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + ps],
             capture_output=True, timeout=8,
+            **hidden_process_kwargs(),
         )
         out = proc.stdout.decode("utf-8", errors="ignore")
         names = [ln.strip() for ln in out.splitlines() if ln.strip()]
@@ -99,6 +101,7 @@ def _ffmpeg_encoders() -> set[str]:
         proc = subprocess.run(
             [_ffmpeg_cmd(), "-hide_banner", "-encoders"],
             capture_output=True, timeout=10,
+            **hidden_process_kwargs(),
         )
         out = proc.stdout.decode("utf-8", errors="ignore")
         return {m.group(0) for m in re.finditer(r"\bh264_(?:nvenc|amf|qsv)\b", out)}
@@ -120,6 +123,7 @@ def _test_encoder(encoder: str) -> bool:
              "-f", "lavfi", "-i", "color=c=black:s=320x320:d=1",
              "-t", "1", "-c:v", encoder, "-f", "null", "-"],
             capture_output=True, timeout=20,
+            **hidden_process_kwargs(),
         )
         return proc.returncode == 0
     except Exception:
@@ -152,14 +156,22 @@ def _detect() -> GpuInfo:
     return GpuInfo(vendor=vendor, label=label, encoder="h264_nvenc", available=available)
 
 
-def encode_args() -> list[str]:
+def encode_args(bitrate_kbps: int = 4000, max_bitrate_kbps: int | None = None) -> list[str]:
     """返回当前应使用的视频编码参数段，可直接展开进 ffmpeg 命令列表。
 
-    nvenc: -c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq 23 -b:v 0
+    NVENC uses target/max VBR. Do not use ``-b:v 0`` or CQ-only mode here:
+    those settings ignore the user's bitrate ceiling.
     """
     _detect()
-    return ["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
-            "-rc", "vbr", "-cq", "23", "-b:v", "0"]
+    from app.media.bitrate_policy import get_active_bitrate_profile
+    active = get_active_bitrate_profile()
+    target = max(800, int(active.target_kbps if active else (bitrate_kbps or 4000)))
+    maximum = max(target, int(active.max_kbps if active else (max_bitrate_kbps or 5400)))
+    return [
+        "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
+        "-rc", "vbr", "-b:v", f"{target}k", "-maxrate", f"{maximum}k",
+        "-bufsize", f"{max(maximum * 2, target * 2)}k",
+    ]
 
 
 def gpu_info() -> dict:

@@ -46,6 +46,12 @@ class ApiJobController(QThread):
         self._continue_batch_after_exit = False
         self._last_progress_log_stage = ""
         self._last_progress_log_percent = -1
+        # ASR、视觉和音频峰值分析是并行阶段。不要把最后到达的完成事件
+        # 直接当作“当前阶段”，否则界面会在 4/5/6 三个阶段之间跳动。
+        self._stage_progress: dict[str, float] = {}
+        self._active_stages: set[str] = set()
+        self._completed_stages: set[str] = set()
+        self._video_overall_percent = 0
 
     def run(self) -> None:
         started = time.time()
@@ -148,6 +154,9 @@ class ApiJobController(QThread):
             "output_resolution_preset": getattr(self.config, "output_resolution_preset", "") or "portrait_720p",
             "output_width": int(getattr(self.config, "output_width", 0) or 0),
             "output_height": int(getattr(self.config, "output_height", 0) or 0),
+            "video_bitrate_min_kbps": int(getattr(self.config, "video_bitrate_min_kbps", 3000) or 3000),
+            "video_bitrate_target_kbps": int(getattr(self.config, "video_bitrate_target_kbps", 4000) or 4000),
+            "video_bitrate_max_kbps": int(getattr(self.config, "video_bitrate_max_kbps", 5400) or 5400),
         }
         api_key = str(getattr(self.config, "api_key", "") or "").strip()
         if api_key.startswith("sk-"):
@@ -164,6 +173,10 @@ class ApiJobController(QThread):
         ws = websocket.create_connection(url, timeout=30)
         done = 0
         failed = 0
+        self._stage_progress.clear()
+        self._active_stages.clear()
+        self._completed_stages.clear()
+        self._video_overall_percent = 0
         last_wait_log = 0.0
         try:
             while not self._stop_flag:
@@ -285,16 +298,69 @@ class ApiJobController(QThread):
         label = str(event.get("stage_name") or fallback_label)
         return step, total, label
 
+    def _stage_sort_key(self, stage: str) -> tuple[int, int]:
+        """为并行阶段提供稳定顺序，避免按网络事件到达顺序跳转。"""
+        step = self.STAGE_UI_MAP.get(stage, (self.STAGE_TOTAL + 1, ""))[0]
+        try:
+            sequence = tuple(self.STAGE_UI_MAP)
+            order = sequence.index(stage)
+        except ValueError:
+            order = len(self.STAGE_UI_MAP)
+        return int(step), order
+
+    def _select_display_stage(self, preferred_stage: str = "") -> tuple[int, int, str]:
+        """选择仍在执行的最早阶段，而不是显示最后收到的完成事件。"""
+        active = [stage for stage in self._active_stages if stage not in self._completed_stages]
+        if active:
+            stage = min(active, key=self._stage_sort_key)
+        else:
+            pending = [
+                stage for stage in self.STAGE_UI_MAP
+                if stage not in self._completed_stages
+            ]
+            # 即使 WebSocket 是中途连接、漏掉了前面的完成事件，也要从刚完成的
+            # 阶段之后继续显示，不能突然回到阶段1。
+            if pending and preferred_stage in self.STAGE_UI_MAP:
+                sequence = tuple(self.STAGE_UI_MAP)
+                preferred_index = sequence.index(preferred_stage)
+                following = [
+                    item for item in pending
+                    if sequence.index(item) > preferred_index
+                ]
+                stage = min(following, key=self._stage_sort_key) if following else preferred_stage
+            else:
+                stage = min(pending, key=self._stage_sort_key) if pending else preferred_stage
+
+        if not stage:
+            return 0, 0, "处理中"
+        step, label = self.STAGE_UI_MAP.get(stage, (0, stage or "处理中"))
+        percent = int(min(99, max(0, self._stage_progress.get(stage, 0))))
+        return step, percent, label
+
     def _handle_event(self, event: Dict[str, Any], total: int, done: int, failed: int) -> tuple[int, int]:
         event_type = event.get("type", "notice")
         if event_type == "video_progress":
             stage = str(event.get("stage") or "")
             progress = float(event.get("percent") or event.get("progress") or 0)
             overall_value = event.get("overall_percent")
-            overall = int(min(99, max(0, float(overall_value if overall_value is not None else progress))))
+            raw_overall = float(overall_value if overall_value is not None else progress)
+            self._video_overall_percent = max(self._video_overall_percent, int(raw_overall))
+            overall = int(min(99, max(0, self._video_overall_percent)))
+            if stage:
+                self._stage_progress[stage] = progress
+                if stage not in self._completed_stages:
+                    self._active_stages.add(stage)
             step, _stage_total, label = self._stage_info(event)
             message = event.get("message") or label
-            self.progress_updated.emit(step, int(min(100, max(0, progress))), overall, message)
+            display_step, display_percent, display_label = self._select_display_stage(stage)
+            # 100% 只保留给整个任务完成；阶段完成后的短暂等待显示为下一阶段0%。
+            if display_step:
+                step, step_percent = display_step, display_percent
+                if step != self.STAGE_UI_MAP.get(stage, (0, ""))[0] and not message:
+                    message = f"正在{display_label}"
+            else:
+                step_percent = int(min(99, max(0, progress)))
+            self.progress_updated.emit(step, step_percent, overall, message)
             if (
                 stage != self._last_progress_log_stage
                 or overall - self._last_progress_log_percent >= 5
@@ -304,11 +370,27 @@ class ApiJobController(QThread):
                 self._last_progress_log_stage = stage
                 self._last_progress_log_percent = overall
         elif event_type == "stage_complete":
+            stage = str(event.get("stage") or "")
             step, _stage_total, label = self._stage_info(event)
             duration_ms = int(event.get("duration_ms") or 0)
             overall_value = event.get("overall_percent")
-            overall = int(min(99, max(0, float(overall_value if overall_value is not None else step * 10))))
-            self.progress_updated.emit(step, 100, overall, label)
+            raw_overall = float(overall_value if overall_value is not None else step * 10)
+            self._video_overall_percent = max(self._video_overall_percent, int(raw_overall))
+            overall = int(min(99, max(0, self._video_overall_percent)))
+            if stage:
+                self._stage_progress[stage] = 100
+                self._active_stages.discard(stage)
+                self._completed_stages.add(stage)
+            display_step, display_percent, display_label = self._select_display_stage(stage)
+            if display_step:
+                self.progress_updated.emit(
+                    display_step,
+                    display_percent,
+                    overall,
+                    f"正在{display_label}",
+                )
+            else:
+                self.progress_updated.emit(step, 99, overall, f"{label}已完成，等待下一阶段")
             suffix = f" ({duration_ms / 1000:.1f}s)" if duration_ms else ""
             self.log_message.emit("SUCCESS", f"{label}{suffix}")
         elif event_type in {"candidate_scored", "highlight_scored"}:
@@ -320,6 +402,12 @@ class ApiJobController(QThread):
             done += 1
             overall = int(((done + failed) / max(1, total)) * 100)
             self.progress_updated.emit(self.STAGE_TOTAL, 100, overall, event.get("video_stem") or "单剧处理完成")
+            # video_done 的 overall 是批次进度；下一条 video_progress 属于新视频，
+            # 不能与上一个视频的阶段进度比较。
+            self._stage_progress.clear()
+            self._active_stages.clear()
+            self._completed_stages.clear()
+            self._video_overall_percent = 0
         elif event_type == "video_failed":
             failed += 1
             self.log_message.emit("ERROR", event.get("error") or "Video failed")

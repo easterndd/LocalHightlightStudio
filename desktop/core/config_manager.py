@@ -110,6 +110,9 @@ class PipelineConfig:
     keep_concat_cache: bool = False
     keep_source_tail_cache: bool = False
     keep_watermark_cache: bool = False
+    video_bitrate_min_kbps: int = 3000
+    video_bitrate_target_kbps: int = 4000
+    video_bitrate_max_kbps: int = 5400
 
 
 class ConfigManager:

@@ -17,6 +17,7 @@ Electron 主进程在打包模式下通过
 from __future__ import annotations
 
 import os
+import multiprocessing
 import sys
 
 
@@ -29,13 +30,32 @@ def _resolve_port() -> int:
 
 
 def main() -> None:
+    # PyInstaller executables are also used as the executable for Windows
+    # multiprocessing ``spawn`` children.  Without this dispatch, a child
+    # launched by Torch/Ultralytics re-enters this file as a normal sidecar,
+    # starts a second Uvicorn server (usually on port 8000), and the parent
+    # hangs during the first model inference.  This must run before importing
+    # FastAPI, Torch, or any application module.
+    multiprocessing.freeze_support()
+
     # 延迟导入：让异常栈更清晰，并确保 stdout 在冻结环境下可用。
     import uvicorn
     from app.main import app
 
     host = os.getenv("AICLIP_HOST", "127.0.0.1").strip() or "127.0.0.1"
     port = _resolve_port()
-    uvicorn.run(app, host=host, port=port, log_level="info", access_log=False)
+    # The frozen sidecar is built with console=False, so stdout/stderr may be
+    # None. Uvicorn's default formatter calls stream.isatty(), which crashes
+    # in that mode. The application already configures logging, so prevent
+    # Uvicorn from applying its console-oriented dictConfig again.
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level="info",
+        access_log=False,
+        log_config=None,
+    )
 
 
 if __name__ == "__main__":

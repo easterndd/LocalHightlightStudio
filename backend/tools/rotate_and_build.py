@@ -67,7 +67,7 @@ def cleanup_sidecar_libs() -> None:
     导致 sidecar 体积 1.9GB，NSIS 打包内存不足。删除后 sidecar ~600MB。
     """
     import glob
-    sidecar_dir = DIST_DIR / "sidecar_build" / "ai-clipper-sidecar"
+    sidecar_dir = PROJECT_ROOT / "build" / "pyinstaller_dist" / "sidecar" / "ai-clipper-sidecar"
     if not sidecar_dir.is_dir():
         return
     removed = 0

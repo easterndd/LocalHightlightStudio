@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import sys
+import tempfile
 import uuid
 from datetime import datetime
 
@@ -16,7 +17,7 @@ LANDSCAPE_TEMPLATE_ID = "default_landscape"
 
 def project_root() -> str:
     if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
+        return getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -138,8 +139,22 @@ class WatermarkTemplateStore:
 
     def _write(self, data: dict) -> None:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        fd, temp_path = tempfile.mkstemp(
+            prefix=".watermark_templates-",
+            suffix=".json",
+            dir=os.path.dirname(self.path),
+        )
+        os.close(fd)
+        try:
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(temp_path, self.path)
+        finally:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
 
     def templates(self) -> list:
         return self.data.setdefault("templates", [])
@@ -217,15 +232,19 @@ class WatermarkTemplateStore:
         return template
 
     def update_template(self, template: dict) -> None:
+        self.update_template_and_activate(template, template.get("id"))
+
+    def update_template_and_activate(self, template: dict, active_template_id: str = "") -> None:
         template["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        found = False
         for index, item in enumerate(self.templates()):
             if item.get("id") == template.get("id"):
                 self.templates()[index] = template
-                self.data["active_template_id"] = template.get("id")
-                self.save()
-                return
-        self.templates().append(template)
-        self.data["active_template_id"] = template.get("id")
+                found = True
+                break
+        if not found:
+            self.templates().append(template)
+        self.data["active_template_id"] = active_template_id or template.get("id")
         self.save()
 
     def delete_template(self, template_id: str) -> bool:

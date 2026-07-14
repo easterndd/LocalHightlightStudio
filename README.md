@@ -2,9 +2,8 @@
 
 LocalHighlightStudio is the clean fusion project for the local AI highlight editor.
 
-It keeps the PyQt desktop experience from `HighLightEditor`, keeps the FastAPI and
-local AI pipeline from `PyChramProject`, and moves Coze out of the primary
-highlight timeline path.
+It keeps the PyQt desktop experience from `HighLightEditor` and the FastAPI/local
+AI pipeline from `PyChramProject`. Coze is not used or supported.
 
 ## Project Map
 

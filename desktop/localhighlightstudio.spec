@@ -1,0 +1,50 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec for the PyQt desktop shell."""
+from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_submodules
+
+PROJECT_ROOT = Path(SPECPATH).parent  # noqa: F821
+DESKTOP_DIR = PROJECT_ROOT / "desktop"
+
+datas = [
+    (str(DESKTOP_DIR / "data"), "data"),
+    (str(DESKTOP_DIR / "config.example.json"), "."),
+]
+hiddenimports = []
+for package in ("core", "ui"):
+    hiddenimports += collect_submodules(package)
+
+a = Analysis(
+    [str(DESKTOP_DIR / "main.py")],
+    pathex=[str(DESKTOP_DIR), str(PROJECT_ROOT)],
+    binaries=[],
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="LocalHighlightStudio",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+)
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    a.zipfiles,
+    name="LocalHighlightStudio",
+)

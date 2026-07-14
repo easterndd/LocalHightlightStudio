@@ -6,6 +6,8 @@ import os
 import subprocess
 import sys
 
+from app.media.process_utils import hidden_process_kwargs
+
 
 def _subprocess_env() -> dict[str, str]:
     env = os.environ.copy()
@@ -39,19 +41,25 @@ def ffmpeg_encoder_thread_args() -> list[str]:
     return ["-threads", "0"]
 
 
-def _video_encode_args(codec: str = "h264_nvenc", bitrate_kbps: int = 4000, quality: str = "23") -> list[str]:
-    bitrate = max(800, int(bitrate_kbps or 4000))
+def _video_encode_args(codec: str = "h264_nvenc", bitrate_kbps: int = 4000, quality: str = "23", max_bitrate_kbps: int | None = None) -> list[str]:
+    target = max(800, int(bitrate_kbps or 4000))
+    from app.media.bitrate_policy import get_active_bitrate_profile
+    active = get_active_bitrate_profile()
+    if active is not None:
+        target = active.target_kbps
+        maximum = active.max_kbps
+    else:
+        maximum = max(target, int(max_bitrate_kbps or 5400))
+    bufsize = max(maximum * 2, target * 2)
+    if codec in {"nvenc", "h264_nvenc"}:
+        return [
+            "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
+            "-rc", "vbr", "-b:v", f"{target}k", "-maxrate", f"{maximum}k",
+            "-bufsize", f"{bufsize}k",
+        ]
     return [
-        "-c:v",
-        "h264_nvenc",
-        "-preset",
-        "p4",
-        "-tune",
-        "hq",
-        "-b:v",
-        f"{bitrate}k",
-        "-maxrate",
-        f"{int(bitrate * 1.35)}k",
+        "-c:v", "libx264", "-preset", "medium",
+        "-b:v", f"{target}k", "-maxrate", f"{maximum}k", "-bufsize", f"{bufsize}k",
     ]
 
 
@@ -59,7 +67,7 @@ def _run_ffmpeg_command(cmd: list[str], label: str = "ffmpeg", max_retries: int 
     last_error = ""
     attempts = max(1, int(max_retries or 0) + 1)
     for _ in range(attempts):
-        proc = subprocess.run(cmd, capture_output=True, env=_subprocess_env())
+        proc = subprocess.run(cmd, capture_output=True, env=_subprocess_env(), **hidden_process_kwargs())
         if proc.returncode == 0:
             return True, ""
         last_error = _decode_process_output(proc.stderr)[:1000]

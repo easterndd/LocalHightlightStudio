@@ -245,6 +245,21 @@ def test_cleanup_removes_ai_intermediate_artifacts_and_metadata(tmp_path):
     assert not (drama_dir / "manifest.json").exists()
 
 
+def test_cleanup_removes_failed_atomic_and_encoder_part_files(tmp_path):
+    drama_dir = tmp_path / "Drama"
+    drama_dir.mkdir()
+    for name in ("clip.part.mp4", "clip.__watermark__.mp4", "resume.tmp", "canvas.part.png"):
+        (drama_dir / name).write_bytes(b"temporary")
+
+    cleanup_job_artifacts(
+        tmp_path,
+        ArtifactCleanupPolicy(cleanup_intermediate_files=True),
+    )
+
+    for name in ("clip.part.mp4", "clip.__watermark__.mp4", "resume.tmp", "canvas.part.png"):
+        assert not (drama_dir / name).exists()
+
+
 def test_repeated_drama_runs_get_incremented_output_directories(tmp_path):
     output_root = tmp_path / "20260710"
     output_root.mkdir()

@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (
     QListWidget, QPushButton, QLabel, QFileDialog,
     QListWidgetItem, QSizePolicy
 )
-from PyQt6.QtCore import pyqtSignal, Qt, QFileSystemWatcher, QTimer
+from PyQt6.QtCore import pyqtSignal, Qt, QFileSystemWatcher, QTimer, QEvent
 from PyQt6.QtGui import QFont
 
 
@@ -18,6 +18,7 @@ class DramaFolderWidget(QWidget):
 
     selection_changed = pyqtSignal(list)
     folder_loaded = pyqtSignal(str)
+    drop_rejected = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -28,6 +29,9 @@ class DramaFolderWidget(QWidget):
         self._debounce_timer.setSingleShot(True)
         self._debounce_timer.timeout.connect(self._on_debounce_timeout)
         self.setup_ui()
+        self.setAcceptDrops(True)
+        for child in self.findChildren(QWidget):
+            child.installEventFilter(self)
 
     def setup_ui(self):
         layout = QVBoxLayout(self)
@@ -53,8 +57,8 @@ class DramaFolderWidget(QWidget):
         header_layout.addWidget(self.count_label, alignment=Qt.AlignmentFlag.AlignRight)
         layout.addLayout(header_layout)
 
-        # 根目录
-        self.root_dir_label = QLabel("未选择根目录")
+        # 用户看到的是视频目录；root_dir 仅作为内部变量保留。
+        self.root_dir_label = QLabel("未选择视频目录")
         self.root_dir_label.setObjectName("subtitleLabel")
         self.root_dir_label.setFont(font)
         layout.addWidget(self.root_dir_label)
@@ -62,6 +66,7 @@ class DramaFolderWidget(QWidget):
         # 文件夹列表
         self.list_widget = QListWidget()
         self.list_widget.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
+        self.list_widget.setAcceptDrops(False)
         self.list_widget.itemSelectionChanged.connect(self._on_selection_changed)
         self.list_widget.setFont(font)
 
@@ -69,7 +74,7 @@ class DramaFolderWidget(QWidget):
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(5)
 
-        self.select_root_btn = QPushButton("选择根目录")
+        self.select_root_btn = QPushButton("选择视频目录")
         self.select_root_btn.setObjectName("dramaRootBtn")
         self.select_root_btn.setFont(font)
         self.select_root_btn.setMinimumHeight(28)
@@ -103,17 +108,21 @@ class DramaFolderWidget(QWidget):
 
     def on_select_root(self):
         folder = QFileDialog.getExistingDirectory(
-            self, "选择根目录（包含多个剧文件夹）", "",
+            self, "选择视频目录（可包含多个剧文件夹）", "",
             QFileDialog.Option.ShowDirsOnly
         )
         if folder:
             self.load_drama_folders(folder)
 
     def load_drama_folders(self, root_path: str):
+        root_path = os.path.abspath(os.path.expanduser(str(root_path or "")))
+        if not os.path.isdir(root_path):
+            self.drop_rejected.emit(f"文件夹不存在：{root_path}")
+            return
         self.root_dir = root_path
         self.drama_folders.clear()
         self.list_widget.clear()
-        self.root_dir_label.setText(f"根目录: {root_path}")
+        self.root_dir_label.setText(f"当前目录: {root_path}")
 
         video_exts = ('.mp4', '.mov', '.avi', '.mkv', '.flv', '.ts', '.m4v', '.webm')
         skip_folders = {'System Volume Information', 'RECYCLE.BIN', '$RECYCLE.BIN', 'Windows', 'Program Files', 'Program Files (x86)', 'ProgramData', 'MSOCache'}
@@ -147,6 +156,78 @@ class DramaFolderWidget(QWidget):
         
         self._enable_file_watcher(root_path)
         self.folder_loaded.emit(root_path)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop):
+            if event.mimeData().hasUrls():
+                if event.type() == event.Type.Drop:
+                    self._handle_drop(event.mimeData().urls())
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return True
+        return super().eventFilter(watched, event)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        if event.mimeData().hasUrls():
+            self._handle_drop(event.mimeData().urls())
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def _handle_drop(self, urls):
+        paths = []
+        for url in urls:
+            if not url.isLocalFile():
+                continue
+            path = os.path.abspath(url.toLocalFile())
+            if os.path.isdir(path):
+                paths.append(path)
+        paths = list(dict.fromkeys(paths))
+        if not paths:
+            self.drop_rejected.emit("请拖入本地文件夹")
+            return
+
+        video_exts = ('.mp4', '.mov', '.avi', '.mkv', '.flv', '.ts', '.m4v', '.webm')
+
+        def is_drama_folder(path):
+            try:
+                return any(
+                    name.lower().endswith(video_exts) and '.1.' not in name
+                    for name in os.listdir(path)
+                )
+            except OSError:
+                return False
+
+        # A dropped drama folder is represented by its parent root so the
+        # existing list and selection model remain consistent.
+        if all(is_drama_folder(path) for path in paths):
+            root = os.path.dirname(paths[0]) if len(paths) == 1 else os.path.commonpath(paths)
+            if root in paths:
+                root = os.path.dirname(root)
+            selected_paths = paths
+        elif len(paths) == 1:
+            root = paths[0]
+            selected_paths = []
+        else:
+            self.drop_rejected.emit("请拖入剧文件夹，或拖入包含多个剧文件夹的目录")
+            return
+
+        self.load_drama_folders(root)
+        if selected_paths:
+            wanted = {os.path.normcase(os.path.abspath(path)) for path in selected_paths}
+            self.list_widget.clearSelection()
+            for index in range(self.list_widget.count()):
+                item = self.list_widget.item(index)
+                folder = item.data(Qt.ItemDataRole.UserRole)
+                if folder and os.path.normcase(os.path.abspath(folder)) in wanted:
+                    item.setSelected(True)
 
     def _count_videos(self, folder_path: str) -> int:
         video_exts = ('.mp4', '.mov', '.avi', '.mkv', '.flv', '.ts', '.m4v', '.webm')

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.media.ffmpeg_utils import _ffprobe_cmd
+from app.media.process_utils import hidden_process_kwargs
 from shared.protocol.schemas import MAX_VIDEO_DURATION_SEC, OUTPUT_FOLDER_NAME
 
 VIDEO_EXTENSIONS = {".m4v", ".mp4", ".webm", ".mkv", ".wmv", ".avi", ".flv", ".mov"}
@@ -68,6 +69,7 @@ async def probe_duration_sec(video_path: Path) -> float:
                 str(video_path),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **hidden_process_kwargs(),
             )
             stdout, _ = await process.communicate()
             rc = process.returncode
@@ -78,6 +80,7 @@ async def probe_duration_sec(video_path: Path) -> float:
                     [ffprobe, "-v", "error", "-show_entries", "format=duration",
                      "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)],
                     capture_output=True, timeout=30,
+                    **hidden_process_kwargs(),
                 )
                 return r.returncode, r.stdout
             rc, stdout = await asyncio.to_thread(_sync)

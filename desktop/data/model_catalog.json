@@ -1,0 +1,32 @@
+{
+  "format": 1,
+  "models": [
+    {
+      "id": "sensevoice",
+      "name": "SenseVoice",
+      "purpose": "语音识别与对白分析",
+      "relative_path": "iic/SenseVoiceSmall",
+      "size_text": "约 900 MB",
+      "url": "",
+      "archive": false,
+      "source": "modelscope",
+      "repo_id": "iic/SenseVoiceSmall"
+    },
+    {
+      "id": "yolo",
+      "name": "YOLO",
+      "purpose": "画面目标与动作辅助分析",
+      "relative_path": "yolo/yolov8n.pt",
+      "size_text": "约 6 MB",
+      "url": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt"
+    },
+    {
+      "id": "clip",
+      "name": "CLIP",
+      "purpose": "画面语义相似度分析",
+      "relative_path": "clip/ViT-B-32.pt",
+      "size_text": "约 354 MB",
+      "url": "https://openaipublic.azureedge.net/clip/models/40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af/ViT-B-32.pt"
+    }
+  ]
+}

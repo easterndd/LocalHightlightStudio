@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from app.media.ffmpeg_utils import _ffprobe_cmd
+from app.media.process_utils import hidden_process_kwargs
 
 
 def _ratio_to_float(value: str | None, default: float = 0.0) -> float:
@@ -36,6 +37,7 @@ def _probe(path: str | Path) -> dict[str, Any]:
         ],
         capture_output=True,
         timeout=60,
+        **hidden_process_kwargs(),
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="ignore")
@@ -72,6 +74,21 @@ def get_video_resolution(path: str | Path) -> tuple[int, int]:
 
 def get_video_bitrate_kbps(path: str | Path) -> int:
     return int(probe_media_info(path).get("video_bitrate_kbps") or 0)
+
+
+def validate_video_bitrate(path: str | Path, target_kbps: int, max_kbps: int, tolerance: float = 0.10) -> dict:
+    """Validate the final video stream against the encoding profile."""
+    info = probe_media_info(path)
+    actual = int(info.get("video_bitrate_kbps") or 0)
+    ceiling = max(1, int(max_kbps))
+    allowed = int(ceiling * (1.0 + max(0.0, tolerance)))
+    return {
+        "target_kbps": int(target_kbps),
+        "max_kbps": ceiling,
+        "actual_video_kbps": actual,
+        "allowed_video_kbps": allowed,
+        "status": "within_limit" if actual > 0 and actual <= allowed else "invalid",
+    }
 
 
 def can_stream_copy_concat(left: dict[str, Any], right: dict[str, Any]) -> tuple[bool, str]:

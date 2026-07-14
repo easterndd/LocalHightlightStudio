@@ -123,7 +123,14 @@ def get_chroma_store() -> ChromaStore:
             logger.warning("chromadb_not_installed_using_noop_store")
             _chroma_store = NullChromaStore()
         else:
-            _chroma_store = ChromaStore()
+            try:
+                _chroma_store = ChromaStore()
+            except Exception as exc:
+                # Vector persistence is optional. A missing dynamically
+                # imported ChromaDB module in a frozen build, or a damaged
+                # local index, must not abort highlight rendering.
+                logger.warning("chromadb_init_failed_using_noop_store", error=str(exc))
+                _chroma_store = NullChromaStore()
     return _chroma_store
 
 

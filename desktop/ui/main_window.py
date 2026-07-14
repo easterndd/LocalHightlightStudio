@@ -6,6 +6,8 @@ import json
 import math
 import os
 import sys
+import threading
+import requests
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QMenuBar, QMenu, QStatusBar,
@@ -20,16 +22,15 @@ from ui.widgets.drama_folder_widget import DramaFolderWidget
 from ui.widgets.progress_panel import ProgressPanel
 from ui.widgets.log_viewer import LogViewer
 from ui.widgets.config_panel import ConfigPanel
-from ui.dialogs.recalc_timeline_dialog import RecalcTimelineDialog
 from ui.dialogs.watermark_template_dialog import WatermarkTemplateDialog
-from ui.dialogs.api_key_dialog import ApiKeyDialog
+from ui.dialogs.activation_dialog import ActivationDialog
+from ui.dialogs.model_manager_dialog import ModelManagerDialog
 
 from core.config_manager import ConfigManager, PipelineConfig, get_default_config
 from core.api_job_controller import ApiJobController
 from core.local_backend_controller import LocalBackendController
-from core.pipeline_controller import PipelineController, EnvironmentChecker, normalize_path
-from core.timeline_processor import TimelineProcessor
-from core.api_client import APIClient, is_api_key_dev_skip_enabled
+from core.model_manager import model_specs, model_status
+from core.environment_checker import EnvironmentChecker, normalize_path
 from ui.styles.theme_manager import ThemeManager
 from ui.design_system import Spacing, FontSize, ControlSize
 
@@ -37,14 +38,18 @@ from ui.design_system import Spacing, FontSize, ControlSize
 class MainWindow(QMainWindow):
     """主窗口"""
 
-    def __init__(self, backend_script_path: str, config_path: str = "config.json"):
+    def __init__(self, config_path: str = "config.json"):
         super().__init__()
-        self.backend_script_path = backend_script_path
         self.config_manager = ConfigManager(config_path)
         
         self.project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if getattr(sys, 'frozen', False):
-            self.project_root = os.path.dirname(sys.executable)
+            exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+            self.project_root = (
+                exe_dir
+                if os.path.isdir(os.path.join(exe_dir, 'sidecar'))
+                else getattr(sys, '_MEIPASS', exe_dir)
+            )
         
         self.timeline_file = os.path.join(self.project_root, 'data', 'text.txt')
         self.pipeline_controller = None
@@ -56,6 +61,8 @@ class MainWindow(QMainWindow):
         self.drama_folders_to_process = []
         self._api_backend_controller = None
         self._last_output_root = ""
+        self._environment_check_result = None
+        self._environment_check_thread = None
         self.current_theme = ThemeManager.LIGHT_SAPPHIRE
         self._layout_breakpoint = None
         self._right_min_sizes = [292, 170]
@@ -65,7 +72,8 @@ class MainWindow(QMainWindow):
         self.load_config()
         if self.config_manager.credentials_reset:
             QTimer.singleShot(300, self._show_api_key_reset_notice)
-        self.check_environment()
+        # Environment probes are informational; do not block the first UI paint.
+        QTimer.singleShot(0, self.check_environment)
 
     def setup_ui(self):
         """初始化 UI"""
@@ -97,6 +105,9 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self._build_header(version))
 
         self.drama_folder_widget = DramaFolderWidget()
+        self.drama_folder_widget.drop_rejected.connect(
+            lambda message: QMessageBox.warning(self, "拖放文件夹失败", message)
+        )
         self.drama_folder_widget.setObjectName("dramaPanel")
         self.drama_folder_widget.setMinimumSize(410, 400)
 
@@ -193,12 +204,21 @@ class MainWindow(QMainWindow):
 
         api_btn = QPushButton("配置 API Key")
         api_btn.setObjectName("titleActionButton")
+        api_btn.setText("软件激活")
         api_btn.setIcon(self._make_header_icon("key"))
         api_btn.setIconSize(QSize(14, 14))
         api_btn.setFixedHeight(24)
         api_btn.setFont(QFont("Microsoft YaHei", FontSize.BUTTON_TEXT))
-        api_btn.clicked.connect(self.on_open_api_key_dialog)
+        api_btn.clicked.connect(self.on_open_activation_dialog)
         layout.addWidget(api_btn)
+        model_btn = QPushButton("模型中心")
+        model_btn.setObjectName("titleActionButton")
+        model_btn.setIcon(self._make_header_icon("model"))
+        model_btn.setIconSize(QSize(14, 14))
+        model_btn.setFixedHeight(24)
+        model_btn.setFont(QFont("Microsoft YaHei", FontSize.BUTTON_TEXT))
+        model_btn.clicked.connect(self.on_model_manager)
+        layout.addWidget(model_btn)
 
         settings_btn = QPushButton("设置")
         settings_btn.setObjectName("titleActionButton")
@@ -259,6 +279,13 @@ class MainWindow(QMainWindow):
             font = QFont("Segoe UI", 8, QFont.Weight.DemiBold)
             painter.setFont(font)
             painter.drawText(QRectF(2.0, 1.4, 12.0, 12.0), Qt.AlignmentFlag.AlignCenter, "?")
+        elif name == "model":
+            # Two stacked layers: a compact vector “model stack” mark that stays
+            # legible at 14–16 px and matches the existing outline icon family.
+            painter.drawRoundedRect(QRectF(2.5, 3.0, 11.0, 3.3), 1.0, 1.0)
+            painter.drawRoundedRect(QRectF(2.5, 8.0, 11.0, 3.3), 1.0, 1.0)
+            painter.drawLine(QPointF(5.0, 6.3), QPointF(5.0, 8.0))
+            painter.drawLine(QPointF(11.0, 6.3), QPointF(11.0, 8.0))
 
         painter.end()
         return QIcon(pixmap)
@@ -462,7 +489,7 @@ class MainWindow(QMainWindow):
 
         file_menu = menubar.addMenu("文件")
 
-        self.select_root_action = QAction("选择根目录", self)
+        self.select_root_action = QAction("选择视频目录", self)
         self.select_root_action.setShortcut("Ctrl+R")
         self.select_root_action.triggered.connect(self.on_select_root)
         file_menu.addAction(self.select_root_action)
@@ -493,6 +520,11 @@ class MainWindow(QMainWindow):
         self.watermark_action.setShortcut("Ctrl+W")
         self.watermark_action.triggered.connect(self.on_watermark_template)
         tools_menu.addAction(self.watermark_action)
+
+        self.model_manager_action = QAction("模型中心", self)
+        self.model_manager_action.setShortcut("Ctrl+M")
+        self.model_manager_action.triggered.connect(self.on_model_manager)
+        tools_menu.addAction(self.model_manager_action)
 
         help_menu = menubar.addMenu("帮助")
 
@@ -526,6 +558,7 @@ class MainWindow(QMainWindow):
         self.config_panel.set_config({
             'api_key': config.api_key,
             'ending_folder': getattr(config, 'ending_folder', ''),
+            'output_dir': getattr(config, 'output_dir', ''),
             'duration_max': config.duration_max,
             'duration_min': config.duration_min,
             'output_number': config.output_number,
@@ -544,7 +577,6 @@ class MainWindow(QMainWindow):
             'output_height': getattr(config, 'output_height', 0),
         })
 
-        self._detect_user_type(config.api_key)
 
         if config.input_dir and os.path.exists(config.input_dir):
             if os.path.isdir(config.input_dir):
@@ -591,8 +623,27 @@ class MainWindow(QMainWindow):
         """检查运行环境"""
         self.log_viewer.append_log("INFO", "检查运行环境...")
 
-        results = EnvironmentChecker.check()
-        info = EnvironmentChecker.get_system_info()
+        if self._environment_check_thread is not None:
+            return
+        self._environment_check_thread = threading.Thread(
+            target=self._check_environment_worker,
+            name="environment-check",
+            daemon=True,
+        )
+        self._environment_check_thread.start()
+        QTimer.singleShot(50, self._finish_environment_check)
+
+    def _check_environment_worker(self):
+        self._environment_check_result = (
+            EnvironmentChecker.check(),
+            EnvironmentChecker.get_system_info(),
+        )
+
+    def _finish_environment_check(self):
+        if self._environment_check_result is None:
+            QTimer.singleShot(50, self._finish_environment_check)
+            return
+        results, info = self._environment_check_result
 
         self.log_viewer.append_log("INFO", f"Python: {info['python_version'].split()[0]}")
         self.log_viewer.append_log("INFO", f"FFmpeg: {'已找到' if results['ffmpeg'] else '未找到'}")
@@ -602,10 +653,10 @@ class MainWindow(QMainWindow):
             self.log_viewer.append_log("INFO", f"GPU: {info['gpu_name']}")
 
     def on_select_root(self):
-        """选择根目录"""
+        """选择视频目录"""
         folder = QFileDialog.getExistingDirectory(
             self,
-            "选择根目录（包含多个剧文件夹）",
+            "选择视频目录（可包含多个剧文件夹）",
             "",
             QFileDialog.Option.ShowDirsOnly
         )
@@ -642,8 +693,6 @@ class MainWindow(QMainWindow):
     def on_config_changed(self):
         """配置发生变化"""
         config_dict = self.config_panel.get_config()
-        api_key = config_dict.get('api_key', '')
-        self._detect_user_type(api_key)
         self.save_config()
 
     def on_folder_selection_changed(self, selected_folders):
@@ -654,10 +703,12 @@ class MainWindow(QMainWindow):
         """文件夹加载完成"""
         count = len(self.drama_folder_widget.drama_folders)
         self.log_viewer.append_log("INFO", f"已加载 {count} 个剧文件夹")
-        self.log_viewer.append_log("INFO", f"已加载根目录: {root_dir}")
+        self.log_viewer.append_log("INFO", f"已加载视频目录: {root_dir}")
         self.save_config()
 
     def on_drama_clicked(self, task_data):
+        QMessageBox.information(self, "功能已移除", "旧时间轴重算链路已移除，请使用新的本地 AI 任务流程。")
+        return
         """点击任务历史中的剧名"""
         api_key = self.config_panel.api_key_edit.text()
         dialog = RecalcTimelineDialog(task_data, api_key, self)
@@ -687,11 +738,13 @@ class MainWindow(QMainWindow):
                     return None, candidate
         return None, manifest_path
     def on_recalc_timeline(self, params):
+        self.log_viewer.append_log("INFO", "旧时间轴重算链路已移除，请使用新的本地 AI 任务流程。")
+        return
         """重新计算时间轴并生成高光片段"""
         drama_name = params.get('drama_name', '')
         self.log_viewer.append_log("INFO", f"🔄 开始重新计算时间轴: {drama_name}")
         
-        result = TimelineProcessor.recalculate_timeline(params)
+        result = {}
         
         if result.get('success'):
             count = result.get('count', 0)
@@ -701,13 +754,15 @@ class MainWindow(QMainWindow):
             start_times = result.get('final_start_time', [])
             end_times = result.get('final_end_time', [])
             
-            self.start_recalc_processing(params, start_times, end_times)
+            self._removed_start_recalc_processing(params, start_times, end_times)
         else:
             error = result.get('error', '未知错误')
             self.log_viewer.append_log("ERROR", f"❌ 时间轴计算失败: {error}")
             QMessageBox.warning(self, "计算失败", f"时间轴计算失败: {error}")
     
-    def start_recalc_processing(self, params, start_times, end_times):
+    def _removed_start_recalc_processing(self, params, start_times, end_times):
+        self.log_viewer.append_log("INFO", "旧时间轴重算链路已移除，请使用新的本地 AI 任务流程。")
+        return
         """启动重新计算后的高光片段生成流程"""
         drama_name = params.get('drama_name', '')
         input_dir = params.get('input_dir', '')
@@ -735,12 +790,12 @@ class MainWindow(QMainWindow):
         self.log_viewer.append_log("INFO", f"📤 输出目录: {normalize_path(output_dir)}")
         self.log_viewer.append_log("INFO", "=" * 60)
         
-        self.pipeline_controller = PipelineController(config, self.backend_script_path)
+        self.pipeline_controller = ApiJobController(config, backend=self._api_backend_controller)
         self.pipeline_controller.progress_updated.connect(self.on_progress_updated)
         self.pipeline_controller.log_message.connect(self.on_log_message)
         self.pipeline_controller.processing_finished.connect(self.on_recalc_finished)
         
-        self.pipeline_controller.start_recalc_process(start_times, end_times, drama_name, output_dir)
+        self.pipeline_controller.start()
 
     def on_start(self):
         """开始处理"""
@@ -754,6 +809,8 @@ class MainWindow(QMainWindow):
             return
 
         self._cancel_current_task("开始新任务")
+        if not self._confirm_missing_models():
+            return
         self._resume_task_id = None
 
         config_dict = self.config_panel.get_config()
@@ -779,6 +836,32 @@ class MainWindow(QMainWindow):
 
         self.process_next_drama()
 
+    def _confirm_missing_models(self) -> bool:
+        status = model_status()
+        missing = [spec for spec in model_specs() if not status.get(spec.model_id, False)]
+        if not missing:
+            return True
+        lines = "\n".join(f"• {item.name}：{item.purpose}" for item in missing)
+        box = QMessageBox(self)
+        box.setWindowTitle("需要安装 AI 模型")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("当前任务依赖的本地模型尚未全部就绪。")
+        box.setInformativeText(f"缺少：\n{lines}\n\n可以打开模型中心下载，也可以继续并使用降级分析。")
+        open_button = box.addButton("打开模型中心", QMessageBox.ButtonRole.AcceptRole)
+        continue_button = box.addButton("继续处理", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is open_button:
+            self.on_model_manager()
+            return False
+        if box.clickedButton() is continue_button:
+            self.log_viewer.append_visible_log("WARNING", "部分 AI 模型未安装，当前任务将使用降级分析。")
+            return True
+        return False
+
+    def on_model_manager(self):
+        ModelManagerDialog(self).exec()
+
     def _get_folders_for_new_run(self):
         """获取新任务要处理的剧文件夹"""
         selected_folders = self.drama_folder_widget.get_selected_folders()
@@ -787,7 +870,7 @@ class MainWindow(QMainWindow):
             selected_folders = self.drama_folder_widget.get_all_folders()
         
         if not selected_folders:
-            QMessageBox.warning(self, "错误", "请先选择根目录并确保存在剧文件夹")
+            QMessageBox.warning(self, "错误", "请先选择视频目录，并确保其中包含剧文件夹")
             return []
         return selected_folders
 
@@ -954,7 +1037,7 @@ class MainWindow(QMainWindow):
 
     def on_drama_finished(
         self,
-        controller: PipelineController,
+        controller: ApiJobController,
         success: bool,
         message: str,
     ):
@@ -975,7 +1058,7 @@ class MainWindow(QMainWindow):
             self.current_drama_index += 1
 
         controller._continue_batch_after_exit = self.is_processing and not was_stopped
-    def on_pipeline_thread_finished(self, controller: PipelineController):
+    def on_pipeline_thread_finished(self, controller: ApiJobController):
         """在线程真正退出后释放控制器并决定是否启动下一集。"""
         should_continue = bool(
             getattr(controller, "_continue_batch_after_exit", False)
@@ -1079,19 +1162,22 @@ class MainWindow(QMainWindow):
 
     def on_open_output(self):
         candidates = []
-        if self._last_output_root:
-            candidates.append(self._last_output_root)
-
+        configured_output = ""
         try:
             config_dict = self.config_panel.get_config()
             configured_output = config_dict.get("output_dir") or ""
             if configured_output:
-                latest = self._find_latest_output_child(configured_output)
-                if latest:
-                    candidates.append(latest)
+                # The user-selected directory is the authoritative target.
+                # Do not let a previous task's output subdirectory win.
                 candidates.append(configured_output)
+                latest = self._find_latest_output_child(configured_output)
+                if latest and latest != configured_output:
+                    candidates.append(latest)
         except Exception:
             pass
+
+        if self._last_output_root:
+            candidates.append(self._last_output_root)
 
         root_dir = self.drama_folder_widget.get_root_directory()
         if root_dir:
@@ -1333,6 +1419,33 @@ GPU: {info.get('gpu_name', 'N/A')}
             self.save_config()
         finally:
             QApplication.instance().setStyleSheet(original_style)
+
+    def on_open_activation_dialog(self):
+        """Fetch the machine code and activate with an issuer-provided code."""
+        try:
+            backend = self._api_backend_controller or LocalBackendController()
+            self._api_backend_controller = backend
+            base_url = backend.ensure_running()
+            response = requests.get(f"{base_url}/api/license/machine-id", timeout=10)
+            response.raise_for_status()
+            machine_id = response.json().get("machine_id", "")
+            dialog = ActivationDialog(self, machine_id)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            activate = requests.post(
+                f"{base_url}/api/license/activate",
+                json={"machine_id": machine_id, "activation_code": dialog.activation_code},
+                timeout=15,
+            )
+            if activate.status_code >= 400:
+                try:
+                    detail = activate.json().get("detail", "激活码无效")
+                except ValueError:
+                    detail = "激活码无效"
+                raise RuntimeError(detail)
+            QMessageBox.information(self, "激活成功", "软件已激活，可以开始处理任务。")
+        except Exception as exc:
+            QMessageBox.critical(self, "激活失败", str(exc))
 
     def on_open_api_key_dialog(self):
         """打开 API Key 配置对话框"""

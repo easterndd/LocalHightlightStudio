@@ -11,7 +11,7 @@
       "applicable_sizes": [
         "9:16"
       ],
-      "updated_at": "2026-07-08 21:51:19",
+      "updated_at": "2026-07-13 17:52:56",
       "layers": [
         {
           "id": "title",
@@ -23,7 +23,7 @@
           "y": 35,
           "width": 360,
           "height": 70,
-          "font_family": "Microsoft YaHei",
+          "font_family": "SimHei",
           "font_size": 48,
           "font_weight": 700,
           "italic": false,
@@ -114,7 +114,7 @@
       "applicable_sizes": [
         "16:9"
       ],
-      "updated_at": "2026-07-08 20:31:17",
+      "updated_at": "2026-07-13 17:52:56",
       "layers": [
         {
           "id": "title",
@@ -127,7 +127,7 @@
           "y": 44,
           "width": 202,
           "height": 39,
-          "font_family": "Microsoft YaHei",
+          "font_family": "SimHei",
           "font_size": 27,
           "font_weight": 700,
           "italic": false,
@@ -360,7 +360,7 @@
       "applicable_sizes": [
         "9:16"
       ],
-      "updated_at": "2026-06-11 14:11:21",
+      "updated_at": "2026-07-13 17:52:55",
       "layers": [
         {
           "id": "title",
@@ -373,7 +373,7 @@
           "y": 78,
           "width": 360,
           "height": 70,
-          "font_family": "Microsoft YaHei",
+          "font_family": "SimHei",
           "font_size": 52,
           "font_weight": 700,
           "italic": false,
@@ -508,7 +508,7 @@
       "applicable_sizes": [
         "9:16"
       ],
-      "updated_at": "2026-07-07 15:45:35",
+      "updated_at": "2026-07-13 16:51:35",
       "layers": [
         {
           "id": "title",
@@ -521,7 +521,7 @@
           "y": 78,
           "width": 428,
           "height": 108,
-          "font_family": "Viner Hand ITC",
+          "font_family": "SimHei",
           "font_size": 52,
           "font_weight": 700,
           "italic": false,
@@ -646,6 +646,109 @@
       ],
       "source_preset_id": "preset_bottom",
       "source_preset_name": "模板4-底部居中"
+    },
+    {
+      "id": "template_812b3eaf",
+      "name": "默认模板 副本",
+      "description": "三文本竖屏水印模板",
+      "design_width": 1080,
+      "design_height": 1920,
+      "applicable_sizes": [
+        "9:16"
+      ],
+      "updated_at": "2026-07-13 16:51:25",
+      "layers": [
+        {
+          "id": "title",
+          "role": "drama_title",
+          "enabled": true,
+          "text": "《{drama_name}》",
+          "max_length": 30,
+          "x": 494,
+          "y": 35,
+          "width": 360,
+          "height": 70,
+          "font_family": "SimHei",
+          "font_size": 48,
+          "font_weight": 700,
+          "italic": false,
+          "underline": false,
+          "color": "#FFFFFF",
+          "opacity": 1.0,
+          "border_color": "#000000",
+          "border_width": 3,
+          "align": "center",
+          "direction": "horizontal",
+          "type": "text"
+        },
+        {
+          "id": "personal",
+          "role": "personal_mark",
+          "enabled": true,
+          "text": "NM",
+          "max_length": 30,
+          "x": 820,
+          "y": 1279,
+          "width": 120,
+          "height": 117,
+          "font_family": "Arial Black",
+          "font_size": 36,
+          "font_weight": 500,
+          "italic": false,
+          "underline": false,
+          "color": "#FFFFFF",
+          "opacity": 0.29,
+          "border_color": "#000000",
+          "border_width": 2,
+          "align": "center",
+          "direction": "horizontal",
+          "type": "text"
+        },
+        {
+          "id": "image_cbe16615",
+          "type": "image",
+          "role": "custom_image",
+          "name": "屏幕截图 2026-06-08 170434",
+          "enabled": true,
+          "source": "9cf5cf64c6adbbbf.png",
+          "x": 961,
+          "y": 74,
+          "width": 237,
+          "height": 149,
+          "original_width": 133,
+          "original_height": 84,
+          "lock_aspect_ratio": true,
+          "opacity": 1.0,
+          "font_size": null,
+          "align": null,
+          "direction": null
+        },
+        {
+          "id": "disclaimer",
+          "role": "warning_text",
+          "enabled": true,
+          "text": "剧情纯属虚构 请勿模仿",
+          "max_length": 30,
+          "x": 540,
+          "y": 1780,
+          "width": 720,
+          "height": 64,
+          "font_family": "Microsoft YaHei",
+          "font_size": 20,
+          "font_weight": 700,
+          "italic": false,
+          "underline": false,
+          "color": "#FFFFFF",
+          "opacity": 1.0,
+          "border_color": "#000000",
+          "border_width": 3,
+          "align": "center",
+          "direction": "horizontal",
+          "type": "text"
+        }
+      ],
+      "source_preset_id": "preset_default",
+      "source_preset_name": "默认-上中下"
     }
   ]
 }

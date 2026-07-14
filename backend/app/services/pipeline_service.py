@@ -4,12 +4,18 @@ from __future__ import annotations
 import json
 import asyncio
 import uuid
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
 from app.core.database import execute, fetch_one
 from app.core.logging import get_logger
 from app.media.ffmpeg_utils import probe_video, smart_concat
+from app.media.media_probe import probe_media_info
+from app.media.source_tail_assets import generate_source_tail_assets
+from app.media.tail_boundary_fusion import detect_tail_boundary
+from app.media.bitrate_policy import set_active_bitrate_profile
+from app.media import config as media_config
 from app.pipeline.emitter import PipelineEmitter
 from app.pipeline.graph import build_video_graph
 from app.pipeline.messages import format_error, format_mode_notice, stage_index, stage_message
@@ -17,6 +23,12 @@ from app.pipeline.nodes import JobCancelledError
 from app.pipeline.types import PipelineRuntime
 from app.services.config_service import get_app_config
 from app.services.artifact_cleanup import ArtifactCleanupPolicy, cleanup_job_artifacts
+from app.services.temp_workspace import (
+    create_task_temp_dir,
+    safe_remove_tree,
+    safe_remove_empty_temp_root,
+    atomic_write_json,
+)
 from app.services.video_scan import ScanResult, build_output_root, scan_drama_folder
 from app.services.job_repository import (
     get_job,
@@ -42,11 +54,93 @@ from shared.protocol.schemas import (
 
 logger = get_logger(__name__)
 
+
+def _remove_jobs_workspace(output_root: Path, job_id: str) -> dict:
+    """Remove only the job metadata workspace below the current output root."""
+    root = Path(output_root).resolve()
+    jobs_root = (root / "_jobs").resolve()
+    job_dir = (jobs_root / str(job_id)).resolve()
+    if jobs_root.parent != root or job_dir.parent != jobs_root:
+        return {"removed": False, "error": "unsafe jobs path"}
+    try:
+        if job_dir.exists():
+            shutil.rmtree(job_dir)
+        if jobs_root.exists() and not any(jobs_root.iterdir()):
+            jobs_root.rmdir()
+        return {"removed": True, "path": str(job_dir)}
+    except Exception as exc:
+        return {"removed": False, "path": str(job_dir), "error": str(exc)}
+
+
+def _safe_task_temp_dir(video_path: str | None) -> Path | None:
+    """Return only the exact ``_highlight_temp/<job>`` parent for cleanup."""
+    if not video_path:
+        return None
+    path = Path(video_path)
+    # Expected artifact: .../_highlight_temp/<job-id>/concat/<file>.mp4
+    if path.parent.name != "concat":
+        return None
+    task_dir = path.parent.parent
+    if task_dir.parent.name != "_highlight_temp":
+        return None
+    return task_dir
+
+
+def _safe_temp_root(video_path: str | None) -> Path | None:
+    task_dir = _safe_task_temp_dir(video_path)
+    return task_dir.parent if task_dir else None
+
+
+def _job_temp_roots(job) -> set[Path]:
+    """Return drama-level temp roots owned by this job."""
+    if not job or not getattr(job, "folder_path", ""):
+        return set()
+    folder = Path(job.folder_path).resolve()
+    roots: set[Path] = set()
+    for task in getattr(job, "video_tasks", []):
+        video_stem = str(getattr(task, "video_stem", "") or "")
+        if not video_stem:
+            continue
+        root = (folder / video_stem / "_highlight_temp").resolve()
+        if root.name == "_highlight_temp" and root.parent.parent == folder:
+            roots.add(root)
+        persisted_root = _safe_temp_root(getattr(task, "video_path", None))
+        if persisted_root is not None:
+            roots.add(persisted_root)
+    return roots
+
+
+def _remove_job_temp_roots(job, job_id: str | None = None) -> None:
+    """Remove this job's task workspaces, even when task rows are stale.
+
+    ``video_tasks.video_path`` starts with a legacy output path and is not a
+    reliable source of the disposable workspace after a restart.  The
+    workspace is owned by the source drama folder and the job id, so derive
+    that path from the job record as a recovery-safe fallback.
+    """
+    temp_dirs: set[Path] = set()
+    if job and getattr(job, "folder_path", "") and job_id:
+        folder = Path(job.folder_path).resolve()
+        for task in getattr(job, "video_tasks", []):
+            video_stem = str(getattr(task, "video_stem", "") or "")
+            if video_stem:
+                temp_dirs.add((folder / video_stem / "_highlight_temp" / str(job_id)).resolve())
+
+    for temp_dir in temp_dirs:
+        removed, error = safe_remove_tree(temp_dir)
+        if not removed and error:
+            logger.warning("highlight_temp_cleanup_failed", path=str(temp_dir), error=error)
+
+    for temp_root in _job_temp_roots(job):
+        removed, error = safe_remove_empty_temp_root(temp_root)
+        if not removed and error != "temp root is not empty":
+            logger.warning("highlight_temp_root_cleanup_failed", path=str(temp_root), error=error)
+
 # 缂傚倸鍊搁崐鎼佸磹閹间礁纾圭憸鐗堝笚閸嬪鏌ｉ幇顔煎妺闁稿骸锕﹂幉鍛婃償閿濆洨鐓撴繝銏ｅ煐閸旀洟鎮為崹顐犱簻闁瑰搫妫楁禍楣冩⒑鐎圭媭鍤欓梺甯秮瀹曡銈ｉ崘鈺傚劒濡炪倖鍔戦崐銈吤洪鐐粹拻濞达絿鎳撻婊呯磼鐎ｎ偄鐏撮柟宕囧枛椤㈡盯鎮欓懠顒傚幀闂傚鍋勫ú锕€煤閹存績鏌︽い蹇撶墛閻撳啰鎲稿鍫濈婵﹩鍓﹂崵妤呮煕閺囥劌浜介柛姘儔閺屾盯濡烽敐鍛瀴濠?
 _video_graph = build_video_graph()
 
 
-def _cleanup_task_intermediates(task, config) -> dict:
+def _cleanup_task_intermediates(task, config, temp_dir: Path | None = None) -> dict:
     """Remove task-local intermediate media after success, failure, or cancel.
 
     Metadata and final mp4 files are retained. `_concat_*.mp4` is removed by
@@ -72,6 +166,11 @@ def _cleanup_task_intermediates(task, config) -> dict:
         )
     for warning in result.get("warnings", []):
         logger.warning("concat_cleanup_failed", task_id=getattr(task, "id", ""), **warning)
+    if temp_dir:
+        ok, error = safe_remove_tree(temp_dir)
+        result["temp_removed"] = ok
+        if not ok:
+            result.setdefault("warnings", []).append({"path": str(temp_dir), "error": error})
     return result
 
 
@@ -110,7 +209,7 @@ async def _run_with_progress_heartbeat(job_id: str, video_stem: str, stage: Pipe
             task.cancel()
 
 
-async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, float, int]]]:
+async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, float, int]], list[dict]]:
     """Prepare or reuse the concat video for a drama task."""
     concat_path = Path(task.video_path)
     ep_start = max(1, getattr(config, "episode_start", 1) or 1)
@@ -137,6 +236,13 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
     if actual_episode_count <= 0:
         raise RuntimeError(f"所选集数范围内没有可处理的视频: {task.video_stem}")
 
+    # The concat video is a task artifact, never a deliverable. Keep it beside
+    # the drama input under one disposable workspace so a previous run cannot
+    # silently poison this run.
+    temp_dir = create_task_temp_dir(drama.folder_path, job.id)
+    concat_path = temp_dir / "concat" / f"_concat_{task.video_stem}.mp4"
+    task.video_path = str(concat_path)
+
     if concat_path.exists():
         meta = await probe_video(concat_path)
         duration = meta.duration_sec
@@ -147,14 +253,72 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
                 time_map = json.loads(row["episode_time_map"])
             except (json.JSONDecodeError, TypeError):
                 time_map = []
+        manifest_path = temp_dir / "manifest" / "source_tail_manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8")).get("sources", []) if manifest_path.exists() else []
         if len(time_map) != actual_episode_count:
-            avg = duration / actual_episode_count if actual_episode_count else 0.0
-            time_map = [(i * avg, (i + 1) * avg, ep_start + i) for i in range(actual_episode_count)]
+            time_map = []
+            offset = 0.0
+            for index, episode in enumerate(selected):
+                record = next((item for item in manifest if int(item.get("episode_number", -1)) == ep_start + index), {})
+                body_duration = float(record.get("body_duration_seconds") or 0.0)
+                if body_duration <= 0.0:
+                    info = await asyncio.to_thread(probe_media_info, str(episode.path))
+                    body_duration = float(info.get("duration") or episode.duration_sec or 0.0)
+                time_map.append((offset, offset + body_duration, ep_start + index))
+                offset += body_duration
+            if time_map and abs(offset - duration) > 1.0:
+                raise RuntimeError("temp concat manifest 与 concat 时长不一致，拒绝复用旧中间文件")
         await _persist(duration, time_map)
-        return duration, time_map
+        return duration, time_map, manifest
 
     try:
-        time_map = await smart_concat([ep.path for ep in selected], concat_path)
+        # The probe is only an observation window. It is never used as a fixed
+        # body cut: the local detector returns the actual boundary or the
+        # explicit confirmed_no_tail full-source fallback.
+        probe_seconds = max(5.0, min(45.0, float(getattr(config, "tail_probe_seconds", 30.0) or 30.0)))
+        boundary_manifest = []
+        for index, episode in enumerate(selected):
+            detection = await asyncio.to_thread(
+                detect_tail_boundary,
+                str(episode.path), str(temp_dir), probe_seconds,
+                bool(getattr(config, "enable_sensevoice", True)),
+                bool(getattr(config, "enable_yolo", True)),
+                bool(getattr(config, "enable_clip", True)),
+            )
+            detection.update({"source_video_index": index, "episode_number": ep_start + index})
+            if detection.get("boundary_status") == "unresolved":
+                # A technical failure is distinct from a normal no-tail result.
+                # Retry once, then fail clearly; this never expands the scan.
+                detection = await asyncio.to_thread(
+                    detect_tail_boundary,
+                    str(episode.path), str(temp_dir), probe_seconds,
+                    bool(getattr(config, "enable_sensevoice", True)),
+                    bool(getattr(config, "enable_yolo", True)),
+                    bool(getattr(config, "enable_clip", True)),
+                )
+                detection.update({"source_video_index": index, "episode_number": ep_start + index})
+            if detection.get("boundary_status") == "unresolved":
+                raise RuntimeError(f"tail boundary unresolved: {episode.path}: {detection.get('reason', 'unknown')}")
+            boundary_manifest.append(detection)
+
+        body_paths, body_manifest, _tail_manifest = await asyncio.to_thread(
+            generate_source_tail_assets,
+            [str(ep.path) for ep in selected],
+            str(temp_dir),
+            boundary_manifest,
+            bool(getattr(config, "use_gpu", getattr(media_config, "USE_GPU", False))),
+        )
+        for index, record in enumerate(body_manifest):
+            record["episode_number"] = ep_start + index
+        # Keep no-tail records too: they are the audit trail proving that the
+        # complete original was intentionally used as body material.
+        source_manifest = body_manifest
+        atomic_write_json(temp_dir / "manifest" / "source_tail_manifest.json", {
+            "schema_version": "3.0",
+            "sources": source_manifest,
+            "tail_segments": _tail_manifest,
+        })
+        time_map = await smart_concat([Path(path) for path in body_paths], concat_path)
     except Exception as exc:
         concat_path.unlink(missing_ok=True)
         raise RuntimeError(f"concat failed for drama {task.video_stem}: {exc}") from exc
@@ -171,7 +335,7 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
         episodes=len(selected),
         duration=duration,
     )
-    return duration, time_map
+    return duration, time_map, source_manifest
 
 
 async def run_ai_job(job_id: str) -> None:
@@ -233,6 +397,7 @@ async def run_ai_job(job_id: str) -> None:
                     keep_job_summary=False,
                 ),
             )
+            await _finalize_job(job_id, output_root)
             return
 
         await update_video_task(task.id, status=JobStatus.RUNNING, progress=0)
@@ -245,7 +410,7 @@ async def run_ai_job(job_id: str) -> None:
 
         # 闂傚倸鍊烽懗鍫曞箠閹捐搴婇柡灞诲劚鐟欙箓鎮楅敐搴″闁哄棙绮撻幃妤呮濞戞瑥鏆堥梺鍝ュТ濡繈寮诲☉銏犵労闁告剬鍛畳闂備礁鎼Λ搴ㄥ磿閻㈢钃熼柕濞垮劗濡插牊淇婇婊冨付妞わ絽鎼埞鎴︽偐椤愵澀澹?worker 闂傚倸鍊风粈渚€骞夐敓鐘茬闁哄洢鍨圭粻鐘荤叓閸ャ劍鈷愭繛鍛█閺岋綁鏁愰崨顔芥嫳闂佺顑嗛…鍥焵椤掆偓閸樻粓宕戦幘缁樺€甸柨婵嗛婢х増銇勯敂璇叉珝婵﹦绮粭鐔煎炊瑜嶉～鈺呮⒑鐠囪尙绠茬紒璇茬墕閻ｇ兘濮€閵堝憘褍顭跨捄渚剬闁圭硶鍋撻梻浣藉吹婵潙煤閵堝憘鐔哥節閸パ勭€?HTTP 闂傚倷娴囧畷鍨叏閺夋嚚娲敇閵忕姷鍝楅梻渚囧墮缁夌敻宕曢幋锔界厵婵炲牆鐏濋弸鎾绘煕鐎ｎ偅灏伴柟宄版嚇瀹曟﹢鈥﹂幋鐑嗘闂傚倷鐒﹂幃鑸靛閸ヮ剙宸濇い鏃囨閸旀岸姊绘担鍛婂暈濞撴碍顨婂畷鏉课旈崥钘夋穿椤﹀綊鏌?        # 濠电姷鏁告慨浼村垂濞差亜纾块柤娴嬫櫅閸ㄦ繈鏌涢幘妤€瀚弸鍌炴⒑閹稿孩绀€闁稿﹤鎽滈悮鎯ь吋婢跺鍘靛銈嗙墱閸嬫稒绂嶆导瀛樼厱闁绘劖褰冮。鎶芥煙?smart_concat 闂傚倸鍊烽悞锕傛儑瑜版帒绀夌€光偓閳ь剟鍩€椤掍礁鍤柛鐘崇墵閺佸啴濮€閵堝棙娅栭梺鍛婃磸閸斿本绂嶆ィ鍐╃厱闁挎棁顕ч獮鏍归悩璁虫喚闁哄备鍓濋幏鍛存閳轰礁顫犻梻浣哥秺椤ユ挻绻涢埀顒併亜閵忥紕娲村┑鈥崇埣瀹曞爼鍩℃繝鍐冦儵姊婚崒娆戭槮闁告艾顑呴…鍨潨閳ь剟骞嗗畝鍕＜婵鍋愰崝宄邦渻閵堝懐绠伴悗姘€鍥у嚑闁哄秲鍔庣粻楣冩煙鐎甸晲绱虫い蹇撶墱閺佸鎲搁弮鍫濊摕?"Concatenated video not found"
         try:
-            duration_sec, episode_time_map = await _run_with_progress_heartbeat(
+            duration_sec, episode_time_map, source_tail_manifest = await _run_with_progress_heartbeat(
                 job_id,
                 task.video_stem,
                 PipelineStage.CONCAT,
@@ -267,7 +432,7 @@ async def run_ai_job(job_id: str) -> None:
             )
         except Exception as exc:
             logger.exception("concat_failed", job_id=job_id, video_stem=task.video_stem)
-            _cleanup_task_intermediates(task, config)
+            _cleanup_task_intermediates(task, config, temp_dir=_safe_task_temp_dir(task.video_path))
             await update_video_task(task.id, status=JobStatus.FAILED, error=str(exc))
             await increment_job_counters(job_id, failed=1)
             await ws_hub.broadcast(
@@ -290,6 +455,7 @@ async def run_ai_job(job_id: str) -> None:
             drama_synopsis=drama_synopsis or "",
             drama_cover=drama_cover or "",
             episode_time_map=episode_time_map,
+            source_tail_manifest=source_tail_manifest,
             user_name=job_user_name,
         )
 
@@ -315,7 +481,7 @@ async def run_ai_job(job_id: str) -> None:
                         error=format_error("NO_VALID_OUTPUT", error_msg),
                     ),
                 )
-                _cleanup_task_intermediates(task, config)
+                _cleanup_task_intermediates(task, config, temp_dir=_safe_task_temp_dir(task.video_path))
                 continue
 
             task_status = (
@@ -360,12 +526,13 @@ async def run_ai_job(job_id: str) -> None:
                 job_id,
                 WsVideoDoneEvent(job_id=job_id, video_stem=task.video_stem, output_dir=task.output_dir),
             )
-            _cleanup_task_intermediates(task, config)
+            _cleanup_task_intermediates(task, config, temp_dir=_safe_task_temp_dir(task.video_path))
 
         except JobCancelledError as exc:
             # 闂傚倸鍊烽悞锕€顪冮崹顕呯劷闁秆勵殔缁€澶屸偓骞垮劚椤︻垶寮伴妷锔剧闁瑰瓨鐟ラ悘鈺呮煟椤撶噥娈滈柡灞糕偓鎰佸悑闁告劑鍔岄‖瀣煕閻斿憡鍊愭慨濠冩そ楠炴劖鎯旈敐鍌氼潓缂備胶鍋撳妯肩矓瑜版帒绠栭柕澶嗘櫆閺呮煡鏌涢妷锝呭妞ゅ孩绋掓穱濠囶敃閿旂粯娈ラ梺缁樺釜缁犳垿鎮鹃悜钘夎摕闁靛濡囬崢閬嶆⒑閸濆嫬鈧粙濡撮埀顒勬煕鐎ｎ偅宕岀€规洘锕㈤獮鎾诲箳閹垮啫鎮戦梻鍌氬€风粈渚€骞夐敓鐘冲仭闁挎洖鍊归崑瀣繆閵堝懎鏆熼柣顓熸崌閺岋綁骞嬮敐鍛呮捇鏌￠崪浣稿⒋闁诡喗锕㈤幃娆撳级閹寸姳鍠婄紓鍌欑贰閸犳氨鍒掗鐐茬疄闁靛鍎弨浠嬫煕閺囥劌浜炲ù鐘层偢濮婅櫣鎷犻垾铏亶濡炪們鍔岄悧蹇撐ｉ幇鏉跨婵°倕锕ラ弲锝夋⒑缂佹◤顏勎熸繝鍥ф辈妞ゆ巻鍋撻柍?闂傚倸鍊风粈渚€骞夐敓鐘茬闁糕剝绋戝婵囥亜閺冨倸浜炬繛鍫熸倐濮婄粯鎷呴崨濠傛殘濠殿喖锕︾划顖炲箞閵娧€鍋撳☉娅亪顢?
             logger.info("ai_video_task_cancelled", job_id=job_id, video_stem=task.video_stem)
             await update_video_task(task.id, status=JobStatus.CANCELLED, error=str(exc))
+            _cleanup_task_intermediates(task, config, temp_dir=_safe_task_temp_dir(task.video_path))
             await ws_hub.broadcast(
                 job_id,
                 WsVideoFailedEvent(job_id=job_id, video_stem=task.video_stem, error="job cancelled"),
@@ -375,6 +542,7 @@ async def run_ai_job(job_id: str) -> None:
         except Exception as exc:
             # 闂傚倸鍊风粈渚€骞夐敓鐘偓鍐幢濡炴洘妞藉浠嬪Ω閿旂晫褰块梻浣稿悑娴滀粙宕曟潏鈺傤偨闁绘劕鎼痪褔鏌涢顐簻濞存粠鍨抽幃顔尖攽閸モ晝顔曢梺鐟邦嚟閸嬬偟浜搁鐘电＜濠㈣泛顑呴埢鏇㈡煙閾忣偆鎳囨鐐差儔閺佸啴鍩€椤掆偓铻炴俊顖涚湽娴滄粓鏌熼幑鎰【闁哄鍨剁换娑㈠醇閿濆骸娈梺?job闂傚倸鍊烽悞锔锯偓绗涘懐鐭欓柟杈鹃檮閸庢銆掑锝呬壕闂佽鍠楃划鎾诲极閸岀偞鍤嶉柕澶堝€栭崬澶愭⒒娴ｈ鍋犻柛搴ｅ劋缁傚秹宕奸弴鐐叉優婵犮垼鍩栭崝鏍偂閺囥垺鐓欓柣鎰靛墻濞堟棃鏌熼崘鑼鐎规洖鎼埥澶婎潩鏉堚晪绱冲┑鐐存尰閼规儳煤閵堝宓侀柟鐑樻⒒绾惧吋淇婇妶鍌氫壕闂佺懓鍟跨换鎺斿垝濞嗘劕绶為柟閭﹀墰閸旓箑顪冮妶鍡楃瑨閻庢凹鍙冮幃鐐烘倷椤戝彞绨诲銈嗘尵閸犲海绮缁辨帡鍩€椤掍礁绶炵€光偓閳ь剙螞椤栨稏浜滈柟鐐殔閸燁垶鎮橀崱娆戠＝濞达綀娅ｇ敮娑氣偓鍏夊亾缂佸顑欓崵鏇熴亜閹扳晛鈧绮堥崟顖涚厽婵☆垰鍚嬮弳鈺侇潰閸パ€鏀介柣鎰▕閸ょ喎鈹戦鈧粻鏍€佸鎰佹Ъ闂侀€涚┒閸旀垿骞冮姀銈呯闁绘挸瀛╅悾閬嶆⒒娴ｇ儤鍤€闁宦板妿閺侇噣鏁撻悩鍐蹭粧闂佺懓澧界划顖炴偂閺囥垺鐓欓弶鍫熷劤椤╊剛绱掓潏鈺侇暭闁靛洤瀚伴、鏇㈠閳轰礁澹夐梻?            logger.exception("ai_video_task_failed_skip", job_id=job_id, video_stem=task.video_stem)
             await update_video_task(task.id, status=JobStatus.FAILED, error=str(exc))
+            _cleanup_task_intermediates(task, config, temp_dir=_safe_task_temp_dir(task.video_path))
             await increment_job_counters(job_id, failed=1)
             await ws_hub.broadcast(
                 job_id,
@@ -393,6 +561,27 @@ async def concat_and_prepare_episodes(
     episode_range: int = 20,
 ) -> tuple[dict[str, list[tuple[float, float, int]]], dict[str, float]]:
     """Docstring."""
+    # Preflight only: actual body-only media is created by ensure_concat()
+    # inside the per-job temp workspace. Never create _concat files here.
+    episode_time_maps: dict[str, list[tuple[float, float, int]]] = {}
+    concat_durations: dict[str, float] = {}
+    for drama in scan_result.dramas:
+        selected = drama.episodes[:episode_range]
+        offset = 0.0
+        time_map: list[tuple[float, float, int]] = []
+        for index, episode in enumerate(selected):
+            info = await asyncio.to_thread(probe_media_info, str(episode.path))
+            duration = float(info.get("duration") or episode.duration_sec or 0.0)
+            body_duration = duration
+            time_map.append((offset, offset + body_duration, index + 1))
+            offset += body_duration
+        if selected:
+            episode_time_maps[drama.name] = time_map
+            concat_durations[drama.name] = offset
+    return episode_time_maps, concat_durations
+
+    # Legacy implementation intentionally retained below for source-level
+    # compatibility, but is unreachable and must not create deliverables.
     output_root = build_output_root(folder_path)
     episode_time_maps: dict[str, list[tuple[float, float, int]]] = {}
     concat_durations: dict[str, float] = {}
@@ -482,14 +671,23 @@ async def _finalize_job(job_id: str, output_root: Path) -> None:
         final_status = JobStatus.DONE
 
     config = await get_app_config()
+    bitrate_profile = set_active_bitrate_profile(
+        getattr(config, "video_bitrate_target_kbps", 4000),
+        getattr(config, "video_bitrate_max_kbps", 5400),
+        getattr(config, "video_bitrate_min_kbps", 3000),
+    )
+    logger.info(
+        "job_bitrate_profile",
+        job_id=job_id,
+        target_kbps=bitrate_profile.target_kbps,
+        max_kbps=bitrate_profile.max_kbps,
+    )
     cleanup_result = {
         "scheduled": True,
         "metadata_removed_after_summary": True,
     }
 
-    summary_dir = output_root / "_jobs" / job_id
-    summary_dir.mkdir(parents=True, exist_ok=True)
-    summary_path = summary_dir / "job_summary.json"
+    summary_path = output_root / f"job_summary_{job_id}.json"
     summary_path.write_text(
         json.dumps(
             {
@@ -514,8 +712,8 @@ async def _finalize_job(job_id: str, output_root: Path) -> None:
         encoding="utf-8",
     )
 
-    # Summary and per-drama manifests are only temporary bookkeeping for the
-    # current run. Delete them after output aggregation has completed.
+    # Keep the summary and boundary manifests: the summary points to this file
+    # and the boundary manifest is the audit trail for confirmed_no_tail.
     final_cleanup = cleanup_job_artifacts(
         output_root,
         ArtifactCleanupPolicy(
@@ -523,12 +721,17 @@ async def _finalize_job(job_id: str, output_root: Path) -> None:
             keep_concat_cache=bool(getattr(config, "keep_concat_cache", False)),
             keep_source_tail_cache=bool(getattr(config, "keep_source_tail_cache", False)),
             keep_watermark_cache=bool(getattr(config, "keep_watermark_cache", False)),
-            keep_generated_metadata=False,
-            keep_job_summary=False,
+            keep_generated_metadata=True,
+            keep_job_summary=True,
         ),
     )
     if final_cleanup.get("warnings"):
         logger.warning("final_artifact_cleanup_failed", warnings=final_cleanup["warnings"])
+
+    # Per-task workspaces are already removed as each task reaches a terminal
+    # state. Remove the now-empty drama-level root as the final job cleanup,
+    # while retaining it if another job is using the same drama folder.
+    _remove_job_temp_roots(job, job_id)
 
     await update_job_status(job_id, status=final_status, summary_path=str(summary_path))
     await ws_hub.broadcast(
@@ -543,6 +746,9 @@ async def _finalize_job(job_id: str, output_root: Path) -> None:
             final_status=final_status,
         ),
     )
+    jobs_cleanup = _remove_jobs_workspace(output_root, job_id)
+    if not jobs_cleanup.get("removed"):
+        logger.warning("jobs_workspace_cleanup_failed", job_id=job_id, **jobs_cleanup)
 
 
 def _collect_output_documents(output_root: Path) -> list[dict]:

@@ -27,5 +27,5 @@ flowchart TB
 
 - HighLightEditor PyQt remains the product shell.
 - PyChramProject FastAPI remains the job and AI pipeline base.
-- Coze remains legacy-only and is not used by the new start-processing path.
+- Coze is not part of this project; all processing uses the local FastAPI pipeline.
 - `/api` is the preferred public prefix, while legacy PyChramProject routes stay enabled for compatibility.

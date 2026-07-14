@@ -108,6 +108,31 @@ cd E:\myProject\LocalHighlightStudio\backend
 python tools\prepare_models.py
 ```
 
+Windows release build:
+
+```powershell
+cd E:\myProject\LocalHighlightStudio
+python tools\build_release.py
+```
+
+The normal build produces `dist\LocalHighlightStudio\` with one desktop
+entry executable and three replaceable runtime components: `sidecar\`,
+`models\`, and `ffmpeg\`. FFmpeg is stored only at the release root; it is
+not embedded into the sidecar a second time. The model copy omits the CLIP
+`_cache` duplicate and non-runtime examples/docs.
+
+For a completely offline hand-carry package, build it explicitly:
+
+```powershell
+python tools\build_release.py --full
+```
+
+This additionally creates `dist\LocalHighlightStudio-Full.exe`. It is an
+optional single-entry offline launcher. Its large payload is appended to the
+launcher and extracted only on the first launch into `%LOCALAPPDATA%`; later
+launches reuse the cached runtime. It is not used for the normal
+development/release loop.
+
 CodeGraph:
 
 ```powershell
@@ -181,7 +206,6 @@ Highlight modes:
 | Service | Used For | Required |
 |---|---|---|
 | DeepSeek | Final highlight ranking | Optional |
-| Coze | Legacy pipeline only | No |
 | FFmpeg | Probe, concat, render, watermark, ending | Yes |
 | SenseVoice | ASR | Needed for full AI mode |
 | YOLO | Vision detection | Needed for full AI mode |

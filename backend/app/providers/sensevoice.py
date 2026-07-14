@@ -11,6 +11,7 @@ from pathlib import Path
 from app.core.logging import get_logger
 from app.core.model_paths import modelscope_cache_dir, sensevoice_available, sensevoice_dir
 from app.media.ffmpeg_utils import _ffmpeg_cmd
+from app.media.process_utils import hidden_process_kwargs
 from app.pipeline.types import AsrSegment
 
 logger = get_logger(__name__)
@@ -89,9 +90,13 @@ def _load_model():
         from funasr import AutoModel
         logger.info("sensevoice_loading", repo=SENSEVOICE_REPO_ID,
                     local_available=sensevoice_available(), local_path=str(local_dir))
+        # A complete local repository must be loaded by path. Passing the
+        # ModelScope id makes FunASR revalidate/download the 893MB artifact
+        # even when every required file is already present.
+        model_source = str(local_dir) if sensevoice_available() else SENSEVOICE_REPO_ID
         _sensevoice_model = AutoModel(
-            model=SENSEVOICE_REPO_ID,
-            trust_remote_code=True,
+            model=model_source,
+            trust_remote_code=False,
             # 离线/受限网络友好：禁用 FunASR 启动时对 pypi 的版本检查
             # （check_for_update 内 requests.get 无超时，会阻塞模型加载）
             disable_update=True,
@@ -160,7 +165,7 @@ def _run_ffmpeg_chunk(src: Path, dst: Path, start: float, end: float) -> tuple:
         "-movflags", "+faststart",
         str(dst),
     ]
-    proc = subprocess.run(cmd, capture_output=True, timeout=60)
+    proc = subprocess.run(cmd, capture_output=True, timeout=60, **hidden_process_kwargs())
     return proc.returncode, "", proc.stderr.decode("utf-8", "replace") if proc.stderr else ""
 
 

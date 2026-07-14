@@ -245,6 +245,10 @@ class AppConfig(BaseModel):
     keep_concat_cache: bool = False
     keep_source_tail_cache: bool = False
     keep_watermark_cache: bool = False
+    tail_probe_seconds: float = 30.0
+    video_bitrate_min_kbps: int = 3000
+    video_bitrate_target_kbps: int = 4000
+    video_bitrate_max_kbps: int = 5400
     user_name: str = "name"              # 用户名（输出文件名标识）
     highlight_mode: str = "keep_source_tail_only"  # 四种高光正文/原片片尾/外部片尾组合模式
     ending_video: str = ""               # Deprecated: kept only for legacy config migration.
@@ -299,6 +303,10 @@ class UpdateAppConfigRequest(BaseModel):
     keep_concat_cache: Optional[bool] = None
     keep_source_tail_cache: Optional[bool] = None
     keep_watermark_cache: Optional[bool] = None
+    tail_probe_seconds: Optional[float] = None
+    video_bitrate_min_kbps: Optional[int] = None
+    video_bitrate_target_kbps: Optional[int] = None
+    video_bitrate_max_kbps: Optional[int] = None
     user_name: Optional[str] = None
     highlight_mode: Optional[str] = None
     ending_folder: Optional[str] = None

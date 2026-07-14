@@ -95,6 +95,7 @@ async def health() -> HealthResponse:
             "artifact_cleanup": True,
             "stage_progress_mapping": True,
             "job_user_name_contract": True,
+            "model_download": True,
         },
     )
 
