@@ -112,26 +112,77 @@ Windows release build:
 
 ```powershell
 cd E:\myProject\LocalHighlightStudio
-python tools\build_release.py
+.\tools\package_release_directory.ps1
 ```
 
-The normal build produces `dist\LocalHighlightStudio\` with one desktop
-entry executable and three replaceable runtime components: `sidecar\`,
-`models\`, and `ffmpeg\`. FFmpeg is stored only at the release root; it is
-not embedded into the sidecar a second time. The model copy omits the CLIP
-`_cache` duplicate and non-runtime examples/docs.
-
-For a completely offline hand-carry package, build it explicitly:
+Reusable delivery entry points:
 
 ```powershell
-python tools\build_release.py --full
+# Complete offline directory
+.\tools\package_release_directory.ps1
+
+# Complete portable ZIP
+.\tools\package_portable_zip.ps1
+
+# Complete offline Setup EXE
+.\tools\package_offline_installer.ps1
 ```
 
-This additionally creates `dist\LocalHighlightStudio-Full.exe`. It is an
-optional single-entry offline launcher. Its large payload is appended to the
-launcher and extracted only on the first launch into `%LOCALAPPDATA%`; later
-launches reuse the cached runtime. It is not used for the normal
-development/release loop.
+Each script builds the components by default. Add `-ReuseComponents` when the
+component sources have not changed and only the delivery format needs to be
+regenerated. Add `-RefreshEnvironments` after dependency changes,
+`-CleanBuild` for a clean PyInstaller build, or `-DryRun` to inspect the
+commands without modifying outputs. Missing isolated build environments are
+prepared automatically.
+
+The normal directory build produces `dist\LocalHighlightStudio\` with one
+desktop entry executable and replaceable runtime components: `sidecar\`,
+`models\`, `ffmpeg\`, `updater.exe`, and the manifest-managed runtime `.env`.
+FFmpeg is stored only at the release root; it is not embedded into the sidecar
+a second time. The model copy omits the CLIP `_cache` duplicate and non-runtime
+examples/docs. ZIP and installer builds automatically update
+`dist\SHA256SUMS.txt`.
+
+For lower-level component-by-component maintenance, use the Python builder
+directly:
+
+```powershell
+python tools\build_release.py build-desktop
+python tools\build_release.py build-sidecar
+python tools\build_release.py build-updater
+```
+
+See `packaging\README.md` for all wrapper parameters and output names. The
+release does not append the multi-gigabyte payload to the desktop executable;
+the Setup EXE is only the single-file delivery container for an installed,
+componentized application directory.
+
+### Component update workflow
+
+The application version is `1.0.1`. Component updates follow the normal
+version sequence and require the installed source component version to match
+the update package exactly, for example `1.0.0 -> 1.0.1`.
+
+The implementation is source-only until these commands are explicitly run:
+
+```powershell
+python tools\build_release.py build-desktop --clean-build
+python tools\build_release.py build-sidecar --clean-build
+python tools\build_release.py build-update-launcher --clean-build
+python tools\build_release.py assemble --channel standard
+python tools\build_release.py verify --channel standard
+python tools\build_release.py update-bundle --channel standard --component all `
+  --base-manifest D:\path\to\installed-1.0.0-manifest.json
+```
+
+The final command creates a user-facing ZIP only when invoked. It contains
+`LocalHighlightStudio-Update.exe`, `update-bundle.json`, and version-locked
+Desktop/Sidecar/updater component archives. The launcher locates the Inno Setup install
+from the uninstall registry, refuses to update while the main application is
+running, verifies size/SHA256/source versions, applies all components with its
+embedded rollback engine, and restarts the application. New Desktop releases also expose `Help -> Check
+for Updates`; configure `update_feed_url` in `packaging/release.json` or set
+`LOCALHIGHLIGHTSTUDIO_UPDATE_FEED_URL` before building.
 
 CodeGraph:
 
@@ -182,7 +233,8 @@ Important fields:
 |---|---|
 | `pipeline_mode` | `ai` or `mock` |
 | `episode_start` / `episode_end` | Inclusive episode window |
-| `clip_count_a` / `clip_count_b` / `clip_count_c` | Output counts for duration buckets |
+| `output_number` | Exact number of successful clips required for each drama; a shortfall fails that drama task |
+| `clip_count_a` / `clip_count_b` / `clip_count_c` | Exact successful-output counts for duration buckets; sum must equal `output_number` |
 | `deepseek_api_key` | Optional ranking key; local fallback is used if missing |
 | `watermark_enabled` | Enable backend watermark postprocess |
 | `watermark_template_id` | Selected HighLightEditor watermark template |

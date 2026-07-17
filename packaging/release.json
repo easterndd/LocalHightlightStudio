@@ -1,0 +1,24 @@
+{
+  "product": "LocalHighlightStudio",
+  "product_version": "1.0.2",
+  "build_number": 3,
+  "protocol_version": 1,
+  "minimum_upgrade_version": "1.0.0",
+  "update_feed_url": "",
+  "bundle_env_file": true,
+  "size_limits_mb": {
+    "desktop": 300,
+    "sidecar": 950,
+    "updater": 30,
+    "ffmpeg": 300,
+    "models": 1600
+  },
+  "components": {
+    "desktop": "1.0.2",
+    "sidecar": "1.0.2",
+    "updater": "1.0.2",
+    "ffmpeg": "8.1.0",
+    "models": "1.0.0",
+    "runtime_env": "1.0.1"
+  }
+}

@@ -129,15 +129,31 @@ exe = EXE(
 )
 
 # 排除编译期静态库（.lib）和测试数据，运行时不需要，可大幅减小体积（torch 的 dnnl.lib 624MB 等）
-_binaries_filtered = [
-    (dest, src, kind)
-    for dest, src, kind in a.binaries
-    if not dest.lower().endswith(".lib")
-]
+def _binary_priority(entry):
+    """Prefer package-native DLL locations when hooks collect one source twice."""
+    dest = entry[0].replace("\\", "/").lower()
+    if "/torch/lib/" in f"/{dest}":
+        return 0
+    if "/numpy.libs/" in f"/{dest}" or "/scipy.libs/" in f"/{dest}":
+        return 1
+    return 2
+
+
+_binaries_filtered = []
+_binary_sources = set()
+for _entry in sorted(a.binaries, key=_binary_priority):
+    _dest, _src, _kind = _entry
+    if _dest.lower().endswith(".lib"):
+        continue
+    _source_key = _os.path.normcase(_os.path.realpath(_src))
+    if _source_key in _binary_sources:
+        continue
+    _binary_sources.add(_source_key)
+    _binaries_filtered.append(_entry)
 _datas_filtered = [
     (dest, src, kind)
     for dest, src, kind in a.datas
-    if not any(p in dest.lower() for p in ("tests/", "test_data/", "/tests/"))
+    if not any(p in dest.replace("\\", "/").lower() for p in ("tests/", "test_data/", "/tests/"))
 ]
 
 coll = COLLECT(

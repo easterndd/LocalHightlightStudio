@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import sys
 import tempfile
 import traceback
 import warnings
+
+from core.runtime_paths import user_config_path, user_data_root
 
 warnings.filterwarnings("ignore")
 
@@ -31,13 +34,10 @@ PROJECT_ROOT = get_project_root()
 
 
 def get_user_dir() -> str:
-    """Return the directory containing user-editable Full.exe settings."""
-    configured = os.environ.get("LOCALHIGHLIGHTSTUDIO_USER_DIR", "").strip()
-    if configured:
-        return configured
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    return PROJECT_ROOT
+    """Return the root for user-owned configuration, logs, models and cache."""
+    if not getattr(sys, "frozen", False) and not os.getenv("LOCALHIGHLIGHTSTUDIO_USER_DIR", "").strip():
+        return PROJECT_ROOT
+    return str(user_data_root())
 
 
 def _parse_env_file(path: str) -> None:
@@ -77,12 +77,15 @@ def configure_python_paths() -> None:
 
 def setup_runtime_environment() -> str:
     """Prepare only desktop configuration and FFmpeg; backend is FastAPI sidecar."""
-    # Keep user-editable configuration beside the exe; bundled assets live in
-    # _MEIPASS when this is a PyInstaller onefile build.
-    config_path = os.path.join(get_user_dir(), "config.json")
+    config_path = str(user_config_path()) if getattr(sys, "frozen", False) else os.path.join(PROJECT_ROOT, "config.json")
     if not os.path.exists(config_path):
-        with open(config_path, "w", encoding="utf-8") as handle:
-            handle.write('{"api_key":"","input_dir":"","ending_folder":""}')
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        legacy_config = os.path.join(PROJECT_ROOT, "config.json")
+        if getattr(sys, "frozen", False) and os.path.isfile(legacy_config):
+            shutil.copy2(legacy_config, config_path)
+        else:
+            with open(config_path, "w", encoding="utf-8") as handle:
+                handle.write('{"api_key":"","input_dir":"","ending_folder":""}')
 
     ffmpeg_bin = os.path.join(PROJECT_ROOT, "ffmpeg", "bin")
     os.environ["PATH"] = ffmpeg_bin + os.pathsep + os.environ.get("PATH", "")
@@ -129,7 +132,7 @@ def main() -> None:
     try:
         from PyQt6.QtWidgets import QApplication
         from PyQt6.QtCore import Qt
-        from PyQt6.QtGui import QFont
+        from PyQt6.QtGui import QFont, QIcon
         from ui.main_window import MainWindow
         from ui.styles.theme_manager import ThemeManager, apply_light_platform_theme
         _startup_trace("imports complete")
@@ -141,6 +144,10 @@ def main() -> None:
         _startup_trace("qapplication created")
         app.setApplicationName("LocalHighlightStudio")
         app.setOrganizationName("LocalHighlightStudio")
+        asset_root = getattr(sys, "_MEIPASS", PROJECT_ROOT) if getattr(sys, "frozen", False) else PROJECT_ROOT
+        icon_path = os.path.join(asset_root, "assets", "LocalHighlightStudio.ico")
+        if os.path.isfile(icon_path):
+            app.setWindowIcon(QIcon(icon_path))
         apply_light_platform_theme(app)
         font = QFont("Microsoft YaHei", 10)
         font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)

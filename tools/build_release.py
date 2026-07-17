@@ -1,39 +1,63 @@
-"""Build LocalHighlightStudio's componentized Windows release.
+"""Componentized Windows release builder for LocalHighlightStudio.
 
-The normal build is an onedir release with one desktop entry point.  The
-optional ``--full`` build additionally creates a completely offline one-file
-bundle for users who need to carry everything in one executable.  The normal
-developer/release loop deliberately does not build that expensive one-file
-artifact.
+Running without a command keeps the historical behavior: build and publish a
+complete offline directory. Individual commands support fast iteration without
+rebuilding unchanged components.
 """
 from __future__ import annotations
 
-import json
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
+from release_common import (
+    COMPONENT_ROOTS,
+    iter_files,
+    sha256_file,
+    verify_file_records,
+    write_release_manifest,
+)
+
+
 ROOT = Path(__file__).resolve().parents[1]
-BUILD_PYTHON = ROOT / ".build_venv" / "Scripts" / "python.exe"
-PYINSTALLER = [
-    str(BUILD_PYTHON if BUILD_PYTHON.exists() else Path(sys.executable)),
-    "-S",
-    str(Path(__file__).resolve().parent / "pyinstaller_runner.py"),
-]
-DIST = ROOT / "dist"
+TOOLS = ROOT / "tools"
+PACKAGING = ROOT / "packaging"
 BUILD = ROOT / "build"
-RELEASE = DIST / "LocalHighlightStudio"
+DIST = ROOT / "dist"
 PYINSTALLER_DIST = BUILD / "pyinstaller_dist"
-SIDECAR_OUT = PYINSTALLER_DIST / "sidecar"
 DESKTOP_OUT = PYINSTALLER_DIST / "desktop"
+SIDECAR_OUT = PYINSTALLER_DIST / "sidecar"
+UPDATER_OUT = PYINSTALLER_DIST / "updater"
+UPDATE_LAUNCHER_OUT = PYINSTALLER_DIST / "update_launcher"
+BUILD_ENVS = ROOT / ".build_envs"
+STAGING = BUILD / "staging"
+METADATA_FILE = PACKAGING / "release.json"
+MAIN_ICON = ROOT / "desktop" / "assets" / "icons" / "LocalHighlightStudio.ico"
+SETUP_ICON = ROOT / "desktop" / "assets" / "icons" / "LocalHighlightStudio-Setup.ico"
+UPDATER_ICON = ROOT / "desktop" / "assets" / "icons" / "LocalHighlightStudio-Updater.ico"
+
+SENSITIVE_NAMES = {
+    ".env", ".env.local", ".env.production", "secrets.json", "credentials.json",
+}
+FORBIDDEN_SUFFIXES = {".log", ".db", ".sqlite", ".sqlite3", ".pyc", ".pyo"}
+DESKTOP_FORBIDDEN_PARTS = {
+    "torch", "torchvision", "torchaudio", "cv2", "scipy", "onnxruntime",
+    "ultralytics", "funasr", "modelscope", "open_clip", "chromadb", "llvmlite",
+}
 
 
-def run(command: list[str], cwd: Path) -> None:
-    print("[build]", " ".join(command), flush=True)
+def log(message: str) -> None:
+    print(f"[release] {message}", flush=True)
+
+
+def run(command: list[str], cwd: Path = ROOT) -> None:
+    log(" ".join(command))
     subprocess.run(command, cwd=cwd, check=True)
 
 
@@ -44,194 +68,634 @@ def replace_dir(path: Path) -> None:
 
 def copy_tree(source: Path, target: Path, *, ignore=None) -> None:
     if not source.is_dir():
-        raise FileNotFoundError(f"Required release asset is missing: {source}")
+        raise FileNotFoundError(f"required release asset is missing: {source}")
     shutil.copytree(source, target, dirs_exist_ok=True, ignore=ignore)
 
 
-def copy_ffmpeg_runtime(source: Path, target: Path) -> None:
-    """Copy only the binaries used by the application."""
-    target.mkdir(parents=True, exist_ok=True)
-    for name in ("ffmpeg.exe", "ffprobe.exe"):
-        shutil.copy2(source / name, target / name)
+def load_metadata() -> dict:
+    if not METADATA_FILE.is_file():
+        raise FileNotFoundError(f"release metadata is missing: {METADATA_FILE}")
+    metadata = json.loads(METADATA_FILE.read_text(encoding="utf-8"))
+    if not metadata.get("product_version"):
+        raise ValueError("packaging/release.json must define product_version")
+    return metadata
+
+
+def venv_python(component: str) -> Path:
+    return BUILD_ENVS / component / "Scripts" / "python.exe"
+
+
+def require_build_python(component: str) -> Path:
+    python = venv_python(component)
+    if not python.is_file():
+        raise RuntimeError(
+            f"missing isolated {component} build environment: {python}\n"
+            "Run: python tools\\build_release.py prepare-envs"
+        )
+    return python
+
+
+def run_pyinstaller(component: str, spec: Path, dist: Path, work: Path, *, clean: bool) -> None:
+    python = require_build_python(component)
+    command = [
+        str(python), "-S", str(TOOLS / "pyinstaller_runner.py"), str(spec),
+        "--distpath", str(dist), "--workpath", str(work), "--noconfirm",
+    ]
+    if clean:
+        command.append("--clean")
+    run(command, spec.parent)
+
+
+def prepare_env(component: str, requirements: Path) -> None:
+    python = venv_python(component)
+    if not python.is_file():
+        run([sys.executable, "-m", "venv", str(python.parents[1])])
+    run([str(python), "-m", "pip", "install", "--upgrade", "pip"])
+    run([str(python), "-m", "pip", "install", "-r", str(requirements)])
+    report = BUILD / "reports" / f"{component}-requirements.lock"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    with report.open("w", encoding="utf-8") as handle:
+        subprocess.run([str(python), "-m", "pip", "freeze", "--all"], stdout=handle, check=True)
+    log(f"recorded resolved dependencies: {report}")
+
+
+def prepare_envs(component: str) -> None:
+    choices = ("desktop", "sidecar", "updater") if component == "all" else (component,)
+    requirement_files = {
+        "desktop": PACKAGING / "requirements-desktop-build.txt",
+        "sidecar": PACKAGING / "requirements-sidecar-build.txt",
+        "updater": PACKAGING / "requirements-updater-build.txt",
+    }
+    for name in choices:
+        prepare_env(name, requirement_files[name])
+
+
+def build_desktop(*, clean: bool) -> None:
+    if not MAIN_ICON.is_file():
+        raise FileNotFoundError(f"main application icon is missing: {MAIN_ICON}")
+    metadata = load_metadata()
+    generated = BUILD / "generated" / "version_info.txt"
+    generated.parent.mkdir(parents=True, exist_ok=True)
+    generated.write_text(
+        f"version={metadata['product_version']}\n"
+        f"build_number={metadata.get('build_number', 1)}\n"
+        f"build_date={datetime.now(timezone.utc).isoformat(timespec='seconds')}\n",
+        encoding="utf-8",
+    )
+    run_pyinstaller(
+        "desktop", ROOT / "desktop" / "localhighlightstudio.spec", DESKTOP_OUT,
+        BUILD / "desktop_work", clean=clean,
+    )
+
+
+def build_sidecar(*, clean: bool) -> None:
+    run_pyinstaller(
+        "sidecar", ROOT / "backend" / "ai-clipper-sidecar.spec", SIDECAR_OUT,
+        BUILD / "sidecar_work", clean=clean,
+    )
+
+
+def build_updater(*, clean: bool) -> None:
+    if not UPDATER_ICON.is_file():
+        raise FileNotFoundError(f"updater icon is missing: {UPDATER_ICON}")
+    run_pyinstaller(
+        "updater", PACKAGING / "updater.spec", UPDATER_OUT,
+        BUILD / "updater_work", clean=clean,
+    )
+
+
+def build_update_launcher(*, clean: bool) -> None:
+    if not UPDATER_ICON.is_file():
+        raise FileNotFoundError(f"updater icon is missing: {UPDATER_ICON}")
+    run_pyinstaller(
+        "updater", PACKAGING / "update_launcher.spec", UPDATE_LAUNCHER_OUT,
+        BUILD / "update_launcher_work", clean=clean,
+    )
 
 
 def ignore_model_cache(directory: str, names: list[str]) -> set[str]:
-    """Remove caches and documentation from the shipped model component.
-
-    In particular, CLIP's ``_cache/ViT-B-32.pt`` is a byte-for-byte duplicate
-    of the canonical ``clip/ViT-B-32.pt``.  Runtime code reads the canonical
-    path, so shipping the cache only increases the installer size.
-    """
-    ignored_names = {"_cache", "fig", "example", "readme.md", "license", ".ds_store"}
+    ignored_names = {
+        "_cache", "fig", "example", "readme.md", "license", ".ds_store",
+        ".git", ".gitkeep",
+    }
     ignored = {name for name in names if name.lower() in ignored_names}
-    # ModelScope can leave a second repository nested inside the canonical
-    # SenseVoiceSmall directory. Keep the canonical directory itself, but
-    # remove only that nested duplicate.
     if Path(directory).name.lower() == "sensevoicesmall":
         ignored.update(name for name in names if name.lower() == "sensevoicesmall")
     return ignored
 
 
-def write_manifest(release: Path) -> None:
-    """Write a small component manifest for future component-level updates."""
-    components = {}
-    for name in ("LocalHighlightStudio.exe", "sidecar", "models", "ffmpeg"):
-        path = release / name
-        if not path.exists():
+def copy_ffmpeg_runtime(target: Path) -> None:
+    source = ROOT / "tools" / "ffmpeg" / "bin"
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ("ffmpeg.exe", "ffprobe.exe"):
+        item = source / name
+        if not item.is_file():
+            raise FileNotFoundError(f"required FFmpeg binary is missing: {item}")
+        shutil.copy2(item, target / name)
+
+
+def staging_release(channel: str) -> Path:
+    return STAGING / channel / "LocalHighlightStudio"
+
+
+def assemble(channel: str) -> Path:
+    if channel not in {"standard", "offline"}:
+        raise ValueError(f"unsupported release channel: {channel}")
+    release = staging_release(channel)
+    replace_dir(release)
+    release.parent.mkdir(parents=True, exist_ok=True)
+    copy_tree(DESKTOP_OUT / "LocalHighlightStudio", release)
+    copy_tree(SIDECAR_OUT / "ai-clipper-sidecar", release / "sidecar")
+    updater = UPDATER_OUT / "updater.exe"
+    if not updater.is_file():
+        raise FileNotFoundError(f"updater build is missing: {updater}")
+    shutil.copy2(updater, release / "updater.exe")
+    copy_ffmpeg_runtime(release / "ffmpeg" / "bin")
+
+    metadata = load_metadata()
+    if metadata.get("bundle_env_file", False):
+        env_source = Path(os.getenv("LOCALHIGHLIGHTSTUDIO_ENV_FILE", str(ROOT / ".env"))).expanduser()
+        if not env_source.is_file():
+            raise FileNotFoundError(f"required runtime environment file is missing: {env_source}")
+        shutil.copy2(env_source, release / ".env")
+        log(f"bundled runtime environment file: {env_source}")
+
+    if channel == "offline":
+        models_source = Path(os.getenv("LOCALHIGHLIGHTSTUDIO_MODELS_DIR", str(ROOT / "models")))
+        copy_tree(models_source, release / "models", ignore=ignore_model_cache)
+
+    write_release_manifest(release, metadata, channel=channel)
+    log(f"assembled {channel} staging directory: {release}")
+    return release
+
+
+def security_errors(release: Path, *, allow_env: bool = False) -> list[str]:
+    errors: list[str] = []
+    for path in release.rglob("*"):
+        if not path.is_file():
             continue
-        files = list(path.rglob("*") if path.is_dir() else [path])
-        files = [item for item in files if item.is_file()]
-        components[name] = {
-            "files": len(files),
-            "bytes": sum(item.stat().st_size for item in files),
+        relative = path.relative_to(release).as_posix()
+        lower_name = path.name.lower()
+        lower_parts = {part.lower() for part in path.parts}
+        if lower_name in SENSITIVE_NAMES and not (allow_env and lower_name == ".env"):
+            errors.append(f"sensitive file: {relative}")
+        if path.suffix.lower() in FORBIDDEN_SUFFIXES:
+            errors.append(f"forbidden artifact: {relative}")
+        if "__pycache__" in lower_parts or ".pytest_cache" in lower_parts:
+            errors.append(f"cache artifact: {relative}")
+    return errors
+
+
+def desktop_boundary_errors(release: Path) -> list[str]:
+    internal = release / "_internal"
+    if not internal.is_dir():
+        return ["desktop _internal directory is missing"]
+    errors = []
+    for path in internal.rglob("*"):
+        relative_parts = {part.lower() for part in path.relative_to(internal).parts}
+        stem = path.stem.lower()
+        found = sorted(part for part in DESKTOP_FORBIDDEN_PARTS if part in relative_parts or stem == part)
+        if found:
+            errors.append(f"desktop contains backend dependency {found[0]}: {path.relative_to(release).as_posix()}")
+    return errors
+
+
+def verify_release(release: Path, channel: str | None = None) -> None:
+    required = [
+        release / "LocalHighlightStudio.exe",
+        release / "_internal",
+        release / "sidecar" / "ai-clipper-sidecar.exe",
+        release / "ffmpeg" / "bin" / "ffmpeg.exe",
+        release / "ffmpeg" / "bin" / "ffprobe.exe",
+        release / "updater.exe",
+        release / "manifest.json",
+    ]
+    errors = [f"missing required path: {path}" for path in required if not path.exists()]
+    manifest_path = release / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+    bundled_env = bool(manifest.get("bundled_env", False))
+    errors.extend(security_errors(release, allow_env=bundled_env))
+    errors.extend(desktop_boundary_errors(release))
+    if (channel or "") == "offline" and not (release / "models").is_dir():
+        errors.append("offline release is missing models")
+    if (channel or "") == "standard" and (release / "models").exists():
+        errors.append("standard release must not bundle models")
+    if (release / "config.json").exists():
+        errors.append("user config must not be stored in the installation directory")
+    if bundled_env and not (release / ".env").is_file():
+        errors.append("release manifest requires a bundled .env file")
+    if not bundled_env and (release / ".env").exists():
+        errors.append("release manifest does not allow a bundled .env file")
+    if manifest_path.is_file():
+        recorded_paths: set[str] = set()
+        for component in manifest.get("components", {}).values():
+            records = component.get("files", [])
+            errors.extend(verify_file_records(release, records))
+            recorded_paths.update(str(item.get("path", "")) for item in records)
+        actual_paths = {
+            path.relative_to(release).as_posix()
+            for path in release.rglob("*")
+            if path.is_file() and path.relative_to(release).as_posix() != "manifest.json"
         }
-    (release / "manifest.json").write_text(
-        json.dumps({"format": 1, "components": components}, indent=2),
+        for relative in sorted(actual_paths - recorded_paths):
+            errors.append(f"file is not tracked by manifest: {relative}")
+        limits = load_metadata().get("size_limits_mb", {})
+        for name, component in manifest.get("components", {}).items():
+            limit = limits.get(name)
+            if limit is not None and int(component.get("bytes", 0)) > int(limit) * 1024 * 1024:
+                errors.append(
+                    f"component size exceeds limit: {name} "
+                    f"({int(component['bytes']) / 1024 / 1024:.1f} MB > {limit} MB)"
+                )
+    if errors:
+        raise RuntimeError("release verification failed:\n- " + "\n- ".join(errors[:100]))
+    log(f"verification passed: {release}")
+
+
+def publish_directory(channel: str) -> Path:
+    source = staging_release(channel)
+    verify_release(source, channel)
+    target = DIST / ("LocalHighlightStudio" if channel == "offline" else "LocalHighlightStudio-Standard")
+    temporary = target.with_name(f".{target.name}.publishing")
+    replace_dir(temporary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, temporary)
+    verify_release(temporary, channel)
+    replace_dir(target)
+    temporary.replace(target)
+    log(f"published directory: {target}")
+    return target
+
+
+def update_dist_checksum(path: Path) -> Path:
+    """Atomically add or replace one entry in dist/SHA256SUMS.txt."""
+    path = path.resolve()
+    if not path.is_file() or path.parent != DIST.resolve():
+        raise ValueError(f"checksum target must be a file directly under dist: {path}")
+
+    checksum_file = DIST / "SHA256SUMS.txt"
+    entries: dict[str, str] = {}
+    if checksum_file.is_file():
+        for line in checksum_file.read_text(encoding="ascii").splitlines():
+            checksum, separator, name = line.partition("  ")
+            if not separator or len(checksum) != 64 or Path(name).name != name:
+                continue
+            if (DIST / name).is_file():
+                entries[name] = checksum.upper()
+    entries[path.name] = sha256_file(path).upper()
+
+    temporary = checksum_file.with_suffix(".txt.tmp")
+    temporary.write_text(
+        "".join(f"{entries[name]}  {name}\n" for name in sorted(entries)),
+        encoding="ascii",
+    )
+    temporary.replace(checksum_file)
+    log(f"updated checksums: {checksum_file}")
+    return checksum_file
+
+
+def create_archive(channel: str) -> Path:
+    release = staging_release(channel)
+    verify_release(release, channel)
+    metadata = load_metadata()
+    output = DIST / (
+        f"LocalHighlightStudio-{channel}-{metadata['product_version']}-windows-x64.zip"
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_suffix(output.suffix + ".tmp")
+    temporary.unlink(missing_ok=True)
+    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        for path in sorted(release.rglob("*")):
+            if path.is_file():
+                archive.write(path, (Path("LocalHighlightStudio") / path.relative_to(release)).as_posix())
+    with zipfile.ZipFile(temporary) as archive:
+        corrupt_member = archive.testzip()
+        if corrupt_member:
+            raise RuntimeError(f"portable archive contains a corrupt file: {corrupt_member}")
+    temporary.replace(output)
+    update_dist_checksum(output)
+    log(f"portable archive: {output}")
+    return output
+
+
+def create_update_package(
+    component: str,
+    release: Path | None = None,
+    base_manifest_path: Path | None = None,
+    *,
+    publish_to_feed: bool = True,
+    allow_updater: bool = False,
+) -> Path:
+    if component not in COMPONENT_ROOTS:
+        raise ValueError(f"unknown component: {component}")
+    if component == "updater" and not allow_updater:
+        raise ValueError("updater.exe can only be replaced by the external one-click update bridge")
+    release = release or staging_release("standard")
+    manifest = json.loads((release / "manifest.json").read_text(encoding="utf-8"))
+    component_manifest = manifest.get("components", {}).get(component)
+    if not component_manifest:
+        raise ValueError(f"component is not present in release manifest: {component}")
+    remove: list[str] = []
+    from_version = ""
+    if base_manifest_path:
+        base = json.loads(base_manifest_path.read_text(encoding="utf-8"))
+        old_component = base.get("components", {}).get(component, {})
+        from_version = str(old_component.get("version", ""))
+        old_files = {str(item["path"]) for item in old_component.get("files", [])}
+        new_files = {str(item["path"]) for item in component_manifest["files"]}
+        remove = sorted(old_files - new_files)
+    metadata = {
+        "format": 1,
+        "product": manifest["product"],
+        "product_version": manifest["product_version"],
+        "protocol_version": manifest["protocol_version"],
+        "component": component,
+        "from_version": from_version,
+        "component_version": component_manifest["version"],
+        "component_sha256": component_manifest["sha256"],
+        "files": component_manifest["files"],
+        "remove": remove,
+    }
+    version_label = str(component_manifest["version"])
+    transition = f"{from_version}-to-{version_label}" if from_version else version_label
+    output = DIST / "updates" / f"{component}-{transition}-windows-x64.zip"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.unlink(missing_ok=True)
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        archive.writestr("update-manifest.json", json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
+        for path in iter_files(release, COMPONENT_ROOTS[component]):
+            archive.write(path, (Path("payload") / path.relative_to(release)).as_posix())
+    checksum = sha256_file(output)
+    output.with_suffix(output.suffix + ".sha256").write_text(f"{checksum}  {output.name}\n", encoding="ascii")
+    if publish_to_feed:
+        feed_path = output.parent / "release-feed.json"
+        feed = json.loads(feed_path.read_text(encoding="utf-8")) if feed_path.is_file() else {
+            "format": 1,
+            "product": manifest["product"],
+            "product_version": manifest["product_version"],
+            "protocol_version": manifest["protocol_version"],
+            "components": {},
+        }
+        feed["product_version"] = manifest["product_version"]
+        feed["protocol_version"] = manifest["protocol_version"]
+        package_entry = {
+            "version": component_manifest["version"],
+            "url": output.name,
+            "bytes": output.stat().st_size,
+            "sha256": checksum,
+            "from_version": from_version,
+        }
+        previous = feed.setdefault("components", {}).get(component, {})
+        packages = list(previous.get("packages", [])) if isinstance(previous, dict) else []
+        packages = [
+            item for item in packages
+            if not (
+                str(item.get("from_version", "")) == from_version
+                and str(item.get("version", "")) == version_label
+            )
+        ]
+        packages.append(package_entry)
+        feed["components"][component] = {**package_entry, "packages": packages}
+        feed_path.write_text(json.dumps(feed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    log(f"component update package: {output}")
+    return output
+
+
+def create_update_bundle(
+    components: tuple[str, ...],
+    release: Path,
+    base_manifest_path: Path,
+    launcher_executable: Path | None = None,
+) -> Path:
+    """Create the user-facing one-click ZIP from verified component packages."""
+    if not base_manifest_path.is_file():
+        raise FileNotFoundError(f"base manifest is missing: {base_manifest_path}")
+    verify_release(release, json.loads((release / "manifest.json").read_text(encoding="utf-8")).get("channel"))
+    current = json.loads((release / "manifest.json").read_text(encoding="utf-8"))
+    base = json.loads(base_manifest_path.read_text(encoding="utf-8"))
+    if base.get("product") != current.get("product"):
+        raise ValueError("base and target manifests belong to different products")
+    from_version = str(base.get("product_version") or "")
+    target_version = str(current.get("product_version") or "")
+    if not from_version or not target_version or from_version == target_version:
+        raise ValueError("update bundle requires different source and target versions")
+
+    launcher = launcher_executable or (UPDATE_LAUNCHER_OUT / "LocalHighlightStudio-Update.exe")
+    if not launcher.is_file():
+        raise FileNotFoundError(
+            f"one-click update launcher is missing: {launcher}; run build-update-launcher first"
+        )
+
+    selected = tuple(dict.fromkeys(components))
+    if not selected:
+        raise ValueError("update bundle has no components")
+    packages = [
+        create_update_package(
+            name,
+            release,
+            base_manifest_path,
+            publish_to_feed=False,
+            allow_updater=name == "updater",
+        )
+        for name in selected
+    ]
+
+    bundle_root = DIST / "updates" / f".bundle-{from_version}-to-{target_version}"
+    replace_dir(bundle_root)
+    package_dir = bundle_root / "packages"
+    package_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(launcher, bundle_root / "LocalHighlightStudio-Update.exe")
+    component_entries = []
+    for package in packages:
+        target = package_dir / package.name
+        shutil.copy2(package, target)
+        with zipfile.ZipFile(package) as archive:
+            update = json.loads(archive.read("update-manifest.json"))
+        component_entries.append({
+            "component": update["component"],
+            "version": update["component_version"],
+            "package": (Path("packages") / package.name).as_posix(),
+            "bytes": target.stat().st_size,
+            "sha256": sha256_file(target),
+        })
+    bundle_manifest = {
+        "format": 1,
+        "product": current["product"],
+        "target_version": target_version,
+        "accepted_product_versions": [from_version],
+        "components": component_entries,
+    }
+    (bundle_root / "update-bundle.json").write_text(
+        json.dumps(bundle_manifest, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
+    output = DIST / f"LocalHighlightStudio-Update-{from_version}-to-{target_version}-windows-x64.zip"
+    temporary = output.with_suffix(output.suffix + ".tmp")
+    temporary.unlink(missing_ok=True)
+    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        for path in sorted(bundle_root.rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(bundle_root).as_posix())
+    with zipfile.ZipFile(temporary) as archive:
+        corrupt_member = archive.testzip()
+        if corrupt_member:
+            raise RuntimeError(f"update bundle contains a corrupt file: {corrupt_member}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary.replace(output)
+    replace_dir(bundle_root)
+    update_dist_checksum(output)
+    log(f"one-click update bundle: {output}")
+    return output
 
-def create_payload_archive(release: Path, archive_path: Path) -> None:
-    """Create the offline payload that will be appended to the small launcher."""
-    if archive_path.exists():
-        archive_path.unlink()
-    archive_path.parent.mkdir(parents=True, exist_ok=True)
-    # Use the fastest deflate level.  The payload is extracted only once on
-    # the user's machine, so this keeps the offline package reasonably small
-    # without making the first-run extraction needlessly CPU-heavy.
-    with zipfile.ZipFile(
-        archive_path,
-        "w",
-        compression=zipfile.ZIP_DEFLATED,
-        compresslevel=1,
-    ) as archive:
-        for source in sorted(release.rglob("*")):
-            if source.is_file():
-                archive.write(source, source.relative_to(release).as_posix())
+
+def find_iscc() -> Path:
+    configured = os.getenv("INNO_SETUP_COMPILER", "").strip()
+    candidates = [Path(configured)] if configured else []
+    candidates.extend([
+        Path(os.getenv("LOCALAPPDATA", "")) / "Programs" / "Inno Setup 6" / "ISCC.exe",
+        Path(os.getenv("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Inno Setup 6" / "ISCC.exe",
+        Path(os.getenv("ProgramFiles", "C:/Program Files")) / "Inno Setup 6" / "ISCC.exe",
+    ])
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError("Inno Setup 6 compiler not found; set INNO_SETUP_COMPILER")
 
 
-def append_payload(launcher: Path, payload: Path, target: Path) -> None:
-    """Append the ZIP payload to the launcher executable."""
-    if target.exists():
-        target.unlink()
-    with target.open("wb") as output:
-        with launcher.open("rb") as source:
-            shutil.copyfileobj(source, output, length=1024 * 1024)
-        with payload.open("rb") as source:
-            shutil.copyfileobj(source, output, length=1024 * 1024)
+def build_installer(channel: str) -> Path:
+    if not SETUP_ICON.is_file():
+        raise FileNotFoundError(f"installer icon is missing: {SETUP_ICON}")
+    release = staging_release(channel)
+    verify_release(release, channel)
+    metadata = load_metadata()
+    temporary_output_dir = BUILD / "installer" / channel
+    replace_dir(temporary_output_dir)
+    temporary_output_dir.mkdir(parents=True, exist_ok=True)
+    run([
+        str(find_iscc()),
+        f"/DMyAppVersion={metadata['product_version']}",
+        f"/DMyBuildNumber={metadata.get('build_number', 1)}",
+        f"/DSourceDir={release}",
+        f"/DReleaseChannel={channel}",
+        f"/DOutputDir={temporary_output_dir}",
+        str(PACKAGING / "LocalHighlightStudio.iss"),
+    ])
+    output_name = (
+        f"LocalHighlightStudio-{channel}-Setup-"
+        f"{metadata['product_version']}-windows-x64.exe"
+    )
+    temporary_output = temporary_output_dir / output_name
+    if not temporary_output.is_file():
+        raise FileNotFoundError(
+            f"Inno Setup did not create the expected installer: {temporary_output}"
+        )
+    DIST.mkdir(parents=True, exist_ok=True)
+    output = DIST / output_name
+    temporary_output.replace(output)
+    update_dist_checksum(output)
+    log(f"installer: {output}")
+    return output
+
+
+def clean(scope: str) -> None:
+    targets = {
+        "desktop": [DESKTOP_OUT, BUILD / "desktop_work"],
+        "sidecar": [SIDECAR_OUT, BUILD / "sidecar_work"],
+        "updater": [UPDATER_OUT, UPDATE_LAUNCHER_OUT, BUILD / "updater_work", BUILD / "update_launcher_work"],
+        "staging": [STAGING],
+    }
+    selected = [item for values in targets.values() for item in values] if scope == "all" else targets[scope]
+    for path in selected:
+        replace_dir(path)
+    log(f"cleaned: {scope}")
+
+
+def build_all(channel: str, *, clean_build: bool, installer: bool, archive: bool) -> None:
+    build_desktop(clean=clean_build)
+    build_sidecar(clean=clean_build)
+    build_updater(clean=clean_build)
+    release = assemble(channel)
+    verify_release(release, channel)
+    publish_directory(channel)
+    if archive:
+        create_archive(channel)
+    if installer:
+        build_installer(channel)
+
+
+def make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Build LocalHighlightStudio Windows releases")
+    parser.add_argument(
+        "command", nargs="?", default="all",
+        choices=[
+            "all", "prepare-envs", "clean", "build-desktop", "build-sidecar",
+            "build-updater", "build-update-launcher", "assemble", "verify", "publish", "archive",
+            "update-package", "update-bundle", "installer",
+        ],
+    )
+    parser.add_argument("--channel", choices=["standard", "offline"], default="offline")
+    parser.add_argument("--component", choices=["all", "desktop", "sidecar", "updater", "ffmpeg", "models"], default="all")
+    parser.add_argument("--release-dir", type=Path)
+    parser.add_argument("--base-manifest", type=Path, help="older release manifest used to list removed files")
+    parser.add_argument("--clean-build", action="store_true", help="pass --clean to PyInstaller")
+    parser.add_argument("--installer", action="store_true", help="also compile the Inno Setup installer")
+    parser.add_argument("--archive", action="store_true", help="also create a portable ZIP")
+    parser.add_argument("--full", action="store_true", help=argparse.SUPPRESS)
+    return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     if sys.platform != "win32":
         raise SystemExit("Windows builds must be run on Windows.")
-
-    parser = argparse.ArgumentParser(description="Build LocalHighlightStudio Windows releases")
-    parser.add_argument(
-        "--full",
-        action="store_true",
-        help="also create the optional appended-payload single-file launcher",
-    )
-    args = parser.parse_args(argv)
-
-    required = [
-        ROOT / "backend" / "ai-clipper-sidecar.spec",
-        ROOT / "desktop" / "localhighlightstudio.spec",
-        ROOT / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe",
-        ROOT / "tools" / "ffmpeg" / "bin" / "ffprobe.exe",
-    ]
-    for path in required:
-        if not path.exists():
-            raise FileNotFoundError(f"Required build input is missing: {path}")
-
-    replace_dir(PYINSTALLER_DIST)
-    replace_dir(RELEASE)
-    BUILD.mkdir(exist_ok=True)
-    DIST.mkdir(exist_ok=True)
-
-    run(
-        PYINSTALLER
-        + [
-            str(ROOT / "backend" / "ai-clipper-sidecar.spec"),
-            "--distpath", str(SIDECAR_OUT),
-            "--workpath", str(BUILD / "sidecar_work"),
-            "--noconfirm", "--clean",
-        ],
-        ROOT / "backend",
-    )
-    run(
-        PYINSTALLER
-        + [
-            str(ROOT / "desktop" / "localhighlightstudio.spec"),
-            "--distpath", str(DESKTOP_OUT),
-            "--workpath", str(BUILD / "desktop_work"),
-            "--noconfirm", "--clean",
-        ],
-        ROOT / "desktop",
-    )
-
-    copy_tree(DESKTOP_OUT / "LocalHighlightStudio", RELEASE)
-    copy_tree(SIDECAR_OUT / "ai-clipper-sidecar", RELEASE / "sidecar")
-    models_source = Path(
-        os.getenv("LOCALHIGHLIGHTSTUDIO_MODELS_DIR", str(ROOT / "models"))
-    )
-    if not models_source.is_dir():
-        raise FileNotFoundError(f"Required bundled models directory is missing: {models_source}")
-    copy_tree(models_source, RELEASE / "models", ignore=ignore_model_cache)
-    print(f"[INFO] bundled models copied from {models_source}")
-    copy_ffmpeg_runtime(ROOT / "tools" / "ffmpeg" / "bin", RELEASE / "ffmpeg" / "bin")
-    # .env is a user-editable runtime secret/config file. It is intentionally
-    # copied only into the local release directory (and remains ignored by
-    # Git), so the frozen desktop process can load it and pass DEEPSEEK_API_KEY
-    # to the sidecar. Never embed it into a single-file payload or source code.
-    env_source = Path(
-        os.getenv("LOCALHIGHLIGHTSTUDIO_ENV_FILE", str(ROOT / ".env"))
-    ).expanduser()
-    if env_source.is_file():
-        shutil.copy2(env_source, RELEASE / ".env")
-        print(f"[INFO] runtime environment copied from {env_source}")
+    args = make_parser().parse_args(argv)
+    if args.full:
+        log("--full is deprecated; generating the offline channel and portable archive")
+        args.channel = "offline"
+        args.archive = True
+    if args.command == "prepare-envs":
+        prepare_envs(args.component)
+    elif args.command == "clean":
+        clean(args.component if args.component in {"desktop", "sidecar", "updater"} else "all")
+    elif args.command == "build-desktop":
+        build_desktop(clean=args.clean_build)
+    elif args.command == "build-sidecar":
+        build_sidecar(clean=args.clean_build)
+    elif args.command == "build-updater":
+        build_updater(clean=args.clean_build)
+    elif args.command == "build-update-launcher":
+        build_update_launcher(clean=args.clean_build)
+    elif args.command == "assemble":
+        assemble(args.channel)
+    elif args.command == "verify":
+        verify_release(args.release_dir or staging_release(args.channel), args.channel)
+    elif args.command == "publish":
+        publish_directory(args.channel)
+    elif args.command == "archive":
+        create_archive(args.channel)
+    elif args.command == "update-package":
+        if args.component in {"all", "ffmpeg", "models", "desktop", "sidecar", "updater"}:
+            names = ("desktop", "sidecar", "ffmpeg", "models") if args.component == "all" else (args.component,)
+            for name in names:
+                release = args.release_dir or staging_release(args.channel)
+                if any((release / entry).exists() for entry in COMPONENT_ROOTS[name]):
+                    create_update_package(name, release, args.base_manifest)
+    elif args.command == "update-bundle":
+        if not args.base_manifest:
+            raise SystemExit("update-bundle requires --base-manifest")
+        names = ("desktop", "sidecar", "updater") if args.component == "all" else (args.component,)
+        unsupported = set(names) - {"desktop", "sidecar", "updater", "ffmpeg", "models"}
+        if unsupported:
+            raise SystemExit(f"unsupported bundle component: {sorted(unsupported)[0]}")
+        create_update_bundle(
+            names,
+            args.release_dir or staging_release(args.channel),
+            args.base_manifest,
+        )
+    elif args.command == "installer":
+        build_installer(args.channel)
     else:
-        print(f"[WARN] runtime environment file is missing: {env_source}")
-    (RELEASE / "config.json").write_text(
-        '{"api_key":"","input_dir":"","ending_folder":""}\n',
-        encoding="utf-8",
-    )
-    write_manifest(RELEASE)
-    if not args.full:
-        # Avoid leaving the previous full-package artifact beside the onedir
-        # release, where users could accidentally launch the wrong package.
-        stale_full = DIST / "LocalHighlightStudio.exe"
-        if stale_full.exists():
-            stale_full.unlink()
-        print(f"[OK] onedir release ready: {RELEASE}")
-        return 0
-
-    # Optional single-file launcher. Models are deliberately outside the payload.
-    full_dir = BUILD / "full_dist"
-    payload = BUILD / "LocalHighlightStudio-payload.zip"
-    replace_dir(full_dir)
-    if payload.exists():
-        payload.unlink()
-    create_payload_archive(RELEASE, payload)
-    run(
-        PYINSTALLER
-        + [
-            str(ROOT / "desktop" / "full_launcher.spec"),
-            "--distpath", str(full_dir),
-            "--workpath", str(BUILD / "full_work"),
-            "--noconfirm", "--clean",
-        ],
-        ROOT / "desktop",
-    )
-    full_exe = full_dir / "LocalHighlightStudio-Full.exe"
-    target = DIST / "LocalHighlightStudio.exe"
-    append_payload(full_exe, payload, target)
-    old_target = DIST / "LocalHighlightStudio-Full.exe"
-    if old_target.exists():
-        old_target.unlink()
-    replace_dir(full_dir)
-    payload.unlink()
-    replace_dir(RELEASE)
-    print(f"[OK] full release ready: {target}")
+        build_all(args.channel, clean_build=args.clean_build, installer=args.installer, archive=args.archive)
     return 0
 
 

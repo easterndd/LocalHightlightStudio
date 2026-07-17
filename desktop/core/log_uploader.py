@@ -44,7 +44,7 @@ class LogUploader:
                             return line.strip().split('=')[1]
             except Exception:
                 pass
-        return "1.0.0"
+        return "1.0.1"
 
     def upload_log_file(self, log_file_path: str) -> bool:
         """上传单个日志文件"""

@@ -4,6 +4,8 @@
 
 import json
 import os
+import re
+from datetime import date
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -21,13 +23,13 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStyle,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from core.api_client import is_api_key_dev_skip_enabled
 from ui.design_system import Spacing, FontSize, ControlSize, Radius, Icon
+from ui.widgets.styled_controls import StyledCheckBox, StyledRadioButton
 
 
 OUTPUT_RESOLUTION_PRESETS = {
@@ -56,6 +58,30 @@ OUTPUT_RESOLUTION_PRESET_OPTIONS = [
     ("横屏 16:9 · 1920 × 1080", "landscape_1080p"),
 ]
 
+FINAL_VIDEO_BITRATE_MIN_KBPS = 800
+FINAL_VIDEO_BITRATE_MAX_KBPS = 50000
+DEFAULT_FINAL_VIDEO_BITRATE_KBPS = 4000
+_USER_NAME_INVALID_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def sanitize_user_name_input(raw: str | None) -> str:
+    """Return a Windows-safe value for the delivery filename name field."""
+    source = str(raw or "")
+    cleaned = _USER_NAME_INVALID_RE.sub("_", source)
+    cleaned = re.sub(r"_+", "_", cleaned).strip(" .")
+    if cleaned and not cleaned.strip("_") and "_" not in source:
+        return "name"
+    return cleaned[:32].rstrip(" .") or "name"
+
+
+def build_output_filename_preview(raw_user_name: str | None, today: date | None = None) -> str:
+    """Build the live preview shown by the desktop output settings card."""
+    current = today or date.today()
+    return (
+        "素代-GZXY-示例剧名-原片-"
+        f"{current.strftime('%m%d')}-{sanitize_user_name_input(raw_user_name)}-ABCD-接8.mp4"
+    )
+
 
 class ConfigPanel(QWidget):
     config_changed = pyqtSignal()
@@ -77,24 +103,28 @@ class ConfigPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(Spacing.SM)
 
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(Spacing.SM)
-        grid.setVerticalSpacing(Spacing.SM)
-        grid.addWidget(self._build_episode_card(), 0, 0)
-        grid.addWidget(self._build_output_card(), 0, 1)
-        grid.addWidget(self._build_ending_card(), 0, 2)
-        grid.addWidget(self._build_duration_card(), 1, 0)
-        grid.addWidget(self._build_resolution_card(), 1, 1)
-        grid.addWidget(self._build_watermark_card(), 1, 2)
-        grid.addWidget(self._build_mode_card(), 2, 0, 1, 3)
-        grid.setColumnStretch(0, 5)
-        grid.setColumnStretch(1, 4)
-        grid.setColumnStretch(2, 4)
-        grid.setRowStretch(0, 0)
-        grid.setRowStretch(1, 0)
-        grid.setRowStretch(2, 0)
-        root.addLayout(grid)
+        self.config_grid = QGridLayout()
+        self.config_grid.setContentsMargins(0, 0, 0, 0)
+        self.config_grid.setHorizontalSpacing(Spacing.SM)
+        self.config_grid.setVerticalSpacing(Spacing.SM)
+        self.episode_card = self._build_episode_card()
+        self.output_card = self._build_output_card()
+        self.ending_card = self._build_ending_card()
+        self.duration_card = self._build_duration_card()
+        self.resolution_card = self._build_resolution_card()
+        self.watermark_card = self._build_watermark_card()
+        self.mode_card = self._build_mode_card()
+        self._config_cards = [
+            self.episode_card,
+            self.output_card,
+            self.ending_card,
+            self.duration_card,
+            self.resolution_card,
+            self.watermark_card,
+            self.mode_card,
+        ]
+        self._layout_config_cards(compact=False)
+        root.addLayout(self.config_grid)
         root.addStretch(1)
 
         self._refresh_watermark_template_label()
@@ -103,10 +133,13 @@ class ConfigPanel(QWidget):
     def _card(self, title: str) -> tuple[QFrame, QVBoxLayout]:
         card = QFrame()
         card.setObjectName("configCard")
-        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        # Keep cards compact.  The grid aligns cards in each row, while the
+        # card itself follows its content so the lower mode selector is not
+        # pushed behind the process bar on smaller Windows displays.
+        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(*Spacing.CARD_PADDING)
-        layout.setSpacing(Spacing.CARD_SPACING)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(4)
         title_label = QLabel(title)
         title_label.setObjectName("cardTitle")
         title_label.setFont(self._create_font(FontSize.CARD_TITLE, 600))
@@ -209,9 +242,55 @@ class ConfigPanel(QWidget):
         output_row.setSpacing(Spacing.FORM_ROW_SPACING)
         output_row.addWidget(self.output_dir_edit, 1)
         output_row.addWidget(output_btn)
-        layout.addStretch(1)
-        layout.addLayout(self._row("输出目录", self._wrap_layout(output_row)))
-        layout.addStretch(1)
+        layout.addLayout(
+            self._row("输出目录", self._wrap_layout(output_row), label_width=72)
+        )
+
+        self.user_name_edit = QLineEdit()
+        self.user_name_edit.setObjectName("userNameEdit")
+        self.user_name_edit.setPlaceholderText("name")
+        self.user_name_edit.setMaxLength(32)
+        self.user_name_edit.setFixedHeight(ControlSize.INPUT_DEFAULT)
+        self.user_name_edit.setFont(self._create_font(FontSize.INPUT_TEXT))
+        self.user_name_edit.setAccessibleName("最终视频文件名标识")
+        self.user_name_edit.setToolTip("替换最终文件名中的 name 字段；非法文件名字符会自动替换为下划线")
+        self.user_name_edit.textChanged.connect(self._refresh_output_filename_preview)
+        self.user_name_edit.editingFinished.connect(self._commit_user_name)
+        layout.addLayout(
+            self._row("文件名标识", self.user_name_edit, label_width=72)
+        )
+
+        self.final_video_bitrate_spin = QSpinBox()
+        self.final_video_bitrate_spin.setObjectName("finalVideoBitrateSpin")
+        self.final_video_bitrate_spin.setRange(
+            FINAL_VIDEO_BITRATE_MIN_KBPS,
+            FINAL_VIDEO_BITRATE_MAX_KBPS,
+        )
+        self.final_video_bitrate_spin.setSingleStep(100)
+        self.final_video_bitrate_spin.setValue(DEFAULT_FINAL_VIDEO_BITRATE_KBPS)
+        self.final_video_bitrate_spin.setSuffix(" kbps")
+        self.final_video_bitrate_spin.setFixedHeight(ControlSize.INPUT_DEFAULT)
+        self.final_video_bitrate_spin.setFixedWidth(132)
+        self.final_video_bitrate_spin.setFont(self._create_font(FontSize.INPUT_TEXT))
+        self.final_video_bitrate_spin.setAccessibleName("最终视频码率")
+        self.final_video_bitrate_spin.setToolTip("在最后的水印编码阶段应用到完整高光视频")
+        self.final_video_bitrate_spin.valueChanged.connect(self._on_value_changed)
+        layout.addLayout(
+            self._row("最终视频码率", self.final_video_bitrate_spin, label_width=72)
+        )
+
+        self.output_filename_preview = QLabel()
+        self.output_filename_preview.setObjectName("hintLabel")
+        self.output_filename_preview.setFont(self._create_font(FontSize.HINT_TEXT))
+        self.output_filename_preview.setWordWrap(True)
+        self.output_filename_preview.setMinimumHeight(18)
+        self.output_filename_preview.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
+        self.output_filename_preview.setAccessibleName("最终视频文件名实时预览")
+        layout.addWidget(self.output_filename_preview)
+        self._refresh_output_filename_preview()
         return card
 
     def _build_duration_card(self) -> QFrame:
@@ -227,7 +306,7 @@ class ConfigPanel(QWidget):
         max_label = QLabel("最长时长")
         max_label.setFont(self._create_font(FontSize.BASE, 500))
         max_label.setFixedHeight(16)
-        count_label = QLabel("期望输出数量")
+        count_label = QLabel("准确输出数量")
         count_label.setFont(self._create_font(FontSize.BASE, 500))
         count_label.setFixedHeight(16)
         limit_label = QLabel("(上限50)")
@@ -260,6 +339,7 @@ class ConfigPanel(QWidget):
         self.output_number_spin.setFixedHeight(ControlSize.INPUT_DEFAULT)
         self.output_number_spin.setFixedWidth(ControlSize.SPINBOX_SHORT)
         self.output_number_spin.setFont(self._create_font(FontSize.INPUT_TEXT))
+        self.output_number_spin.setToolTip("每部剧必须成功生成的最终视频数量；无法补齐时该剧任务会失败")
         self.output_number_spin.valueChanged.connect(self._on_value_changed)
         self.output_number_spin.valueChanged.connect(lambda *_: self._refresh_duration_bucket_hint())
 
@@ -282,7 +362,7 @@ class ConfigPanel(QWidget):
         hint.setObjectName("hintLabel")
         hint.setFont(self._create_font(FontSize.HINT_TEXT))
         hint.setWordWrap(True)
-        hint.setMinimumHeight(18)
+        hint.setMinimumHeight(34)
         layout.addWidget(hint)
         self._refresh_duration_bucket_hint()
         return card
@@ -290,9 +370,12 @@ class ConfigPanel(QWidget):
     def _build_resolution_card(self) -> QFrame:
         card, layout = self._card("输出分辨率")
         self.resolution_group = QButtonGroup(self)
-        self.resolution_source_radio = QRadioButton("原始短视频（推荐）")
-        self.resolution_preset_radio = QRadioButton("预设尺寸")
-        self.resolution_custom_radio = QRadioButton("自定义尺寸")
+        self.resolution_source_radio = StyledRadioButton("原始短视频（推荐）")
+        self.resolution_preset_radio = StyledRadioButton("预设尺寸")
+        self.resolution_custom_radio = StyledRadioButton("自定义尺寸")
+        self.resolution_source_radio.setObjectName("resolutionSourceRadio")
+        self.resolution_preset_radio.setObjectName("resolutionPresetRadio")
+        self.resolution_custom_radio.setObjectName("resolutionCustomRadio")
 
         for radio in (self.resolution_source_radio, self.resolution_preset_radio, self.resolution_custom_radio):
             self.resolution_group.addButton(radio)
@@ -380,14 +463,19 @@ class ConfigPanel(QWidget):
         row = QHBoxLayout()
         row.setSpacing(Spacing.SM)
         for index, (text, _, icon_name) in enumerate(modes):
-            button = QToolButton()
+            # QPushButton centers its combined icon/text label. QToolButton's
+            # TextBesideIcon paint path ignores the stylesheet text alignment
+            # and leaves these mode choices visually anchored to the left.
+            button = QPushButton()
             button.setText(text)
             button.setObjectName("modeButton")
             button.setCheckable(True)
             button.setIcon(self.style().standardIcon(icon_name))
             button.setIconSize(QSize(16, 16))
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-            button.setFixedHeight(64)
+            # Keep the four mode choices fully visible in the compact desktop
+            # layout.  The labels are three short lines, so 54px leaves enough
+            # breathing room without pushing the card beneath the process bar.
+            button.setFixedHeight(54)
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             button.setFont(self._create_font(FontSize.SM))
             self.mode_group.addButton(button, index)
@@ -401,7 +489,7 @@ class ConfigPanel(QWidget):
         self.highlight_mode_hint.setObjectName("hintLabel")
         self.highlight_mode_hint.setWordWrap(True)
         self.highlight_mode_hint.setFont(self._create_font(FontSize.HINT_TEXT))
-        self.highlight_mode_hint.setFixedHeight(18)
+        self.highlight_mode_hint.setFixedHeight(16)
         layout.addWidget(self.highlight_mode_hint)
 
         self.gpu_combo = QSpinBox()
@@ -458,7 +546,7 @@ class ConfigPanel(QWidget):
         body.addWidget(preview)
 
         detail = QVBoxLayout()
-        detail.setSpacing(Spacing.SM)
+        detail.setSpacing(4)
         self.watermark_template_path_label = QLabel()
         self.watermark_template_path_label.setObjectName("watermarkTemplateLabel")
         self.watermark_template_path_label.setWordWrap(True)
@@ -469,12 +557,13 @@ class ConfigPanel(QWidget):
         btn_row.setSpacing(Spacing.SM)
         self.edit_btn = QPushButton("编辑模板")
         self.edit_btn.setObjectName("ghostButton")
-        self.edit_btn.setFixedHeight(ControlSize.BUTTON_DEFAULT)
+        self.edit_btn.setFixedSize(96, 24)
         self.edit_btn.setFont(self._create_font(FontSize.BUTTON_TEXT, 500))
         self.edit_btn.clicked.connect(self.on_open_watermark_editor)
         btn_row.addWidget(self.edit_btn)
 
-        self.watermark_enabled_check = QCheckBox("启用水印")
+        self.watermark_enabled_check = StyledCheckBox("启用水印")
+        self.watermark_enabled_check.setObjectName("watermarkEnabledCheck")
         self.watermark_enabled_check.setChecked(True)
         self.watermark_enabled_check.setFont(self._create_font(FontSize.BASE))
         self.watermark_enabled_check.stateChanged.connect(lambda *_: self._on_value_changed())
@@ -502,6 +591,20 @@ class ConfigPanel(QWidget):
     def _on_value_changed(self):
         if not self._suppress_changes:
             self.config_changed.emit()
+
+    def _refresh_output_filename_preview(self, *_):
+        if not hasattr(self, "output_filename_preview"):
+            return
+        preview = build_output_filename_preview(self.user_name_edit.text())
+        self.output_filename_preview.setText(f"预览：{preview}")
+        self.output_filename_preview.setToolTip(preview)
+
+    def _commit_user_name(self):
+        cleaned = sanitize_user_name_input(self.user_name_edit.text())
+        if self.user_name_edit.text() != cleaned:
+            self.user_name_edit.setText(cleaned)
+        self._refresh_output_filename_preview()
+        self._on_value_changed()
 
     @staticmethod
     def _split_output_count(output_number: int) -> tuple[int, int, int]:
@@ -534,16 +637,50 @@ class ConfigPanel(QWidget):
             return f"{value:.1f}".rstrip("0").rstrip(".")
 
         self.duration_bucket_hint.setText(
-            "时长档位分配（不是评分，约 30% / 50% / 20%）："
+            f"必须生成 {self.output_number_spin.value()} 个；单片失败自动补位，无法补齐则该剧任务失败。\n"
+            "时长分档（约 30% / 50% / 20%）："
             f"A {a} 个（{fmt(minimum)}–{fmt(a_max)} 分钟）｜"
             f"B {b} 个（{fmt(a_max)}–{fmt(b_max)} 分钟）｜"
             f"C {c} 个（{fmt(b_max)}–{fmt(maximum)} 分钟）"
         )
 
+    def _layout_config_cards(self, compact: bool) -> None:
+        for card in getattr(self, "_config_cards", []):
+            self.config_grid.removeWidget(card)
+
+        for column in range(3):
+            self.config_grid.setColumnStretch(column, 0)
+
+        if compact:
+            self.config_grid.addWidget(self.episode_card, 0, 0)
+            self.config_grid.addWidget(self.output_card, 0, 1)
+            self.config_grid.addWidget(self.duration_card, 1, 0)
+            self.config_grid.addWidget(self.resolution_card, 1, 1)
+            self.config_grid.addWidget(self.ending_card, 2, 0)
+            self.config_grid.addWidget(self.watermark_card, 2, 1)
+            self.config_grid.addWidget(self.mode_card, 3, 0, 1, 2)
+            self.config_grid.setColumnStretch(0, 1)
+            self.config_grid.setColumnStretch(1, 1)
+        else:
+            self.config_grid.addWidget(self.episode_card, 0, 0)
+            self.config_grid.addWidget(self.output_card, 0, 1)
+            self.config_grid.addWidget(self.ending_card, 0, 2)
+            self.config_grid.addWidget(self.duration_card, 1, 0)
+            self.config_grid.addWidget(self.resolution_card, 1, 1)
+            self.config_grid.addWidget(self.watermark_card, 1, 2)
+            self.config_grid.addWidget(self.mode_card, 2, 0, 1, 3)
+            self.config_grid.setColumnStretch(0, 4)
+            self.config_grid.setColumnStretch(1, 5)
+            self.config_grid.setColumnStretch(2, 4)
+
+        self.config_grid.invalidate()
+        self.updateGeometry()
+
     def set_compact_mode(self, compact: bool):
         if self._compact_mode == compact:
             return
         self._compact_mode = compact
+        self._layout_config_cards(compact)
 
     def _current_output_resolution_mode(self) -> str:
         if self.resolution_preset_radio.isChecked():
@@ -605,6 +742,8 @@ class ConfigPanel(QWidget):
             "api_key": self.api_key,
             "ending_folder": self.ending_folder_edit.text(),
             "output_dir": self.output_dir_edit.text().strip(),
+            "user_name": sanitize_user_name_input(self.user_name_edit.text()),
+            "final_video_bitrate_kbps": self.final_video_bitrate_spin.value(),
             "duration_max": float(self.duration_max_spin.value()),
             "duration_min": float(self.duration_min_spin.value()),
             "output_number": self.output_number_spin.value(),
@@ -636,6 +775,23 @@ class ConfigPanel(QWidget):
                     ending_folder = os.path.dirname(legacy_ending_video)
             self.ending_folder_edit.setText(ending_folder)
             self.output_dir_edit.setText(str(config.get("output_dir", "") or ""))
+            self.user_name_edit.setText(sanitize_user_name_input(config.get("user_name", "name")))
+            self.final_video_bitrate_spin.setValue(
+                max(
+                    FINAL_VIDEO_BITRATE_MIN_KBPS,
+                    min(
+                        int(
+                            config.get(
+                                "final_video_bitrate_kbps",
+                                config.get("video_bitrate_target_kbps", DEFAULT_FINAL_VIDEO_BITRATE_KBPS),
+                            )
+                            or DEFAULT_FINAL_VIDEO_BITRATE_KBPS
+                        ),
+                        FINAL_VIDEO_BITRATE_MAX_KBPS,
+                    ),
+                )
+            )
+            self._refresh_output_filename_preview()
             self.duration_max_spin.setValue(int(round(config.get("duration_max", 14.0))))
             self.duration_min_spin.setValue(int(round(config.get("duration_min", 2.0))))
             self.output_number_spin.setValue(min(50, int(config.get("output_number", 18))))

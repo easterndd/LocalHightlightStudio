@@ -7,9 +7,10 @@ import math
 import os
 import sys
 import threading
+from pathlib import Path
 import requests
 from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QMenuBar, QMenu, QStatusBar,
     QMessageBox, QFileDialog, QPushButton, QTabWidget,
     QDialog,
@@ -31,6 +32,14 @@ from core.api_job_controller import ApiJobController
 from core.local_backend_controller import LocalBackendController
 from core.model_manager import model_specs, model_status
 from core.environment_checker import EnvironmentChecker, normalize_path
+from core.update_manager import (
+    available_updates,
+    download_updates,
+    fetch_update_feed,
+    launch_updater,
+    read_local_manifest,
+    resolve_update_feed_url,
+)
 from ui.styles.theme_manager import ThemeManager
 from ui.design_system import Spacing, FontSize, ControlSize
 
@@ -63,6 +72,12 @@ class MainWindow(QMainWindow):
         self._last_output_root = ""
         self._environment_check_result = None
         self._environment_check_thread = None
+        self._update_check_result = None
+        self._update_check_thread = None
+        self._update_download_result = None
+        self._update_download_thread = None
+        self._update_feed_url = ""
+        self._update_silent = False
         self.current_theme = ThemeManager.LIGHT_SAPPHIRE
         self._layout_breakpoint = None
         self._right_min_sizes = [292, 170]
@@ -74,10 +89,11 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(300, self._show_api_key_reset_notice)
         # Environment probes are informational; do not block the first UI paint.
         QTimer.singleShot(0, self.check_environment)
+        QTimer.singleShot(2000, lambda: self.check_for_updates(silent=True))
 
     def setup_ui(self):
         """初始化 UI"""
-        version = "1.0.0"
+        version = "1.0.1"
         version_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'version_info.txt')
         if os.path.exists(version_file):
             try:
@@ -112,7 +128,11 @@ class MainWindow(QMainWindow):
         self.drama_folder_widget.setMinimumSize(410, 400)
 
         self.config_panel = ConfigPanel()
-        self.config_panel.setMinimumSize(820, 500)
+        self.config_panel.setMinimumWidth(820)
+        self.config_panel.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
 
         self.progress_panel = ProgressPanel()
         self.progress_panel.setObjectName("progressPanel")
@@ -154,9 +174,9 @@ class MainWindow(QMainWindow):
         self.setup_bottom_buttons(process_layout)
         process_layout.addWidget(self.progress_panel, 1)
 
-        workspace_layout.addWidget(top_splitter, 5)
+        workspace_layout.addWidget(top_splitter, 7)
         workspace_layout.addWidget(process_row, 0)
-        workspace_layout.addWidget(log_frame, 3)
+        workspace_layout.addWidget(log_frame, 2)
 
         self._layout_splitters = {"top": top_splitter}
         self._layout_default_sizes = {"top": [460, 1160]}
@@ -239,6 +259,7 @@ class MainWindow(QMainWindow):
         help_btn.setFixedHeight(24)
         help_btn.setFont(QFont("Microsoft YaHei", FontSize.BUTTON_TEXT))
         help_menu = QMenu(help_btn)
+        help_menu.addAction(self.check_update_action)
         help_menu.addAction(self.env_info_action)
         help_menu.addAction(self.about_action)
         help_btn.clicked.connect(lambda: self._show_header_menu(help_btn, help_menu))
@@ -392,19 +413,17 @@ class MainWindow(QMainWindow):
         width = self.width()
         if height <= 840 or width <= 1360:
             breakpoint = "compact"
-            right_min = [480, 180]
-            right_sizes = [520, 240]
-            compact_config = True
+            right_min = [520, 120]
+            right_sizes = [540, 130]
         elif height <= 980 or width <= 1600:
             breakpoint = "medium"
-            right_min = [520, 220]
-            right_sizes = [580, 300]
-            compact_config = True
+            right_min = [540, 130]
+            right_sizes = [590, 150]
         else:
             breakpoint = "large"
-            right_min = [560, 260]
-            right_sizes = [620, 340]
-            compact_config = True
+            right_min = [600, 150]
+            right_sizes = [660, 180]
+        compact_config = False
 
         if not force and breakpoint == self._layout_breakpoint:
             return
@@ -529,6 +548,10 @@ class MainWindow(QMainWindow):
         help_menu = menubar.addMenu("帮助")
 
         self.about_action = QAction("关于", self)
+        self.check_update_action = QAction("检查更新", self)
+        self.check_update_action.triggered.connect(lambda: self.check_for_updates(silent=False))
+        help_menu.addAction(self.check_update_action)
+
         self.about_action.triggered.connect(self.on_about)
         help_menu.addAction(self.about_action)
 
@@ -559,6 +582,8 @@ class MainWindow(QMainWindow):
             'api_key': config.api_key,
             'ending_folder': getattr(config, 'ending_folder', ''),
             'output_dir': getattr(config, 'output_dir', ''),
+            'user_name': getattr(config, 'user_name', 'name'),
+            'final_video_bitrate_kbps': getattr(config, 'final_video_bitrate_kbps', 4000),
             'duration_max': config.duration_max,
             'duration_min': config.duration_min,
             'output_number': config.output_number,
@@ -679,6 +704,8 @@ class MainWindow(QMainWindow):
                 'duration_max': config.duration_max,
                 'duration_min': config.duration_min,
                 'output_number': config.output_number,
+                'user_name': config.user_name,
+                'final_video_bitrate_kbps': config.final_video_bitrate_kbps,
                 'watermark_enabled': config.watermark_enabled,
                 'watermark_template_id': config.watermark_template_id,
                 'watermark_template_path': config.watermark_template_path,
@@ -1240,8 +1267,8 @@ class MainWindow(QMainWindow):
 
         log("INFO", "-" * 60)
         log(
-            "SUCCESS" if failed == 0 and status in {"done", "partial", ""} else "WARN",
-            f"任务结果：{status_text}，计划 {planned} 个，完成 {rendered or clip_total} 个，失败 {failed} 个",
+            "SUCCESS" if failed == 0 and status in {"done", ""} else "WARN",
+            f"任务结果：{status_text}，要求 {planned} 个，完成 {rendered or clip_total} 个，缺少 {failed} 个",
         )
         log(
             "INFO",
@@ -1355,9 +1382,122 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'task_history'):
             self.task_history.update_theme(False)
 
+    def check_for_updates(self, *, silent: bool = False):
+        """Check the configured component feed without blocking the UI."""
+        if self._update_check_thread is not None and self._update_check_thread.is_alive():
+            if not silent:
+                self.statusBar().showMessage("正在检查更新，请稍候", 3000)
+            return
+        if self.is_processing:
+            if not silent:
+                QMessageBox.warning(self, "暂时无法更新", "请等待当前处理任务结束后再检查更新。")
+            return
+
+        install_dir = Path(self.project_root)
+        feed_url = resolve_update_feed_url(install_dir)
+        if not feed_url:
+            if not silent:
+                QMessageBox.information(self, "检查更新", "当前版本尚未配置更新服务器。")
+            return
+
+        self._update_silent = silent
+        self._update_feed_url = feed_url
+        self._update_check_result = None
+
+        def worker():
+            try:
+                local = read_local_manifest(install_dir)
+                feed = fetch_update_feed(feed_url)
+                updates = available_updates(local, feed)
+                self._update_check_result = (updates, "")
+            except Exception as exc:
+                self._update_check_result = ([], str(exc))
+
+        self._update_check_thread = threading.Thread(
+            target=worker,
+            name="update-check",
+            daemon=True,
+        )
+        self._update_check_thread.start()
+        if not silent:
+            self.statusBar().showMessage("正在检查更新…")
+        QTimer.singleShot(100, self._finish_update_check)
+
+    def _finish_update_check(self):
+        if self._update_check_result is None:
+            QTimer.singleShot(100, self._finish_update_check)
+            return
+        updates, error = self._update_check_result
+        self._update_check_result = None
+        self._update_check_thread = None
+        self.statusBar().clearMessage()
+        if error:
+            if self._update_silent:
+                self.log_viewer.append_log("WARN", f"自动检查更新失败：{error}")
+            else:
+                QMessageBox.warning(self, "检查更新失败", error)
+            return
+        if not updates:
+            if not self._update_silent:
+                QMessageBox.information(self, "检查更新", f"当前已是最新版本 {self.app_version}。")
+            return
+
+        total_mb = sum(item.bytes for item in updates) / (1024 * 1024)
+        details = "\n".join(f"• {item.component}: {item.from_version or '当前版本'} → {item.version}" for item in updates)
+        reply = QMessageBox.question(
+            self,
+            "发现新版本",
+            f"发现以下组件更新（约 {total_mb:.1f} MB）：\n\n{details}\n\n"
+            "下载完成后软件将自动退出、安装并重新启动。是否现在更新？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._download_component_updates(updates)
+
+    def _download_component_updates(self, updates):
+        self._update_download_result = None
+        self.check_update_action.setEnabled(False)
+        self.statusBar().showMessage("正在下载并校验更新组件…")
+
+        def worker():
+            try:
+                packages = download_updates(self._update_feed_url, updates)
+                self._update_download_result = (packages, "")
+            except Exception as exc:
+                self._update_download_result = ([], str(exc))
+
+        self._update_download_thread = threading.Thread(
+            target=worker,
+            name="update-download",
+            daemon=True,
+        )
+        self._update_download_thread.start()
+        QTimer.singleShot(100, self._finish_update_download)
+
+    def _finish_update_download(self):
+        if self._update_download_result is None:
+            QTimer.singleShot(100, self._finish_update_download)
+            return
+        packages, error = self._update_download_result
+        self._update_download_result = None
+        self._update_download_thread = None
+        self.check_update_action.setEnabled(True)
+        self.statusBar().clearMessage()
+        if error:
+            QMessageBox.critical(self, "更新下载失败", error)
+            return
+        try:
+            launch_updater(Path(self.project_root), packages, restart=True)
+        except Exception as exc:
+            QMessageBox.critical(self, "无法启动更新程序", str(exc))
+            return
+        self.statusBar().showMessage("更新已下载，正在退出并安装…")
+        QApplication.instance().quit()
+
     def on_about(self):
         """关于"""
-        version = getattr(self, "app_version", "1.0.0")
+        version = getattr(self, "app_version", "1.0.1")
         
         QMessageBox.about(
             self,

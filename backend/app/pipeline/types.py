@@ -98,3 +98,5 @@ class PipelineRuntime:
     clip_assets: list[dict] = field(default_factory=list)
     # 用户在创建作业时填入的命名占位符（缺省 "name"），用于输出文件名
     user_name: str = "name"
+    # 创建任务时固化，只在最终水印编码和最终产物验收中使用。
+    final_video_bitrate_kbps: int = 4000

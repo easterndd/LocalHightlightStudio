@@ -13,6 +13,8 @@ from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from core.runtime_paths import user_cache_dir, user_models_dir
+
 
 def has_download_source(spec: "ModelSpec") -> bool:
     """Return whether a model has a direct URL or repository source."""
@@ -41,7 +43,7 @@ def models_root() -> Path:
         bundled = Path(sys.executable).resolve().parent / "models"
         if bundled.is_dir():
             return bundled
-        return Path("E:/LocalHighlightStudioData") / "models"
+        return user_models_dir()
     return Path(__file__).resolve().parents[2] / "models"
 
 
@@ -154,7 +156,7 @@ class ModelDownloadWorker(QThread):
         """Download a complete repository so multi-file models become loadable offline."""
         target = models_root() / self.spec.relative_path
         try:
-            cache_root = Path("E:/LocalHighlightStudioData") / "cache"
+            cache_root = user_cache_dir()
             os.environ.setdefault("HF_HOME", str(cache_root / "huggingface"))
             os.environ.setdefault("MODELSCOPE_CACHE", str(cache_root / "modelscope"))
             target.mkdir(parents=True, exist_ok=True)

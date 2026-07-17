@@ -777,7 +777,7 @@ QFrame#appHeader {{
 QLabel#appLogo {{
     background: transparent;
     border: 1.5px solid {'#60a5fa' if is_dark else colors['primary']};
-    border-radius: 8px;
+    border-radius: 7px;
 }}
 
 QLabel#appTitle {{
@@ -2032,13 +2032,28 @@ QLineEdit, QSpinBox {{
     border-radius: {Radius.INPUT}px;
     color: {Color.TEXT_PRIMARY};
     font-size: {FontSize.INPUT_TEXT}pt;
-    min-height: {ControlSize.INPUT_DEFAULT}px;
-    padding: 2px 8px;
+    height: 26px;
+    min-height: 26px;
+    max-height: 26px;
+    padding: 0 8px;
     selection-background-color: {Color.PRIMARY};
     selection-color: #ffffff;
 }}
+QComboBox {{
+    background: {Color.BG_INPUT};
+    border: 1px solid {Color.BORDER};
+    border-radius: {Radius.INPUT}px;
+    color: {Color.TEXT_PRIMARY};
+    font-size: {FontSize.INPUT_TEXT}pt;
+    height: 26px;
+    min-height: 26px;
+    max-height: 26px;
+    padding: 0 28px 0 8px;
+}}
 QLineEdit:hover, QSpinBox:hover {{ border-color: #c7b8a5; }}
 QLineEdit:focus, QSpinBox:focus {{ border-color: {Color.PRIMARY}; background: {Color.BG_CARD}; }}
+QComboBox:hover {{ border-color: #c7b8a5; }}
+QComboBox:focus {{ border-color: {Color.PRIMARY}; background: {Color.BG_CARD}; }}
 QSpinBox::up-button, QSpinBox::down-button {{
     width: 18px;
     border: none;
@@ -2050,8 +2065,8 @@ QPushButton {{
     border-radius: 8px;
     color: {Color.TEXT_PRIMARY};
     font-size: {FontSize.BUTTON_TEXT}pt;
-    min-height: 32px;
-    padding: 5px 14px;
+    min-height: {ControlSize.BUTTON_DEFAULT}px;
+    padding: 3px 11px;
     font-weight: 600;
 }}
 QPushButton:hover {{
@@ -2077,7 +2092,7 @@ QPushButton#startBtn {{
     border-color: {Color.PRIMARY};
     color: #ffffff;
     min-width: 160px;
-    min-height: 34px;
+    min-height: 30px;
     font-weight: 700;
 }}
 QPushButton#startBtn:hover {{ background: {Color.PRIMARY_HOVER}; }}
@@ -2086,7 +2101,7 @@ QPushButton#stopBtn {{
     color: {Color.DISABLED_TEXT};
     border-color: {Color.BORDER};
     min-width: 160px;
-    min-height: 34px;
+    min-height: 30px;
 }}
 QPushButton#stopBtn:enabled {{
     background: #fff3ed;
@@ -2100,13 +2115,14 @@ QPushButton#stopBtn:enabled:hover {{
 QPushButton#openOutputBtn {{
     background: {Color.BG_CARD};
     min-width: 160px;
-    min-height: 34px;
+    min-height: 30px;
 }}
 QPushButton#ghostButton, QPushButton#dramaRootBtn, QPushButton#dramaSelectBtn {{
     color: {Color.PRIMARY};
     border-color: {Color.BORDER};
     background: {Color.BG_CARD};
 }}
+QPushButton#ghostButton {{ min-height: 24px; padding: 1px 12px; border-radius: 7px; }}
 QPushButton#dramaRootBtn {{
     border-color: {Color.PRIMARY};
     background: {Color.BG_CARD};
@@ -2174,15 +2190,26 @@ QCheckBox::indicator {{
 }}
 QCheckBox::indicator:hover {{ border-color: {Color.PRIMARY}; }}
 QCheckBox::indicator:checked {{ background: {Color.PRIMARY}; border-color: {Color.PRIMARY}; }}
-QRadioButton {{ color: {Color.TEXT_PRIMARY}; spacing: {Spacing.SM}px; min-height: 24px; }}
+QCheckBox#watermarkEnabledCheck {{ spacing: 7px; min-height: 26px; }}
+QCheckBox#watermarkEnabledCheck::indicator {{ width: 18px; height: 18px; border-radius: 6px; }}
+QCheckBox#watermarkEnabledCheck::indicator:checked {{ background: {Color.PRIMARY}; border: 2px solid {Color.PRIMARY}; border-radius: 6px; }}
+QRadioButton {{ color: {Color.TEXT_PRIMARY}; spacing: {Spacing.SM}px; min-height: 22px; }}
 QRadioButton::indicator {{
     width: 16px;
     height: 16px;
-    border-radius: 8px;
+    border-radius: 9px;
     border: 1px solid #aebbd0;
     background: {Color.BG_CARD};
 }}
 QRadioButton::indicator:checked {{ border: 5px solid {Color.PRIMARY}; background: {Color.BG_CARD}; }}
+QRadioButton::indicator:checked {{ border-radius: 9px; }}
+QRadioButton#resolutionSourceRadio, QRadioButton#resolutionPresetRadio, QRadioButton#resolutionCustomRadio {{
+    padding: 0 4px 0 2px;
+    border-radius: 7px;
+}}
+QRadioButton#resolutionSourceRadio:hover, QRadioButton#resolutionPresetRadio:hover, QRadioButton#resolutionCustomRadio:hover {{
+    background: {Color.PRIMARY_SOFT};
+}}
 QLabel#watermarkPreview {{
     background: #f4eee4;
     border: 1px solid {Color.BORDER};
@@ -2334,8 +2361,10 @@ QLineEdit#pathLineEdit {{
     background: {Color.BG_INPUT};
     border: 1px solid {Color.BORDER};
     border-radius: {Radius.INPUT}px;
-    padding: 4px 10px;
-    min-height: {ControlSize.INPUT_DEFAULT}px;
+    height: 26px;
+    min-height: 26px;
+    max-height: 26px;
+    padding: 0 8px;
 }}
 QPushButton#ghostButton:hover {{
     background: #f0e8da;

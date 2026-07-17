@@ -230,7 +230,7 @@ class AppConfig(BaseModel):
     episode_end: int = 0                # 加工结束集 m（含）；0 表示当前最新集
     duration_min: float = 2.0           # 单个高光最短时长（分钟）
     duration_max: float = 14.0          # 单个高光最长时长（分钟）
-    output_number: int = 30             # 期望输出数量（1-50）
+    output_number: int = 30             # 每部剧准确输出数量（1-50）
     # 三档时长产出个数（取代旧 output_clips_count），三者之和上限 50
     clip_count_a: int = 5               # 2~3 分钟视频个数 a
     clip_count_b: int = 15              # 3~8 分钟视频个数 b
@@ -245,6 +245,11 @@ class AppConfig(BaseModel):
     keep_concat_cache: bool = False
     keep_source_tail_cache: bool = False
     keep_watermark_cache: bool = False
+    tail_probe_seconds: float = 30.0
+    video_bitrate_min_kbps: int = 3000
+    video_bitrate_target_kbps: int = 4000
+    video_bitrate_max_kbps: int = 5400
+    final_video_bitrate_kbps: int = 4000
     user_name: str = "name"              # 用户名（输出文件名标识）
     highlight_mode: str = "keep_source_tail_only"  # 四种高光正文/原片片尾/外部片尾组合模式
     ending_video: str = ""               # Deprecated: kept only for legacy config migration.
@@ -299,6 +304,11 @@ class UpdateAppConfigRequest(BaseModel):
     keep_concat_cache: Optional[bool] = None
     keep_source_tail_cache: Optional[bool] = None
     keep_watermark_cache: Optional[bool] = None
+    tail_probe_seconds: Optional[float] = None
+    video_bitrate_min_kbps: Optional[int] = None
+    video_bitrate_target_kbps: Optional[int] = None
+    video_bitrate_max_kbps: Optional[int] = None
+    final_video_bitrate_kbps: Optional[int] = None
     user_name: Optional[str] = None
     highlight_mode: Optional[str] = None
     ending_folder: Optional[str] = None
@@ -325,6 +335,7 @@ class CreateJobRequest(BaseModel):
     first_episode_clips: int = 1
     first_episode_random: bool = False
     user_name: str = "name"
+    final_video_bitrate_kbps: int = 4000
     highlight_mode: str = "keep_source_tail_only"
     ending_folder: str = ""
     output_dir: Optional[str] = None  # 自定义输出目录；为空则在输入文件夹同级生成时间戳目录
@@ -360,6 +371,7 @@ class JobSummary(BaseModel):
     failed: int
     skipped: int
     user_name: str = "name"
+    final_video_bitrate_kbps: int = 4000
 
 
 class JobDetailResponse(JobSummary):

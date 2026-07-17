@@ -70,9 +70,8 @@ def main() -> int:
 
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
-    # Keep user-editable .env/config.json beside the original Full.exe, not
-    # inside the versioned cache directory.
-    env["LOCALHIGHLIGHTSTUDIO_USER_DIR"] = str(Path(sys.executable).resolve().parent)
+    # User configuration remains in the regular per-user application-data
+    # directory so portable and installed launches share the same settings.
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     process = subprocess.Popen(
         [str(payload_root / "LocalHighlightStudio.exe"), *sys.argv[1:]],

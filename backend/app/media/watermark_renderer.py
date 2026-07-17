@@ -12,13 +12,11 @@ try:
     import config as config_module
     from .video_cut import build_force_keyframes
     from .media_probe import (
-        get_video_bitrate_kbps,
         get_video_resolution,
         probe_media_info,
     )
-    from .video_commands import _video_encode_args, ffmpeg_resource_args
+    from .video_commands import ffmpeg_resource_args
     from .process_utils import hidden_process_kwargs
-    from .bitrate_policy import choose_bitrate_profile
     from .utils import _esc
     from .watermark_template import (
         build_filter_plan_from_template,
@@ -32,13 +30,11 @@ except ImportError:
     import config as config_module
     from video_cut import build_force_keyframes
     from media_probe import (
-        get_video_bitrate_kbps,
         get_video_resolution,
         probe_media_info,
     )
-    from video_commands import _video_encode_args, ffmpeg_resource_args
+    from video_commands import ffmpeg_resource_args
     from process_utils import hidden_process_kwargs
-    from bitrate_policy import choose_bitrate_profile
     from utils import _esc
     from watermark_template import (
         build_filter_plan_from_template,
@@ -76,19 +72,29 @@ def _build_legacy_vf(title: str, input_path: str = None) -> str:
     padding = max(10, int(base_padding * scale_factor))
     borderw = max(1, int(2 * scale_factor))
 
-    font_candidates = ["SimHei", "Microsoft YaHei", "Arial"]
-    font_name = font_candidates[0]
-    for candidate in font_candidates:
-        test_path = f"C:/Windows/Fonts/{'simhei.ttf' if candidate == 'SimHei' else 'msyh.ttc' if candidate == 'Microsoft YaHei' else 'arial.ttf'}"
+    font_candidates = [
+        ("SimHei", "C:/Windows/Fonts/simhei.ttf"),
+        ("Microsoft YaHei", "C:/Windows/Fonts/msyh.ttc"),
+        ("Arial", "C:/Windows/Fonts/arial.ttf"),
+    ]
+    font_name = font_candidates[0][0]
+    font_path = ""
+    for candidate, test_path in font_candidates:
         if os.path.exists(test_path):
             font_name = candidate
+            font_path = test_path
             break
+    font_arg = (
+        f"fontfile='{_esc(font_path)}'"
+        if font_path
+        else f"font='{_esc(font_name)}'"
+    )
 
     return ",".join(
         [
-            f"drawtext=font='{font_name}':text='{_esc(title)}':fontsize={title_fontsize}:fontcolor=white:borderw={borderw}:bordercolor=black:x=(w-text_w)/2:y={padding}",
-            f"drawtext=font='{font_name}':text='剧情纯属虚构 请勿模仿':fontsize={bottom_fontsize}:fontcolor=white:borderw={borderw}:bordercolor=black:x=(w-text_w)/2:y=h-text_h-{padding}",
-            f"drawtext=font='{font_name}':text='NM':fontsize={nm_fontsize}:fontcolor=white@0.12:borderw=0:x=w*0.65:y=h*{base_nm_y_ratio}",
+            f"drawtext={font_arg}:text='{_esc(title)}':fontsize={title_fontsize}:fontcolor=white:borderw={borderw}:bordercolor=black:x=(w-text_w)/2:y={padding}",
+            f"drawtext={font_arg}:text='剧情纯属虚构 请勿模仿':fontsize={bottom_fontsize}:fontcolor=white:borderw={borderw}:bordercolor=black:x=(w-text_w)/2:y=h-text_h-{padding}",
+            f"drawtext={font_arg}:text='NM':fontsize={nm_fontsize}:fontcolor=white@0.12:borderw=0:x=w*0.65:y=h*{base_nm_y_ratio}",
         ]
     )
 
@@ -125,20 +131,15 @@ def add_watermark_to_video(
     template_path=None,
     template_id=None,
     drama_name=None,
+    final_video_bitrate_kbps=4000,
 ):
-    """Add a watermark using one pre-rendered static RGBA canvas."""
+    """Add a watermark and perform the final user-bitrate delivery encode."""
     try:
         input_info = probe_media_info(input_path)
         duration = float(input_info.get("duration") or 0.0)
-        bitrate_profile = choose_bitrate_profile(
-            int(input_info.get("video_bitrate_kbps") or get_video_bitrate_kbps(input_path)),
-            int(input_info.get("width") or 1080),
-            int(input_info.get("height") or 1920),
-        )
-        target_bitrate = bitrate_profile.target_kbps
+        target_bitrate = max(800, min(int(final_video_bitrate_kbps or 4000), 50000))
         print(
-            f"[BITRATE] 水印编码: target={bitrate_profile.target_kbps}kbps "
-            f"max={bitrate_profile.max_kbps}kbps source="
+            f"[BITRATE] 最终水印编码: fixed={target_bitrate}kbps source="
             f"{input_info.get('video_bitrate_kbps') or 'unknown'}kbps",
             flush=True,
         )
@@ -398,6 +399,8 @@ def _run_vf(input_path, output_path, vf, keyframes, target_bitrate, duration):
         input_path,
         "-vf",
         vf,
+        "-map",
+        "0:v:0",
         "-r",
         "25",
         "-sc_threshold",
@@ -429,42 +432,76 @@ def _run_watermark_encode(
     if os.path.exists(part_path):
         os.remove(part_path)
 
-    use_nvenc = True
-    codec = "nvenc"
-    command = list(common_args)
-    command.extend(["-map", "0:a?"])
-    command.extend(_video_encode_args(codec, target_bitrate))
-    if audio_copy and use_nvenc:
-        command.extend(["-c:a", "copy"])
-    else:
-        command.extend(["-c:a", "aac", "-b:a", "192k"])
-    command.extend(["-movflags", "+faststart", "-progress", "pipe:1", "-nostats", part_path])
-
-    print(f"[WATERMARK] encoder={codec} duration={duration:.3f}", flush=True)
-    success, last_out_time, error_text = _run_ffmpeg_progress(command, duration)
-    if not success:
+    last_error_text = ""
+    last_out_time = 0.0
+    for codec in ("nvenc", "cpu"):
         if os.path.exists(part_path):
             os.remove(part_path)
-        print(f"[ERROR] Watermark encode failed: {error_text[-1200:]}", flush=True)
-        return False
 
-    if not _validate_watermark_output(part_path, duration):
+        command = list(common_args)
+        command.extend(["-map", "0:a?"])
+        command.extend(build_final_watermark_encode_args(codec, target_bitrate))
+        if audio_copy:
+            command.extend(["-c:a", "copy"])
+        else:
+            command.extend(["-c:a", "aac", "-b:a", "192k"])
+        command.extend(["-movflags", "+faststart", "-progress", "pipe:1", "-nostats", part_path])
+
+        print(
+            f"[WATERMARK] encoder={codec} fixed_bitrate={int(target_bitrate)}kbps "
+            f"duration={duration:.3f}",
+            flush=True,
+        )
+        success, last_out_time, last_error_text = _run_ffmpeg_progress(command, duration)
+        if success and _validate_watermark_output(part_path, duration):
+            os.replace(part_path, output_path)
+            print(
+                "[WATERMARK_PROGRESS] percent=100.0 "
+                "out_time={:.3f} duration={:.3f} speed=0 eta=0".format(duration, duration),
+                flush=True,
+            )
+            return True
         if os.path.exists(part_path):
             os.remove(part_path)
         print(
-            f"[ERROR] Watermark output validation failed at {last_out_time:.3f}s.",
+            f"[WARN] Watermark {codec} encode failed; "
+            f"out_time={last_out_time:.3f}s error={last_error_text[-600:]}",
             flush=True,
         )
-        return False
 
-    os.replace(part_path, output_path)
-    print("[WATERMARK_PROGRESS] percent=100.0 out_time={:.3f} duration={:.3f} speed=0 eta=0".format(duration, duration), flush=True)
-    return True
+    print(f"[ERROR] Watermark encode failed: {last_error_text[-1200:]}", flush=True)
+    return False
+
+
+def build_final_watermark_encode_args(codec: str, bitrate_kbps: int) -> list[str]:
+    """Build final-delivery CBR arguments without consulting global profiles."""
+    bitrate = max(800, min(int(bitrate_kbps or 4000), 50000))
+    bufsize = bitrate * 2
+    if codec in {"nvenc", "h264_nvenc"}:
+        return [
+            "-c:v", "h264_nvenc",
+            "-preset", "p4",
+            "-tune", "hq",
+            "-rc", "cbr",
+            "-b:v", f"{bitrate}k",
+            "-minrate", f"{bitrate}k",
+            "-maxrate", f"{bitrate}k",
+            "-bufsize", f"{bufsize}k",
+        ]
+    return [
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-b:v", f"{bitrate}k",
+        "-minrate", f"{bitrate}k",
+        "-maxrate", f"{bitrate}k",
+        "-bufsize", f"{bufsize}k",
+        "-x264-params", "nal-hrd=cbr:force-cfr=1",
+    ]
 
 
 def _preflight_encoder(common_args, target_bitrate, codec):
     command = list(common_args)
-    command.extend(_video_encode_args(codec, target_bitrate))
+    command.extend(build_final_watermark_encode_args(codec, target_bitrate))
     command.extend(["-an", "-t", "1", "-f", "null", "NUL"])
     result = subprocess.run(
         command,

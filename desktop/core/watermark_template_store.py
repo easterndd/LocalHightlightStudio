@@ -196,6 +196,12 @@ class WatermarkTemplateStore:
                     layer["max_length"] = 30
                     layer.setdefault("font_family", "Microsoft YaHei")
                     _validate_font_family(layer)
+                    layer.setdefault("border_color", "#000000")
+                    try:
+                        border_width = int(layer.get("border_width", 2))
+                    except (TypeError, ValueError):
+                        border_width = 2
+                    layer["border_width"] = max(0, min(20, border_width))
                     layer.setdefault("align", "center")
                     layer.setdefault("direction", "horizontal")
                 elif layer.get("type") == "image":

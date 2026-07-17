@@ -91,6 +91,31 @@ def validate_video_bitrate(path: str | Path, target_kbps: int, max_kbps: int, to
     }
 
 
+def validate_target_video_bitrate(
+    path: str | Path,
+    target_kbps: int,
+    tolerance: float = 0.10,
+) -> dict:
+    """Validate the final delivery stream around one user-selected target."""
+    info = probe_media_info(path)
+    target = max(1, int(target_kbps))
+    delta = max(0.0, float(tolerance))
+    lower = int(target * (1.0 - delta))
+    upper = int(target * (1.0 + delta))
+    actual = int(info.get("video_bitrate_kbps") or 0)
+    return {
+        "target_kbps": target,
+        "lower_kbps": lower,
+        "upper_kbps": upper,
+        "actual_video_kbps": actual,
+        "status": (
+            "within_target"
+            if actual > 0 and lower <= actual <= upper
+            else "invalid"
+        ),
+    }
+
+
 def can_stream_copy_concat(left: dict[str, Any], right: dict[str, Any]) -> tuple[bool, str]:
     keys = ("width", "height", "video_codec", "audio_codec", "sample_rate", "channels")
     for key in keys:

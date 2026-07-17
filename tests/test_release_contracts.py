@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 from pathlib import Path
@@ -175,6 +176,91 @@ def test_external_ending_candidates_uses_folder_sources_only(tmp_path):
     config = SimpleNamespace(ending_folder="", ending_video=str(tmp_path / "single.mp4"))
     overlay = SimpleNamespace(outro_folder="")
     assert pipeline_nodes._external_ending_candidates(config, overlay, video_exts) == []
+
+
+def test_required_source_tail_mode_converts_confirmed_no_tail_to_fixed_fallback(tmp_path, monkeypatch):
+    concat = Path(_touch(tmp_path / "concat.mp4"))
+    output_dir = tmp_path / "output"
+    runtime = SimpleNamespace(
+        video_path=str(concat),
+        episode_time_map=[(0.0, 100.0, 1), (100.0, 220.0, 2)],
+        source_tail_manifest=[
+            {
+                "schema_version": "3.0",
+                "source_video_index": 0,
+                "episode_number": 1,
+                "boundary_status": "confirmed_no_tail",
+                "tail_asset_path": "",
+                "global_body_start_seconds": 0.0,
+                "global_body_end_seconds": 100.0,
+            },
+            {
+                "schema_version": "3.0",
+                "source_video_index": 1,
+                "episode_number": 2,
+                "boundary_status": "confirmed_no_tail",
+                "tail_asset_path": "",
+                "global_body_start_seconds": 100.0,
+                "global_body_end_seconds": 220.0,
+            },
+        ],
+    )
+    calls: list[tuple[str, float, float]] = []
+
+    def fake_extract(input_path, output_path, start_time, end_time, _use_gpu):
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(output_path).write_text("fallback tail", encoding="utf-8")
+        calls.append((str(input_path), float(start_time), float(end_time)))
+        return True
+
+    monkeypatch.setattr(pipeline_nodes, "extract_tail_segment", fake_extract)
+
+    manifest = asyncio.run(
+        pipeline_nodes._ensure_source_tail_manifest(
+            runtime,
+            output_dir,
+            require_source_tail=True,
+        )
+    )
+
+    assert calls == [(str(concat), 94.5, 100.0), (str(concat), 214.5, 220.0)]
+    assert [item["boundary_status"] for item in manifest] == ["conservative_local", "conservative_local"]
+    assert [item["global_body_end_seconds"] for item in manifest] == [94.5, 214.5]
+    assert all(Path(item["tail_asset_path"]).is_file() for item in manifest)
+    assert all(item["tail_duration_seconds"] == 5.5 for item in manifest)
+    assert all(item["fallbacks"][-1]["from_boundary_status"] == "confirmed_no_tail" for item in manifest)
+    assert runtime.source_tail_manifest == manifest
+    assert (output_dir / "_source_tail" / "source_tail_manifest.json").is_file()
+
+
+def test_source_tail_fallback_is_not_used_when_mode_does_not_require_it(tmp_path, monkeypatch):
+    runtime = SimpleNamespace(
+        video_path=str(Path(_touch(tmp_path / "concat.mp4"))),
+        episode_time_map=[(0.0, 100.0, 1)],
+        source_tail_manifest=[
+            {
+                "episode_number": 1,
+                "boundary_status": "confirmed_no_tail",
+                "tail_asset_path": "",
+            }
+        ],
+    )
+
+    def fail_extract(*_args, **_kwargs):
+        raise AssertionError("fallback extraction must not run")
+
+    monkeypatch.setattr(pipeline_nodes, "extract_tail_segment", fail_extract)
+
+    manifest = asyncio.run(
+        pipeline_nodes._ensure_source_tail_manifest(
+            runtime,
+            tmp_path / "output",
+            require_source_tail=False,
+        )
+    )
+
+    assert manifest[0]["boundary_status"] == "confirmed_no_tail"
+    assert manifest[0]["tail_asset_path"] == ""
 
 
 def test_source_tail_body_end_accepts_local_and_legacy_global_offsets():

@@ -10,6 +10,8 @@ from dataclasses import dataclass, asdict
 from dataclasses import fields
 from typing import Optional
 
+from core.runtime_paths import user_config_path
+
 
 AUTH_CONFIG_VERSION = 1
 LEGACY_SECRET_FIELDS = {
@@ -21,7 +23,7 @@ LEGACY_SECRET_FIELDS = {
 
 def get_runtime_config_path() -> str:
     if getattr(sys, "frozen", False):
-        return os.path.join(os.path.dirname(sys.executable), "config.json")
+        return str(user_config_path())
     return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.json")
 
 
@@ -113,6 +115,7 @@ class PipelineConfig:
     video_bitrate_min_kbps: int = 3000
     video_bitrate_target_kbps: int = 4000
     video_bitrate_max_kbps: int = 5400
+    final_video_bitrate_kbps: int = 4000
 
 
 class ConfigManager:
@@ -160,6 +163,14 @@ class ConfigManager:
             self.config_migrated = True
         return data
 
+    def _migrate_final_video_bitrate(self, data: dict) -> dict:
+        if "final_video_bitrate_kbps" not in data:
+            data["final_video_bitrate_kbps"] = int(
+                data.get("video_bitrate_target_kbps") or 4000
+            )
+            self.config_migrated = True
+        return data
+
     def load(self) -> PipelineConfig:
         """加载配置"""
         if os.path.exists(self.config_file):
@@ -169,6 +180,7 @@ class ConfigManager:
                 self.config_migrated = False
                 data = self._migrate_auth_config(data)
                 data = self._migrate_highlight_mode(data)
+                data = self._migrate_final_video_bitrate(data)
                 self.config = PipelineConfig(**self._filter_config_data(data))
                 if self.credentials_reset or self.config_migrated:
                     self.save(self.config)
@@ -185,6 +197,7 @@ class ConfigManager:
                     self.config_migrated = False
                     data = self._migrate_auth_config(data)
                     data = self._migrate_highlight_mode(data)
+                    data = self._migrate_final_video_bitrate(data)
                     self.config = PipelineConfig(**self._filter_config_data(data))
                     self.save(self.config)
                 except Exception as e:
@@ -255,7 +268,9 @@ class ConfigManager:
         if config.output_number <= 0:
             return False, "输出数量必须大于 0"
         if config.clip_count_a + config.clip_count_b + config.clip_count_c != config.output_number:
-            return False, "A/B/C 产出数量之和必须等于期望输出数量"
+            return False, "A/B/C 产出数量之和必须等于准确输出数量"
+        if not (800 <= int(config.final_video_bitrate_kbps or 0) <= 50000):
+            return False, "最终视频码率必须在 800-50000 kbps 之间"
 
         valid, message = self._validate_output_resolution(config)
         if not valid:
@@ -339,4 +354,5 @@ def get_default_config() -> PipelineConfig:
         keep_concat_cache=False,
         keep_source_tail_cache=False,
         keep_watermark_cache=False,
+        final_video_bitrate_kbps=4000,
     )

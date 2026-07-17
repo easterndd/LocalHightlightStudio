@@ -4,6 +4,7 @@
 
 import copy
 import json
+import math
 import os
 import time
 import uuid
@@ -41,6 +42,7 @@ from PyQt6.QtWidgets import (
 from core.watermark_template_store import WatermarkTemplateStore, default_template_data
 from core.watermark_asset_store import resolve_asset_path
 from core.watermark_preview_cache import get_preview_cache
+from ui.widgets.styled_controls import StyledCheckBox, StyledRadioButton
 
 
 ROLE_LABELS = {
@@ -125,6 +127,7 @@ class WatermarkCanvas(QWidget):
     layerInteractionFinished = pyqtSignal(dict)
     layerSelected = pyqtSignal(str)
     deleteRequested = pyqtSignal(str)
+    TEXT_PREVIEW_RENDER_SCALE = 3
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -301,12 +304,13 @@ class WatermarkCanvas(QWidget):
         height = max(1, height)
         text = render_text(layer.get("text", ""))
         font_family = layer.get("font_family", "Microsoft YaHei") or "Microsoft YaHei"
+        preview_border_width = self._widget_border_width(layer)
         key = (
             text, font_family, self._widget_font_size(layer), width, height,
             int(layer.get("font_weight", 500)), bool(layer.get("italic", False)),
             bool(layer.get("underline", False)), layer.get("direction", "horizontal"),
             layer.get("align", "center"), layer.get("color", "#FFFFFF"),
-            layer.get("border_color", "#000000"), int(layer.get("border_width", 2)),
+            layer.get("border_color", "#000000"), round(preview_border_width, 3),
             round(float(layer.get("opacity", 1.0)), 3),
         )
         if key in self._text_render_cache:
@@ -314,12 +318,21 @@ class WatermarkCanvas(QWidget):
             self._text_render_cache[key] = image
             return image
 
-        image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
-        image.fill(Qt.GlobalColor.transparent)
-        render_painter = QPainter(image)
+        render_scale = self.TEXT_PREVIEW_RENDER_SCALE
+        render_width = width * render_scale
+        render_height = height * render_scale
+        render_image = QImage(
+            render_width,
+            render_height,
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        render_image.fill(Qt.GlobalColor.transparent)
+        render_painter = QPainter(render_image)
         render_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        render_painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         text = "\n".join(list(text)) if layer.get("direction") == "vertical" else text
-        font = QFont(font_family, self._widget_font_size(layer))
+        font = QFont(font_family)
+        font.setPointSizeF(self._widget_font_size(layer) * render_scale)
         font.setBold(int(layer.get("font_weight", 500)) >= 700)
         font.setItalic(bool(layer.get("italic", False)))
         font.setUnderline(bool(layer.get("underline", False)))
@@ -334,18 +347,40 @@ class WatermarkCanvas(QWidget):
         border_color.setAlphaF(opacity)
         text_color = QColor(layer.get("color", "#FFFFFF"))
         text_color.setAlphaF(opacity)
-        border_width = max(1, int(layer.get("border_width", 2)))
-        text_rect = QRectF(0, 0, width, height)
-        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            render_painter.setPen(QPen(border_color, border_width))
-            render_painter.drawText(text_rect.adjusted(dx, dy, dx, dy), align, text)
+        border_radius = max(0, round(preview_border_width * render_scale))
+        text_rect = QRectF(0, 0, render_width, render_height)
+        if border_radius > 0:
+            render_painter.setPen(border_color)
+            for dx, dy in self._outline_offsets(border_radius):
+                render_painter.drawText(text_rect.translated(dx, dy), align, text)
         render_painter.setPen(text_color)
         render_painter.drawText(text_rect, align, text)
         render_painter.end()
+        image = render_image.scaled(
+            width,
+            height,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
         self._text_render_cache[key] = image
         while len(self._text_render_cache) > 128:
             self._text_render_cache.popitem(last=False)
         return image
+
+    @staticmethod
+    def _outline_offsets(radius):
+        if radius <= 0:
+            return []
+        sample_count = max(12, min(192, math.ceil(2 * math.pi * radius * 2)))
+        offsets = {
+            (
+                round(math.cos(2 * math.pi * index / sample_count) * radius),
+                round(math.sin(2 * math.pi * index / sample_count) * radius),
+            )
+            for index in range(sample_count)
+        }
+        offsets.discard((0, 0))
+        return sorted(offsets)
 
     def _paint_image_layer(self, painter, layer, selected):
         rect = self._layer_rect(layer)
@@ -434,9 +469,17 @@ class WatermarkCanvas(QWidget):
         return QPointF(max(0, min(design_w, x)), max(0, min(design_h, y)))
 
     def _widget_font_size(self, layer):
+        return max(8, round(float(layer.get("font_size", 42)) * self._widget_scale()))
+
+    def _widget_border_width(self, layer):
+        return max(0.0, float(layer.get("border_width", 2)) * self._widget_scale())
+
+    def _widget_scale(self):
         frame = self._frame_rect()
-        scale = min(frame.width() / self.template.get("design_width", 1080), frame.height() / self.template.get("design_height", 1920))
-        return max(8, round(float(layer.get("font_size", 42)) * scale))
+        return min(
+            frame.width() / self.template.get("design_width", 1080),
+            frame.height() / self.template.get("design_height", 1920),
+        )
 
     def _find_layer(self, layer_id):
         for layer in self.template.get("layers", []):
@@ -649,7 +692,7 @@ class LayerListItem(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(8)
-        self.enabled = QCheckBox()
+        self.enabled = StyledCheckBox()
         self.enabled.toggled.connect(self._on_enabled_changed)
         text_layout = QVBoxLayout()
         text_layout.setContentsMargins(0, 0, 0, 0)
@@ -716,7 +759,7 @@ class LayerEditor(QWidget):
         layout.setSpacing(7)
         header = QHBoxLayout()
         header.setSpacing(6)
-        self.enabled = QCheckBox()
+        self.enabled = StyledCheckBox()
         self.title = QPushButton()
         self.title.setObjectName("layerTitle")
         self.title.clicked.connect(lambda: self.selected.emit(self.layer.get("id", "")))
@@ -771,7 +814,7 @@ class LayerEditor(QWidget):
         self.font_size.setToolTip("直接输入或用上下箭头调整字号")
         self.color_btn = QPushButton()
         self.color_btn.setObjectName("colorButton")
-        self.color_btn.setFixedSize(32, 28)
+        self.color_btn.setFixedSize(28, 28)
         self.color_btn.setToolTip("点击选择文字颜色")
         font_row = QHBoxLayout()
         font_row.setSpacing(6)
@@ -785,12 +828,28 @@ class LayerEditor(QWidget):
         size_label = QLabel("字号")
         size_label.setFixedWidth(34)
         color_label = QLabel("颜色")
-        color_label.setFixedWidth(34)
+        color_label.setFixedWidth(30)
         size_row.addWidget(size_label)
         size_row.addWidget(self.font_size, 1)
         size_row.addWidget(color_label)
         size_row.addWidget(self.color_btn)
         layout.addLayout(size_row)
+
+        outline_row = QHBoxLayout()
+        outline_row.setSpacing(6)
+        outline_label = QLabel("描边")
+        outline_label.setFixedWidth(34)
+        self.border_width = QSpinBox()
+        self.border_width.setRange(0, 20)
+        self.border_width.setSingleStep(1)
+        self.border_width.setSuffix(" px")
+        self.border_width.setSpecialValueText("关闭")
+        self.border_width.setAccessibleName("描边宽度")
+        self.border_width.setToolTip("调整文字外轮廓粗细；设为 0 可关闭描边")
+        outline_label.setBuddy(self.border_width)
+        outline_row.addWidget(outline_label)
+        outline_row.addWidget(self.border_width, 1)
+        layout.addLayout(outline_row)
         
         # 透明度调整
         opacity_row = QHBoxLayout()
@@ -832,6 +891,7 @@ class LayerEditor(QWidget):
         self.font_search.returnPressed.connect(self._on_font_returned)
         self._font_completion.activated[str].connect(self._on_font_completed)
         self.font_size.valueChanged.connect(self._emit)
+        self.border_width.valueChanged.connect(self._emit)
         self.opacity_slider.valueChanged.connect(self.on_opacity_changed)
         self.color_btn.clicked.connect(self.pick_color)
         for button in (self.bold, self.italic, self.underline, self.align_left, self.align_center, self.align_right, self.vertical):
@@ -856,7 +916,7 @@ class LayerEditor(QWidget):
         self.layer = layer
         self.title.setText(layer_label(layer, self.index))
         self.remove_btn.setVisible(layer.get("role") == "custom_text")
-        widgets = [self.enabled, self.text, self.font_search, self.font_size, self.bold, self.italic, self.underline, self.align_left, self.align_center, self.align_right, self.vertical, self.opacity_slider]
+        widgets = [self.enabled, self.text, self.font_search, self.font_size, self.border_width, self.bold, self.italic, self.underline, self.align_left, self.align_center, self.align_right, self.vertical, self.opacity_slider]
         for widget in widgets:
             widget.blockSignals(True)
         self.enabled.setChecked(bool(layer.get("enabled", True)))
@@ -864,6 +924,10 @@ class LayerEditor(QWidget):
         self.font_search.setText(layer.get("font_family", "Microsoft YaHei") or "Microsoft YaHei")
         size_val = int(layer.get("font_size", 42))
         self.font_size.setValue(max(self.font_size.minimum(), min(self.font_size.maximum(), size_val)))
+        border_width = int(layer.get("border_width", 2))
+        self.border_width.setValue(
+            max(self.border_width.minimum(), min(self.border_width.maximum(), border_width))
+        )
         # 设置透明度
         opacity = int(round(float(layer.get("opacity", 1.0)) * 100))
         self.opacity_slider.setValue(opacity)
@@ -898,6 +962,7 @@ class LayerEditor(QWidget):
         # font cmap on the UI thread.
         self.layer["font_family"] = raw_font
         self.layer["font_size"] = self.font_size.value()
+        self.layer["border_width"] = self.border_width.value()
         self.layer["font_weight"] = 700 if self.bold.isChecked() else 500
         self.layer["italic"] = self.italic.isChecked()
         self.layer["underline"] = self.underline.isChecked()
@@ -1053,7 +1118,7 @@ class ImageLayerEditor(QWidget):
 
         header = QHBoxLayout()
         header.setSpacing(6)
-        self.enabled = QCheckBox()
+        self.enabled = StyledCheckBox()
         self.title = QPushButton()
         self.title.setObjectName("layerTitle")
         self.title.clicked.connect(lambda: self.selected.emit(self.layer.get("id", "")))
@@ -1089,7 +1154,7 @@ class ImageLayerEditor(QWidget):
 
         lock_row = QHBoxLayout()
         lock_row.setSpacing(6)
-        self.lock_check = QCheckBox("锁定宽高比")
+        self.lock_check = StyledCheckBox("锁定宽高比")
         lock_row.addWidget(self.lock_check)
         layout.addLayout(lock_row)
 
@@ -1457,8 +1522,8 @@ class WatermarkTemplateDialog(QDialog):
         layout = QVBoxLayout(panel)
         size_row = QHBoxLayout()
         size_row.addWidget(QLabel("画布尺寸"))
-        self.size_portrait = QRadioButton("9:16 (1080*1920)")
-        self.size_landscape = QRadioButton("16:9 (1920*1080)")
+        self.size_portrait = StyledRadioButton("9:16 (1080*1920)")
+        self.size_landscape = StyledRadioButton("16:9 (1920*1080)")
         self.size_portrait.setChecked(True)
         self.size_portrait.toggled.connect(self.on_size_changed)
         size_row.addWidget(self.size_portrait)
@@ -2244,23 +2309,23 @@ class WatermarkTemplateDialog(QDialog):
             QFrame#templateCard:hover { border-color:#64748B; background:#263244; }
             QFrame#templateCard[selected="true"] { border:2px solid #3B82F6; background:#1D314A; }
             QFrame#divider { color:#334155; background:#334155; max-height:1px; }
-            QPushButton { background:#253247; color:#F8FAFC; border:1px solid #3B4A63; border-radius:8px; padding:7px 12px; min-height:32px; }
+            QPushButton { background:#253247; color:#F8FAFC; border:1px solid #3B4A63; border-radius:7px; padding:5px 11px; min-height:28px; }
             QPushButton:hover { background:#30415A; border-color:#60A5FA; }
             QPushButton:pressed { background:#1E3A5F; border-color:#93C5FD; }
             QPushButton:focus { border:1px solid #93C5FD; background:#30415A; }
             QPushButton:disabled { color:#64748B; background:#1E293B; border-color:#334155; }
-            QPushButton#primaryButton { background:#2563EB; border-color:#60A5FA; color:#FFFFFF; font-weight:700; min-height:34px; padding:6px 16px; border-radius:8px; }
+            QPushButton#primaryButton { background:#2563EB; border-color:#60A5FA; color:#FFFFFF; font-weight:700; min-height:30px; padding:4px 14px; border-radius:8px; }
             QPushButton#primaryButton:hover { background:#1D4ED8; border-color:#93C5FD; }
-            QPushButton#wideButton { min-height:34px; max-height:38px; padding:6px 12px; border-radius:8px; }
-            QPushButton#smallButton { min-height:30px; padding:5px 10px; color:#93C5FD; }
+            QPushButton#wideButton { min-height:30px; max-height:36px; padding:4px 10px; border-radius:8px; }
+            QPushButton#smallButton { min-height:28px; padding:4px 9px; color:#93C5FD; }
             QPushButton#dangerButton { min-height:32px; color:#FCA5A5; border-color:#7F1D1D; background:#2A1C22; }
             QPushButton#dangerButton:hover { background:#3F1D28; border-color:#EF4444; }
             QPushButton#layerTitle { text-align:left; border:0; background:transparent; padding:0; font-weight:700; color:#F8FAFC; }
-            QPushButton#miniActionButton { min-height:30px; max-height:30px; padding:4px 10px; font-size:12px; color:#DDE7F3; background:#243044; border:1px solid #3B4A63; border-radius:7px; }
+            QPushButton#miniActionButton { min-height:28px; max-height:28px; padding:3px 9px; font-size:12px; color:#DDE7F3; background:#243044; border:1px solid #3B4A63; border-radius:7px; }
             QPushButton#miniActionButton:hover { color:#FFFFFF; background:#30415A; border-color:#60A5FA; }
-            QPushButton#toolButton { min-width:38px; max-width:38px; min-height:34px; max-height:34px; padding:0; font-weight:700; border-radius:8px; }
+            QPushButton#toolButton { min-width:36px; max-width:36px; min-height:30px; max-height:30px; padding:0; font-weight:700; border-radius:8px; }
             QPushButton#toolButton:checked { background:#2563EB; border-color:#93C5FD; color:white; }
-            QPushButton#colorButton { min-width:36px; max-width:36px; min-height:36px; max-height:36px; padding:0; border-radius:8px; }
+            QPushButton#colorButton { min-width:28px; max-width:28px; min-height:28px; max-height:28px; padding:0; border-radius:7px; }
             QLineEdit, QTextEdit, QSpinBox, QComboBox { background:#0F172A; color:#F8FAFC; border:1px solid #334155; border-radius:6px; padding:5px 7px; min-height:24px; selection-background-color:#2563EB; }
             QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QComboBox:focus { border-color:#60A5FA; }
             QLineEdit#fontSearch { background:#0B1220; border-color:#2563EB; min-height:24px; max-height:28px; }
@@ -2289,3 +2354,9 @@ class WatermarkTemplateDialog(QDialog):
             QLabel#tips { color:#CBD5E1; background:#0F172A; border:1px solid #334155; border-radius:8px; padding:10px; }
             """
         )
+        for checkbox in self.findChildren(StyledCheckBox):
+            checkbox.setProperty("checkTheme", "dark")
+            checkbox.update()
+        for radio in self.findChildren(StyledRadioButton):
+            radio.setProperty("radioTheme", "dark")
+            radio.update()

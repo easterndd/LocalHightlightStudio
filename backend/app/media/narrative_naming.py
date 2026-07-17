@@ -5,6 +5,8 @@ v3.0: 新增扁平输出命名 YYYYMMDD-剧名-集号串.mp4。
 from __future__ import annotations
 
 import re
+import random
+import string
 from datetime import date
 from pathlib import Path
 
@@ -17,6 +19,29 @@ ROLE_LABELS: dict[NarrativeRole, str] = {
     NarrativeRole.TRANSITION: "过渡",
     NarrativeRole.OUTRO: "收尾",
 }
+
+_INVALID_FILENAME_COMPONENT_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def sanitize_filename_component(
+    value: str | None,
+    *,
+    fallback: str,
+    max_len: int,
+) -> str:
+    """Clean one dynamic filename component without changing the contract."""
+    source = str(value or "")
+    cleaned = _INVALID_FILENAME_COMPONENT_RE.sub("_", source)
+    cleaned = re.sub(r"_+", "_", cleaned).strip(" .")
+    cleaned = cleaned[:max_len].rstrip(" .")
+    if cleaned and not cleaned.strip("_") and "_" not in source:
+        return fallback
+    return cleaned or fallback
+
+
+def sanitize_user_name(value: str | None) -> str:
+    """Clean the user-controlled delivery filename field."""
+    return sanitize_filename_component(value, fallback="name", max_len=32)
 
 
 def sanitize_title(title: str, max_len: int = 24) -> str:
@@ -62,3 +87,32 @@ def build_flat_output_filename(
     safe_name = sanitize_title(drama_name, max_len=20)
     ep_str = "".join(str(n) for n in sorted(episode_numbers)) if episode_numbers else "0"
     return f"{today}-{safe_name}-{ep_str}.mp4"
+
+
+def build_delivery_filename(
+    drama_name: str,
+    user_name: str,
+    episode_numbers: list[int],
+    *,
+    current_date: date | None = None,
+    random_code: str | None = None,
+) -> str:
+    """Build the public delivery filename used by final highlight videos."""
+    current = current_date or date.today()
+    safe_drama_name = sanitize_filename_component(
+        drama_name,
+        fallback="未知剧集",
+        max_len=80,
+    )
+    safe_user_name = sanitize_user_name(user_name)
+    z_value = max((int(number) for number in episode_numbers), default=0) + 1
+    code = sanitize_filename_component(
+        random_code
+        or "".join(random.choices(string.ascii_uppercase, k=4)),
+        fallback="ABCD",
+        max_len=4,
+    ).upper()
+    return (
+        f"素代-GZXY-{safe_drama_name}-原片-{current.strftime('%m%d')}-"
+        f"{safe_user_name}-{code}-接{z_value}.mp4"
+    )

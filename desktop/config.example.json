@@ -13,6 +13,8 @@
     "clip_count_c": 12,
     "episode_start": 1,
     "episode_end": 0,
+    "user_name": "name",
+    "final_video_bitrate_kbps": 4000,
     "ffmpeg_path": "",
     "drama_folder": "",
     "resume": false,

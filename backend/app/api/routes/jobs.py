@@ -5,12 +5,12 @@ v3.0: 拼接优先架构，新的 CreateJobRequest 参数。
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 
 from app.media.ffmpeg_utils import ffmpeg_available, ffmpeg_missing_message
+from app.media.narrative_naming import sanitize_user_name
 from app.media.output_resolution import parse_output_resolution
 from app.media.watermark_template import load_template_data, select_template
 from app.services.config_service import get_app_config
@@ -94,18 +94,9 @@ def _summary_metrics(summary: dict) -> dict[str, int]:
     }
 
 
-# 文件名非法字符（Windows + POSIX 共同的）
-_USER_NAME_INVALID_RE = re.compile(r'[\\/:*?"<>|]')
-
-
 def _sanitize_user_name(raw: str | None) -> str:
-    """清洗用户填入的 name：去除文件名非法字符，trim，截断到 32 字，空回退 'name'。"""
-    if not raw:
-        return "name"
-    cleaned = _USER_NAME_INVALID_RE.sub("_", str(raw)).strip()
-    if not cleaned:
-        return "name"
-    return cleaned[:32]
+    """Backward-compatible wrapper around the shared delivery-name sanitizer."""
+    return sanitize_user_name(raw)
 
 
 def _payload_extra(payload: CreateJobRequest, key: str, default=None):
@@ -179,6 +170,16 @@ def _validate_output_resolution_config(config) -> None:
             parse_output_resolution(preset)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"输出分辨率配置无效: {exc}") from exc
+
+
+def _validate_final_video_bitrate(value: int) -> int:
+    bitrate = int(value or 0)
+    if not 800 <= bitrate <= 50000:
+        raise HTTPException(
+            status_code=400,
+            detail="最终视频码率必须在 800-50000 kbps 之间",
+        )
+    return bitrate
 
 
 def _validate_create_job_config(config, output_dir: str | None) -> None:
@@ -277,6 +278,16 @@ async def create_job_endpoint(payload: CreateJobRequest) -> CreateJobResponse:
     duration_min = max(0.1, min(float(_payload_value(payload, "duration_min", getattr(config, "duration_min", 2.0)) or 2.0), 60.0))
     duration_max = max(duration_min + 0.1, min(float(_payload_value(payload, "duration_max", getattr(config, "duration_max", 14.0)) or 14.0), 120.0))
     output_number = max(1, min(int(_payload_value(payload, "output_number", a + b + c) or (a + b + c)), 50))
+    final_video_bitrate_kbps = _validate_final_video_bitrate(
+        int(
+            _payload_value(
+                payload,
+                "final_video_bitrate_kbps",
+                getattr(config, "final_video_bitrate_kbps", 4000),
+            )
+            or 0
+        )
+    )
     if a + b + c != output_number:
         a = max(0, min(50, round(output_number * 0.30)))
         b = max(0, min(50, round(output_number * 0.50)))
@@ -320,6 +331,7 @@ async def create_job_endpoint(payload: CreateJobRequest) -> CreateJobResponse:
         "video_bitrate_min_kbps",
         "video_bitrate_target_kbps",
         "video_bitrate_max_kbps",
+        "final_video_bitrate_kbps",
     ):
         value = _payload_value(payload, key, None)
         if value is not None and value != getattr(config, key, None):
@@ -347,6 +359,7 @@ async def create_job_endpoint(payload: CreateJobRequest) -> CreateJobResponse:
         episode_start=episode_start,
         episode_end=episode_end,
         user_name=user_name,
+        final_video_bitrate_kbps=final_video_bitrate_kbps,
         output_dir=output_dir,
         output_layout_mode=output_layout_mode,
     )

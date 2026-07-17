@@ -54,10 +54,13 @@ Important fields:
 |---|---|
 | `source` | Concat source video path |
 | `drama_name` | Drama name |
+| `user_name` | Filename identifier captured when the job was created |
+| `final_video_bitrate_kbps` | User-selected final delivery video bitrate |
 | `episode_time_map` | Episode start/end mapping in concat video |
 | `source_tail_manifest` | Generated source-tail assets |
 | `clips` | Ranked highlight candidate metadata |
 | `assets` | Final rendered output assets |
+| `clip_results[].bitrate` | FFprobe target, allowed range, actual bitrate and validation status |
 
 ## 剧情说明 TXT
 
@@ -85,13 +88,19 @@ Where:
 
 - `MMDD` is the current month/day.
 - `user_name` comes from the job request or app config.
-- `RAND4` avoids overwriting and helps trace materials.
+- `RAND4` is a four-letter uppercase random code.
 - `Z = max(included episode numbers) + 1`; fallback is `1`.
+- The desktop output card previews this format in real time while the user edits
+  the filename identifier. The preview uses placeholder drama/random/episode
+  values; the final backend filename uses the actual job values.
 
 ## Postprocess Order
 
 1. Render highlight body.
 2. Apply source-tail and/or external ending according to `highlight_mode`.
 3. Apply output resolution.
-4. Apply watermark template.
-5. Keep the final file at the original `output_path`.
+4. Apply the watermark template and encode the complete video with the
+   job-snapshot `final_video_bitrate_kbps`.
+5. Run FFprobe and require the measured video bitrate to be within ±10% of the
+   requested target.
+6. Keep the validated final file at the original `output_path`.

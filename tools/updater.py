@@ -1,0 +1,371 @@
+"""Apply hash-verified LocalHighlightStudio component update archives safely."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+from typing import Callable
+
+from release_common import COMPONENT_ROOTS, safe_extract_zip, sha256_file, verify_file_records
+
+
+APP_NAME = "LocalHighlightStudio"
+ProgressCallback = Callable[[int, str, str], None]
+
+
+def _emit_progress(
+    callback: ProgressCallback | None,
+    percent: float,
+    status: str,
+    detail: str = "",
+) -> None:
+    if callback is None:
+        return
+    callback(max(0, min(100, int(round(percent)))), status, detail)
+
+
+def user_data_root() -> Path:
+    configured = os.getenv("LOCALHIGHLIGHTSTUDIO_USER_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    base = Path(os.getenv("LOCALAPPDATA", tempfile.gettempdir()))
+    return base / APP_NAME
+
+
+def wait_for_pid(pid: int, timeout: float = 60.0) -> None:
+    if pid <= 0:
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.25)
+    raise TimeoutError(f"process {pid} did not exit within {timeout:.0f} seconds")
+
+
+def stop_sidecar() -> None:
+    if os.name != "nt":
+        return
+    subprocess.run(
+        ["taskkill", "/IM", "ai-clipper-sidecar.exe", "/T", "/F"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def _safe_install_path(install_dir: Path, relative: str) -> Path:
+    root = install_dir.resolve()
+    target = (root / relative).resolve()
+    if os.path.commonpath([str(root), str(target)]) != str(root):
+        raise ValueError(f"update path escapes installation directory: {relative}")
+    return target
+
+
+def _component_owns_path(component: str, relative: str) -> bool:
+    normalized = Path(relative.replace("\\", "/")).as_posix().strip("/")
+    for root in COMPONENT_ROOTS.get(component, ()):
+        root = Path(root).as_posix().strip("/")
+        if normalized == root or normalized.startswith(root + "/"):
+            return True
+    return False
+
+
+def _load_package(
+    package: Path,
+    expected_sha256: str,
+    temp_dir: Path,
+    progress_callback: Callable[[float, str], None] | None = None,
+) -> dict:
+    if expected_sha256 and sha256_file(package).lower() != expected_sha256.lower():
+        raise ValueError("update package SHA256 does not match")
+    with zipfile.ZipFile(package) as archive:
+        last_percent = -1
+
+        def on_extract(current: int, total: int, relative: str) -> None:
+            nonlocal last_percent
+            percent = int(current * 70 / max(total, 1))
+            if progress_callback is not None and percent != last_percent:
+                last_percent = percent
+                progress_callback(percent / 100, f"正在解压：{Path(relative).name}")
+
+        safe_extract_zip(archive, temp_dir, on_extract)
+    manifest_path = temp_dir / "update-manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError("update package has no update-manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("format") != 1 or manifest.get("product") != APP_NAME:
+        raise ValueError("unsupported update package")
+    last_percent = -1
+
+    def on_verify(current: int, total: int, relative: str) -> None:
+        nonlocal last_percent
+        percent = 70 + int(current * 30 / max(total, 1))
+        if progress_callback is not None and percent != last_percent:
+            last_percent = percent
+            progress_callback(percent / 100, f"正在校验：{Path(relative).name}")
+
+    errors = verify_file_records(
+        temp_dir / "payload",
+        manifest.get("files", []),
+        on_verify,
+    )
+    if errors:
+        raise ValueError("invalid update payload: " + "; ".join(errors[:10]))
+    return manifest
+
+
+def _merge_local_manifest(current: dict, update: dict) -> dict:
+    if not current:
+        current = {
+            "format": 2, "product": APP_NAME, "components": {}
+        }
+    else:
+        current = dict(current)
+        current["components"] = dict(current.get("components", {}))
+    records = update.get("files", [])
+    current["product_version"] = update.get("product_version", current.get("product_version"))
+    current["protocol_version"] = update.get("protocol_version", current.get("protocol_version", 1))
+    current.setdefault("components", {})[update["component"]] = {
+        "version": update["component_version"],
+        "files": records,
+        "file_count": len(records),
+        "bytes": sum(int(item["bytes"]) for item in records),
+        "sha256": update.get("component_sha256", ""),
+    }
+    return current
+
+
+def apply_updates(
+    packages: list[tuple[Path, str]],
+    install_dir: Path,
+    progress_callback: ProgressCallback | None = None,
+) -> None:
+    install_dir = install_dir.resolve()
+    _emit_progress(progress_callback, 1, "正在准备更新", "检查软件安装目录")
+    if not (install_dir / "LocalHighlightStudio.exe").is_file():
+        raise FileNotFoundError(f"invalid installation directory: {install_dir}")
+    work_root = user_data_root() / "updates"
+    work_root.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.mkdtemp(prefix="apply-", dir=work_root))
+    backup_dir = Path(tempfile.mkdtemp(prefix="backup-", dir=work_root))
+    changed: list[tuple[Path, Path | None]] = []
+    try:
+        extracted: list[tuple[dict, Path]] = []
+        current_manifest_path = install_dir / "manifest.json"
+        current_manifest = json.loads(current_manifest_path.read_text(encoding="utf-8"))
+        if current_manifest.get("product") != APP_NAME:
+            raise ValueError("installation manifest belongs to another product")
+        claimed_paths: set[str] = set()
+        target_product_version = ""
+        for index, (package, expected_sha256) in enumerate(packages):
+            package_dir = temp_dir / str(index)
+            package_dir.mkdir(parents=True)
+            package_start = 3 + index * 32 / max(len(packages), 1)
+            package_span = 32 / max(len(packages), 1)
+            _emit_progress(
+                progress_callback,
+                package_start,
+                "正在校验更新组件",
+                package.name,
+            )
+
+            def on_package_progress(
+                fraction: float,
+                detail: str,
+                start: float = package_start,
+                span: float = package_span,
+            ) -> None:
+                _emit_progress(
+                    progress_callback,
+                    start + span * fraction,
+                    "正在校验更新组件",
+                    detail,
+                )
+
+            update = _load_package(
+                package.resolve(),
+                expected_sha256,
+                package_dir,
+                on_package_progress,
+            )
+            component = str(update["component"])
+            if component not in COMPONENT_ROOTS:
+                raise ValueError(f"unsupported update component: {component}")
+            package_target = str(update.get("product_version") or "")
+            if target_product_version and package_target != target_product_version:
+                raise ValueError("component packages target different product versions")
+            target_product_version = package_target
+            current_version = str(current_manifest.get("components", {}).get(component, {}).get("version", ""))
+            required_version = str(update.get("from_version", ""))
+            if required_version and required_version != current_version:
+                raise ValueError(
+                    f"{component} update requires {required_version}, installed version is {current_version or 'unknown'}"
+                )
+            paths = {str(item["path"]) for item in update["files"]} | {
+                str(item) for item in update.get("remove", [])
+            }
+            invalid_path = next((path for path in paths if not _component_owns_path(component, path)), None)
+            if invalid_path:
+                raise ValueError(f"{component} update cannot modify path: {invalid_path}")
+            duplicate = paths & claimed_paths
+            if duplicate:
+                raise ValueError(f"multiple update packages modify the same path: {sorted(duplicate)[0]}")
+            claimed_paths.update(paths)
+            extracted.append((update, package_dir / "payload"))
+
+        total_changes = sum(
+            len(update.get("files", [])) + len(update.get("remove", []))
+            for update, _payload in extracted
+        )
+        completed_changes = 0
+        for update, payload in extracted:
+            component = str(update["component"])
+            for record in update["files"]:
+                relative = record["path"]
+                _emit_progress(
+                    progress_callback,
+                    35 + completed_changes * 47 / max(total_changes, 1),
+                    f"正在安装 {component}",
+                    relative,
+                )
+                source = payload / relative
+                target = _safe_install_path(install_dir, relative)
+                backup = backup_dir / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                previous: Path | None = None
+                if target.exists():
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(target, backup)
+                    previous = backup
+                replacement = target.with_name(target.name + ".update-new")
+                shutil.copy2(source, replacement)
+                os.replace(replacement, target)
+                changed.append((target, previous))
+                completed_changes += 1
+
+            for relative in update.get("remove", []):
+                _emit_progress(
+                    progress_callback,
+                    35 + completed_changes * 47 / max(total_changes, 1),
+                    f"正在清理 {component}",
+                    relative,
+                )
+                target = _safe_install_path(install_dir, relative)
+                if target.is_file():
+                    backup = backup_dir / relative
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(target, backup)
+                    target.unlink()
+                    changed.append((target, backup))
+                completed_changes += 1
+
+        total_verify = sum(len(update.get("files", [])) for update, _payload in extracted)
+        completed_verify = 0
+        for update, _payload in extracted:
+            component = str(update["component"])
+
+            def on_installed_verify(
+                current: int,
+                _total: int,
+                relative: str,
+                base: int = completed_verify,
+                name: str = component,
+            ) -> None:
+                _emit_progress(
+                    progress_callback,
+                    82 + (base + current) * 16 / max(total_verify, 1),
+                    f"正在验证 {name}",
+                    relative,
+                )
+
+            errors = verify_file_records(
+                install_dir,
+                update["files"],
+                on_installed_verify,
+            )
+            if errors:
+                raise RuntimeError("installed update verification failed: " + "; ".join(errors[:10]))
+            completed_verify += len(update.get("files", []))
+            current_manifest = _merge_local_manifest(current_manifest, update)
+        _emit_progress(progress_callback, 99, "正在完成更新", "写入新版组件信息")
+        temporary_manifest = current_manifest_path.with_suffix(".json.new")
+        temporary_manifest.write_text(
+            json.dumps(current_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        os.replace(temporary_manifest, current_manifest_path)
+    except Exception:
+        for target, backup in reversed(changed):
+            if backup and backup.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(backup, target)
+            elif target.exists():
+                target.unlink()
+        raise
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        shutil.rmtree(backup_dir, ignore_errors=True)
+    _emit_progress(progress_callback, 100, "更新完成", "所有组件均已安装并校验成功")
+
+
+def apply_update(
+    package: Path,
+    install_dir: Path,
+    expected_sha256: str = "",
+    progress_callback: ProgressCallback | None = None,
+) -> None:
+    apply_updates(
+        [(package, expected_sha256)],
+        install_dir,
+        progress_callback=progress_callback,
+    )
+
+
+def restart_application(install_dir: Path) -> None:
+    executable = install_dir / "LocalHighlightStudio.exe"
+    subprocess.Popen([str(executable)], cwd=str(install_dir), close_fds=True)
+
+
+def make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Apply a LocalHighlightStudio component update")
+    parser.add_argument("--package", type=Path, action="append", required=True)
+    parser.add_argument("--install-dir", type=Path, required=True)
+    parser.add_argument("--expected-sha256", action="append", default=[])
+    parser.add_argument("--wait-pid", type=int, default=0)
+    parser.add_argument("--restart", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = make_parser().parse_args(argv)
+    try:
+        wait_for_pid(args.wait_pid)
+        stop_sidecar()
+        hashes = args.expected_sha256
+        if hashes and len(hashes) != len(args.package):
+            raise ValueError("each --package must have one --expected-sha256")
+        if not hashes:
+            hashes = [""] * len(args.package)
+        apply_updates(list(zip(args.package, hashes)), args.install_dir)
+        if args.restart:
+            restart_application(args.install_dir)
+        return 0
+    except Exception as exc:
+        error_dir = user_data_root() / "logs"
+        error_dir.mkdir(parents=True, exist_ok=True)
+        (error_dir / "updater-error.log").write_text(str(exc) + "\n", encoding="utf-8")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

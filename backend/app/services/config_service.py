@@ -187,6 +187,7 @@ async def update_app_config(payload: AppConfig) -> AppConfig:
         "video_bitrate_min_kbps": max(800, min(int(getattr(payload, "video_bitrate_min_kbps", 3000) or 3000), 50000)),
         "video_bitrate_target_kbps": max(800, min(int(getattr(payload, "video_bitrate_target_kbps", 4000) or 4000), 50000)),
         "video_bitrate_max_kbps": max(800, min(int(getattr(payload, "video_bitrate_max_kbps", 5400) or 5400), 50000)),
+        "final_video_bitrate_kbps": max(800, min(int(getattr(payload, "final_video_bitrate_kbps", 4000) or 4000), 50000)),
     })
     # 强制覆盖硬编码字段
     config = _apply_hardcoded_config(config)
@@ -241,6 +242,7 @@ async def update_app_config_from_request(payload: UpdateAppConfigRequest) -> App
         "video_bitrate_min_kbps": max(800, min(int(getattr(merged, "video_bitrate_min_kbps", 3000) or 3000), 50000)),
         "video_bitrate_target_kbps": max(800, min(int(getattr(merged, "video_bitrate_target_kbps", 4000) or 4000), 50000)),
         "video_bitrate_max_kbps": max(800, min(int(getattr(merged, "video_bitrate_max_kbps", 5400) or 5400), 50000)),
+        "final_video_bitrate_kbps": max(800, min(int(getattr(merged, "final_video_bitrate_kbps", 4000) or 4000), 50000)),
     })
 
     # 持久化前再次强制覆盖硬编码字段（防止历史脏数据被写回）

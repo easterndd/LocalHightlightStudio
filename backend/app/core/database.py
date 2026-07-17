@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     summary_path TEXT,
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     user_name TEXT NOT NULL DEFAULT 'name',
+    final_video_bitrate_kbps INTEGER NOT NULL DEFAULT 4000,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -114,6 +115,7 @@ async def init_db() -> None:
         await _migrate_v2(db)
         await _migrate_v3(db)
         await _migrate_v4(db)
+        await _migrate_v5(db)
         await db.commit()
 
 
@@ -145,6 +147,17 @@ async def _migrate_v4(db: aiosqlite.Connection) -> None:
     """v4 迁移：jobs 增加 user_name 列，作为输出文件名的 {name} 占位。"""
     try:
         await db.execute("ALTER TABLE jobs ADD COLUMN user_name TEXT NOT NULL DEFAULT 'name'")
+    except Exception:
+        pass  # 列已存在，忽略
+
+
+async def _migrate_v5(db: aiosqlite.Connection) -> None:
+    """v5 迁移：jobs 增加最终水印编码码率任务快照。"""
+    try:
+        await db.execute(
+            "ALTER TABLE jobs ADD COLUMN "
+            "final_video_bitrate_kbps INTEGER NOT NULL DEFAULT 4000"
+        )
     except Exception:
         pass  # 列已存在，忽略
 

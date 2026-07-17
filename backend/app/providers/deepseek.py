@@ -22,8 +22,8 @@ ROLE_FALLBACK_TITLES = {
     NarrativeRole.OUTRO: "收尾总结片段",
 }
 MIN_KEY_LENGTH = 20
-TARGET_RANKED_CLIPS = 6
-MAX_RANKED_CLIPS = 8
+TARGET_RANKED_CLIPS = 12
+MAX_RANKED_CLIPS = 12
 MIN_CLIP_GAP_SEC = 3.0
 
 
@@ -79,8 +79,14 @@ async def rank_highlights_with_deepseek(
     if not candidates:
         return []
 
-    # 扩充候选池至目标数量
-    candidate_pool = _ensure_candidate_pool(candidates, asr_segments, duration_sec)
+    # DeepSeek 负责提供高质量种子候选，最终准确数量由渲染计划补齐。
+    requested_count = max(1, min(int(getattr(config, "output_number", TARGET_RANKED_CLIPS) or 1), MAX_RANKED_CLIPS))
+    candidate_pool = _ensure_candidate_pool(
+        candidates,
+        asr_segments,
+        duration_sec,
+        target_count=requested_count,
+    )
 
     api_key = normalize_api_key(config.deepseek_api_key)
     if not api_key:
@@ -90,11 +96,12 @@ async def rank_highlights_with_deepseek(
             candidate_pool,
             asr_segments,
             duration_sec,
+            target_count=requested_count,
         )
 
     # 准备候选数据（最多 12 个）
     payload_candidates = []
-    for idx, cand in enumerate(candidate_pool[:12]):
+    for idx, cand in enumerate(candidate_pool[:requested_count]):
         text = " ".join(
             seg.text for seg in asr_segments
             if not (seg.end < cand.start or seg.start > cand.end)
@@ -118,7 +125,7 @@ async def rank_highlights_with_deepseek(
         f"items 中每个元素包含 id, rank, role(hook/climax/transition/outro), "
         f"hook_type(conflict/suspense/twist/emotion/action), narrative_title(5-15字中文钩子标题), "
         f"is_suspense_end(true/false), rationale。"
-        f"候选数量={len(payload_candidates)}；必须输出 {min(6, len(payload_candidates))} 个不同 id 的片段。"
+        f"候选数量={len(payload_candidates)}；必须输出 {min(requested_count, len(payload_candidates))} 个不同 id 的片段。"
         "排序需符合 hook→过渡→高潮→收尾 的叙事逻辑。"
         "hook_type 必须准确分类：conflict(争吵对峙)、suspense(悬念揭秘)、twist(反转)、emotion(情感)、action(动作追逐)。"
         "narrative_title 要吸引眼球、制造悬念，如'他居然背叛了全家人！'。"
@@ -158,19 +165,27 @@ async def rank_highlights_with_deepseek(
                     candidate_pool,
                     asr_segments,
                     duration_sec,
+                    target_count=requested_count,
                 )
             response.raise_for_status()
             content = response.json()["choices"][0]["message"]["content"]
             ranked = _parse_rank_response(content)
             result = _apply_ranking(candidate_pool, ranked, asr_segments)
             if result and not result[0].rationale.startswith("规则排序回退"):
-                return _pad_ranked_clips(result, candidate_pool, asr_segments, duration_sec)
+                return _pad_ranked_clips(
+                    result,
+                    candidate_pool,
+                    asr_segments,
+                    duration_sec,
+                    target_count=requested_count,
+                )
             # 解析结果无效，回退
             return _pad_ranked_clips(
                 _fallback_rank(candidate_pool, asr_segments, "DeepSeek 返回结果无法解析"),
                 candidate_pool,
                 asr_segments,
                 duration_sec,
+                target_count=requested_count,
             )
     except httpx.HTTPStatusError as exc:
         reason = f"DeepSeek HTTP {exc.response.status_code}: {exc.response.text[:180]}"
@@ -180,6 +195,7 @@ async def rank_highlights_with_deepseek(
             candidate_pool,
             asr_segments,
             duration_sec,
+            target_count=requested_count,
         )
     except Exception as exc:
         reason = f"DeepSeek 调用异常: {exc}"
@@ -189,6 +205,7 @@ async def rank_highlights_with_deepseek(
             candidate_pool,
             asr_segments,
             duration_sec,
+            target_count=requested_count,
         )
 
 
@@ -200,21 +217,23 @@ def _ensure_candidate_pool(
     candidates: list[HighlightCandidate],
     asr_segments: list[AsrSegment],
     duration_sec: float,
+    target_count: int = TARGET_RANKED_CLIPS,
 ) -> list[HighlightCandidate]:
     """
     确保候选池至少有 TARGET_RANKED_CLIPS 个，不足时按时间轴均匀补位。
     """
+    target_count = max(1, min(int(target_count or 1), MAX_RANKED_CLIPS))
     pool = list(candidates)
-    if len(pool) >= TARGET_RANKED_CLIPS or duration_sec <= 0:
+    if len(pool) >= target_count or duration_sec <= 0:
         return pool
 
     used = {_candidate_key(item) for item in pool}
-    stride = max(duration_sec / (TARGET_RANKED_CLIPS + 1), MIN_CLIP_GAP_SEC + 1.0)
+    stride = max(duration_sec / (target_count + 1), MIN_CLIP_GAP_SEC + 1.0)
     window = min(8.0, max(duration_sec * 0.12, 3.0))
 
     start = 0.0
     idx = 0
-    while len(pool) < TARGET_RANKED_CLIPS and start < duration_sec - 2.0:
+    while len(pool) < target_count and start < duration_sec - 2.0:
         end = min(start + window, duration_sec)
         key = (round(start, 2), round(end, 2))
         if key not in used and end - start >= 2.0:
@@ -242,14 +261,20 @@ def _pad_ranked_clips(
     candidates: list[HighlightCandidate],
     asr_segments: list[AsrSegment],
     duration_sec: float = 0.0,
+    target_count: int = TARGET_RANKED_CLIPS,
 ) -> list[HighlightCandidate]:
     """
     若排序后的候选不足目标数量，从候选池中按高分补位。
     """
-    candidate_pool = _ensure_candidate_pool(candidates, asr_segments, duration_sec)
-    target = min(TARGET_RANKED_CLIPS, len(candidate_pool))
+    candidate_pool = _ensure_candidate_pool(
+        candidates,
+        asr_segments,
+        duration_sec,
+        target_count=target_count,
+    )
+    target = min(max(1, int(target_count or 1)), len(candidate_pool), MAX_RANKED_CLIPS)
     if len(ranked) >= target:
-        return ranked[:MAX_RANKED_CLIPS]
+        return ranked[:target]
 
     used = {_candidate_key(item) for item in ranked}
     ordered = sorted(candidate_pool, key=lambda item: item.score, reverse=True)

@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "active_template_id": "default_portrait",
+  "active_template_id": "template_812b3eaf",
   "templates": [
     {
       "id": "default_portrait",
@@ -11,7 +11,7 @@
       "applicable_sizes": [
         "9:16"
       ],
-      "updated_at": "2026-07-13 17:52:56",
+      "updated_at": "2026-07-16 16:20:16",
       "layers": [
         {
           "id": "title",
@@ -196,7 +196,7 @@
       "applicable_sizes": [
         "9:16"
       ],
-      "updated_at": "2026-07-08 20:31:16",
+      "updated_at": "2026-07-16 16:39:07",
       "layers": [
         {
           "id": "title",
@@ -288,7 +288,7 @@
           "type": "image",
           "role": "custom_image",
           "name": "2",
-          "enabled": true,
+          "enabled": false,
           "source": "da436746cfcfd5f1.png",
           "x": 540,
           "y": 960,
@@ -304,7 +304,7 @@
           "type": "image",
           "role": "custom_image",
           "name": "3",
-          "enabled": true,
+          "enabled": false,
           "source": "7ad499796d914fe9.png",
           "x": 540,
           "y": 960,
@@ -320,7 +320,7 @@
           "type": "image",
           "role": "custom_image",
           "name": "4",
-          "enabled": true,
+          "enabled": false,
           "source": "63b24c8922c1dbbb.png",
           "x": 540,
           "y": 960,
@@ -328,7 +328,7 @@
           "height": 1921,
           "original_width": 300,
           "original_height": 534,
-          "lock_aspect_ratio": true,
+          "lock_aspect_ratio": false,
           "opacity": 1.0
         },
         {
@@ -336,7 +336,7 @@
           "type": "image",
           "role": "custom_image",
           "name": "5",
-          "enabled": true,
+          "enabled": false,
           "source": "7479eadda0d332b8.png",
           "x": 539,
           "y": 960,
@@ -508,7 +508,7 @@
       "applicable_sizes": [
         "9:16"
       ],
-      "updated_at": "2026-07-13 16:51:35",
+      "updated_at": "2026-07-16 16:38:48",
       "layers": [
         {
           "id": "title",
@@ -656,7 +656,7 @@
       "applicable_sizes": [
         "9:16"
       ],
-      "updated_at": "2026-07-13 16:51:25",
+      "updated_at": "2026-07-16 16:20:23",
       "layers": [
         {
           "id": "title",

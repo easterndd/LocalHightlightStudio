@@ -845,7 +845,7 @@ GPU 编码
 
 - 前端 `episode_end=0` 表示“当前最新集”，后端创建任务和 worker 必须在扫描到每部剧的实际集数后再展开到最后一集。
 - 前端的 `duration_min` / `duration_max` 是渲染计划的硬性时长区间来源，后端 A/B/C 三档只能在该区间内均分，不允许继续使用写死的 2-3、3-8、8-14 分钟。
-- 前端的 `output_number` 必须同步拆分为 `clip_count_a + clip_count_b + clip_count_c`，后端收到异常 payload 时也要重新归一，保证最终计划数与用户设置一致。
+- 前端的 `output_number` 表示每部剧必须成功生成的准确数量，并同步拆分为 `clip_count_a + clip_count_b + clip_count_c`。后端收到异常 payload 时要重新归一；单片失败必须用备用候选补位，最终成功数不足 `output_number` 时整部剧任务标记为失败，不能降级为较小的计划数或“部分完成”。
 
 ## 20. 企业级产品目标与用户角色
 

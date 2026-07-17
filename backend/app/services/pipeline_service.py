@@ -457,6 +457,7 @@ async def run_ai_job(job_id: str) -> None:
             episode_time_map=episode_time_map,
             source_tail_manifest=source_tail_manifest,
             user_name=job_user_name,
+            final_video_bitrate_kbps=job.final_video_bitrate_kbps,
         )
 
         try:
@@ -466,10 +467,10 @@ async def run_ai_job(job_id: str) -> None:
             planned_clips = int(runtime.planned_clip_count or len(runtime.ranked_highlights) or 0)
             rendered_clips = len(runtime.rendered_files or [])
             failed_clips = len(runtime.clip_failures or [])
-            if planned_clips > 0 and rendered_clips <= 0:
+            if not _exact_output_count_met(planned_clips, rendered_clips):
                 error_msg = (
-                    f"no valid output clips rendered; planned={planned_clips}, "
-                    f"failed={failed_clips}"
+                    f"exact output count not met; requested={planned_clips}, "
+                    f"rendered={rendered_clips}, missing={max(planned_clips - rendered_clips, 0)}"
                 )
                 await update_video_task(task.id, status=JobStatus.FAILED, progress=100, error=error_msg)
                 await increment_job_counters(job_id, failed=1)
@@ -478,17 +479,13 @@ async def run_ai_job(job_id: str) -> None:
                     WsVideoFailedEvent(
                         job_id=job_id,
                         video_stem=task.video_stem,
-                        error=format_error("NO_VALID_OUTPUT", error_msg),
+                        error=format_error("EXACT_OUTPUT_COUNT_NOT_MET", error_msg),
                     ),
                 )
                 _cleanup_task_intermediates(task, config, temp_dir=_safe_task_temp_dir(task.video_path))
                 continue
 
-            task_status = (
-                JobStatus.PARTIAL
-                if failed_clips > 0 or (planned_clips > 0 and rendered_clips < planned_clips)
-                else JobStatus.DONE
-            )
+            task_status = JobStatus.DONE
             await update_video_task(task.id, status=task_status, progress=100)
             await increment_job_counters(job_id, done=1)
 
@@ -655,7 +652,8 @@ async def _finalize_job(job_id: str, output_root: Path) -> None:
                     }
                 )
 
-    outputs = _collect_output_documents(output_root)
+    task_output_dirs = [Path(task.output_dir) for task in (job.video_tasks if job else [])]
+    outputs = _collect_output_documents(output_root, output_dirs=task_output_dirs or None)
     output_metrics = _summarize_output_documents(outputs)
     planned_clips = output_metrics["planned_clips"]
     rendered_clips = output_metrics["rendered_clips"]
@@ -663,10 +661,10 @@ async def _finalize_job(job_id: str, output_root: Path) -> None:
 
     if await is_cancel_requested(job_id):
         final_status = JobStatus.CANCELLED
-    elif rendered_clips <= 0 and (failed > 0 or planned_clips > 0):
+    elif failed > 0 or failed_clips > 0 or (
+        planned_clips > 0 and not _exact_output_count_met(planned_clips, rendered_clips)
+    ):
         final_status = JobStatus.FAILED
-    elif failed > 0 or failed_clips > 0 or (planned_clips > 0 and rendered_clips < planned_clips):
-        final_status = JobStatus.PARTIAL
     else:
         final_status = JobStatus.DONE
 
@@ -693,6 +691,10 @@ async def _finalize_job(job_id: str, output_root: Path) -> None:
             {
                 "job_id": job_id,
                 "output_root": str(output_root),
+                "user_name": job.user_name if job else "name",
+                "final_video_bitrate_kbps": (
+                    job.final_video_bitrate_kbps if job else 4000
+                ),
                 "done": done,
                 "failed": failed,
                 "skipped": skipped,
@@ -751,13 +753,21 @@ async def _finalize_job(job_id: str, output_root: Path) -> None:
         logger.warning("jobs_workspace_cleanup_failed", job_id=job_id, **jobs_cleanup)
 
 
-def _collect_output_documents(output_root: Path) -> list[dict]:
+def _collect_output_documents(
+    output_root: Path,
+    output_dirs: list[Path] | None = None,
+) -> list[dict]:
     """Collect per-drama output docs for job_summary.json."""
     if not output_root.exists():
         return []
 
     result: list[dict] = []
-    for drama_dir in sorted([p for p in output_root.iterdir() if p.is_dir() and p.name != "_jobs"]):
+    drama_dirs = (
+        [Path(path) for path in output_dirs if Path(path).is_dir()]
+        if output_dirs is not None
+        else [p for p in output_root.iterdir() if p.is_dir() and p.name != "_jobs"]
+    )
+    for drama_dir in sorted(drama_dirs):
         manifest_path = drama_dir / "manifest.json"
         manifest: dict = {}
         if manifest_path.is_file():
@@ -813,3 +823,10 @@ def _summarize_output_documents(outputs: list[dict]) -> dict[str, int]:
         "rendered_clips": rendered,
         "failed_clips": failed,
     }
+
+
+def _exact_output_count_met(requested: int, rendered: int) -> bool:
+    """Return true only when a positive exact-count contract is fulfilled."""
+    requested = int(requested or 0)
+    rendered = int(rendered or 0)
+    return requested > 0 and rendered == requested

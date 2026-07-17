@@ -60,6 +60,7 @@ def _row_to_job_summary(row) -> JobSummary:
         failed=row["failed"],
         skipped=row["skipped"],
         user_name=row["user_name"] or "name",
+        final_video_bitrate_kbps=int(row["final_video_bitrate_kbps"] or 4000),
     )
 
 
@@ -72,6 +73,7 @@ async def create_job(
     episode_time_maps: dict[str, list[tuple[float, float, int]]] | None = None,
     concat_durations: dict[str, float] | None = None,
     user_name: str = "name",
+    final_video_bitrate_kbps: int = 4000,
     output_dir: str | None = None,
     output_layout_mode: str = "date_flat",
 ) -> JobDetailResponse:
@@ -193,10 +195,22 @@ async def create_job(
         """
         INSERT INTO jobs (
             id, folder_path, output_root, status, total, done, failed, skipped,
-            summary_path, cancel_requested, user_name, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, NULL, 0, ?, ?, ?)
+            summary_path, cancel_requested, user_name, final_video_bitrate_kbps,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, NULL, 0, ?, ?, ?, ?)
         """,
-        (job_id, str(folder_path), str(output_root), JobStatus.PENDING.value, total_tasks, skipped_count, user_name, now, now),
+        (
+            job_id,
+            str(folder_path),
+            str(output_root),
+            JobStatus.PENDING.value,
+            total_tasks,
+            skipped_count,
+            user_name,
+            int(final_video_bitrate_kbps),
+            now,
+            now,
+        ),
     )
 
     if video_rows:
@@ -259,6 +273,7 @@ async def create_job(
         failed=0,
         skipped=skipped_count,
         user_name=user_name,
+        final_video_bitrate_kbps=int(final_video_bitrate_kbps),
         video_tasks=task_summaries,
     )
 

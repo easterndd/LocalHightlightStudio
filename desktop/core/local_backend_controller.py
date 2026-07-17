@@ -13,6 +13,8 @@ from typing import IO, Optional
 
 import requests
 
+from core.runtime_paths import user_cache_dir, user_data_root, user_logs_dir, user_models_dir
+
 
 def _hidden_process_kwargs() -> dict[str, object]:
     """Prevent the bundled backend and its console children from flashing."""
@@ -63,24 +65,18 @@ class LocalBackendController:
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
         if getattr(sys, "frozen", False):
-            data_root = Path(sys.executable).resolve().parent / "data"
+            data_root = user_data_root() / "data"
+            data_root.mkdir(parents=True, exist_ok=True)
         else:
             data_root = backend_dir.parent / "backend" / "data"
         env.setdefault("AI_CLIPPER_DATA_DIR", str(data_root))
-        # Keep downloaded models and framework caches off the system drive.
-        # These defaults are used only when the user has not configured a path.
-        e_drive_data = Path("E:/LocalHighlightStudioData")
-        env.setdefault("HF_HOME", str(e_drive_data / "cache" / "huggingface"))
-        env.setdefault("MODELSCOPE_CACHE", str(e_drive_data / "cache" / "modelscope"))
+        cache_dir = user_cache_dir()
+        env.setdefault("HF_HOME", str(cache_dir / "huggingface"))
+        env.setdefault("MODELSCOPE_CACHE", str(cache_dir / "modelscope"))
         env["PYTHONPATH"] = str(backend_dir.parent)
         project_models_dir = backend_dir.parent / "models"
         packaged_models_dir = self._packaged_root() / "models"
-        user_models_dir = Path(
-            os.environ.get(
-                "LOCALHIGHLIGHTSTUDIO_MODELS_DIR",
-                str(Path("E:/LocalHighlightStudioData") / "models"),
-            )
-        )
+        downloaded_models_dir = user_models_dir()
         env.setdefault(
             "AICLIP_MODELS_DIR",
             str(
@@ -90,7 +86,7 @@ class LocalBackendController:
                     # Development UI and backend must share the same project-level
                     # models directory. build_assets is a release/build input,
                     # not the user's download destination.
-                    project_models_dir if not getattr(sys, "frozen", False) else user_models_dir
+                    project_models_dir if not getattr(sys, "frozen", False) else downloaded_models_dir
                 )
             ),
         )
@@ -185,7 +181,7 @@ class LocalBackendController:
 
     def _prepare_log_file(self) -> None:
         self._close_log_file()
-        log_dir = Path(tempfile.gettempdir()) / "LocalHighlightStudio"
+        log_dir = user_logs_dir()
         log_dir.mkdir(parents=True, exist_ok=True)
         self._log_path = log_dir / f"backend-startup-{int(time.time())}.log"
         self._log_handle = self._log_path.open("w", encoding="utf-8", errors="replace")

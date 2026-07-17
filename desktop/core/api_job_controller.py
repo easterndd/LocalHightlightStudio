@@ -139,6 +139,9 @@ class ApiJobController(QThread):
             "first_episode_clips": 1,
             "first_episode_random": False,
             "user_name": getattr(self.config, "user_name", "name") or "name",
+            "final_video_bitrate_kbps": int(
+                getattr(self.config, "final_video_bitrate_kbps", 4000) or 4000
+            ),
             "output_dir": output_dir,
             "output_layout_mode": getattr(self.config, "output_layout_mode", "date_flat") or "date_flat",
             "cleanup_intermediate_files": bool(getattr(self.config, "cleanup_intermediate_files", True)),
@@ -194,7 +197,7 @@ class ApiJobController(QThread):
                         if job_status in {"done", "partial", "failed", "cancelled"}:
                             self.progress_updated.emit(self.STAGE_TOTAL, 100, 100, "任务完成")
                             self._publish_job_result_details(status)
-                            ok = job_status in {"done", "partial"} and failed == 0
+                            ok = job_status == "done" and failed == 0
                             self.processing_finished.emit(ok, f"Job complete: status={job_status}, done={done}, failed={failed}")
                             break
                     now = time.time()
@@ -273,7 +276,7 @@ class ApiJobController(QThread):
         if planned or rendered or failed:
             self.log_message.emit(
                 "INFO",
-                f"Output summary: status={final_status}, planned={planned}, rendered={rendered}, failed={failed}",
+                f"Output summary: status={final_status}, requested={planned}, rendered={rendered}, missing={failed}",
             )
 
         if clip_failures:
@@ -422,7 +425,7 @@ class ApiJobController(QThread):
             self.progress_updated.emit(self.STAGE_TOTAL, 100, 100, "任务完成")
             status = self._fetch_job_status()
             self._publish_job_result_details(status)
-            ok = (final_status in {"", "done", "partial"}) and failed == 0
+            ok = (final_status in {"", "done"}) and failed == 0
             self.processing_finished.emit(ok, f"Job complete: status={final_status or 'done'}, done={done}, failed={failed}")
         elif event_type == "error":
             detail = event.get("detail") or ""
