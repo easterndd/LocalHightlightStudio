@@ -32,12 +32,9 @@ class Settings:
     app_name: str = "AI Highlight Clipper API"
     api_version: str = "0.1.0"
 
-    # 许可证相关
-    # 永久固定的 HMAC 密钥：所有打包版本共用同一密钥，不再每次打包轮换。
-    # 这样已激活用户升级后免激活（token 存于 %APPDATA%/app.db，与密钥无关）；
-    # 即使 app.db 丢失需重新激活，旧激活码仍有效。注册机使用相同密钥签发。
-    license_hmac_secret: str = "AI-HIGHLIGHT-CLIPPER-DEV-SECRET-2026"
-    license_dev_skip: bool = False  # 将在 __post_init__ 中根据环境变量计算
+    # Kept for backwards-compatible logging only.  The policy is intentionally
+    # derived from build mode; there is no customer-side signing secret.
+    license_dev_skip: bool = False
 
     # Mock 流水线参数
     default_mock_fail_rate: float = 0.08
@@ -48,8 +45,8 @@ class Settings:
         object.__setattr__(self, "license_dev_skip", self._calc_license_dev_skip())
 
     def _calc_license_dev_skip(self) -> bool:
-        env = os.getenv("LICENSE_DEV_SKIP", "").strip().lower()
-        return env in {"on", "yes", "1", "true"}
+        from app.core.license_policy import can_skip_license
+        return can_skip_license()
 
     @property
     def data_root(self) -> Path:

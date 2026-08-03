@@ -31,6 +31,8 @@ Important fields:
 | `done` / `failed` / `skipped` | Job counters |
 | `pipeline` | `ai` or `mock` |
 | `failures` | Failed drama/task details |
+| `planned_clips` / `rendered_clips` | Requested exact count and actual output count |
+| `shortfall_clips` | Count not filled after candidate expansion and retries; this is a warning, not a task failure |
 | `outputs` | Per-drama output document list |
 | `completed_at` | UTC completion time |
 
@@ -42,6 +44,9 @@ Each `outputs[]` item includes:
 - `description_files`
 - `video_files`
 - `clip_count`
+- `output_shortfall_count`
+- `output_shortfall_reason`
+- `output_warnings`
 - `source_tail_count`
 
 ## manifest.json
@@ -61,6 +66,15 @@ Important fields:
 | `clips` | Ranked highlight candidate metadata |
 | `assets` | Final rendered output assets |
 | `clip_results[].bitrate` | FFprobe target, allowed range, actual bitrate and validation status |
+| `output_count_satisfied` | Whether actual output reached the configured exact count |
+| `output_shortfall_count` | Difference between configured and actual output counts |
+| `output_shortfall_reason` | User-facing explanation for the shortfall |
+| `output_warnings` | Structured non-fatal output-count warnings |
+
+An output-count shortfall does not fail the drama or job. Successfully rendered
+videos are retained and registered normally; the desktop shows the configured
+count, actual count, missing count, and the recorded reason. Pipeline exceptions,
+cancellation, and other hard failures still use the normal failed status.
 
 ## 剧情说明 TXT
 

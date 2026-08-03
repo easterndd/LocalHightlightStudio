@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import time
+from dataclasses import dataclass
 
 try:
     import config as config_module
@@ -15,6 +16,7 @@ try:
         get_video_resolution,
         probe_media_info,
     )
+    from .gpu_accel import encoder_attempts, decode_input_args, nvenc_requested, video_accel_mode
     from .video_commands import ffmpeg_resource_args
     from .process_utils import hidden_process_kwargs
     from .utils import _esc
@@ -33,6 +35,7 @@ except ImportError:
         get_video_resolution,
         probe_media_info,
     )
+    from gpu_accel import encoder_attempts, decode_input_args, nvenc_requested, video_accel_mode
     from video_commands import ffmpeg_resource_args
     from process_utils import hidden_process_kwargs
     from utils import _esc
@@ -230,6 +233,77 @@ def add_watermark_to_video(
         return False, "failed"
 
 
+@dataclass(frozen=True)
+class PreparedWatermark:
+    """Reusable watermark representation for a caller-owned FFmpeg encode."""
+
+    canvas_path: str = ""
+    vf: str = ""
+    mode: str = ""
+
+
+def prepare_watermark_for_delivery(
+    input_path,
+    output_path,
+    title,
+    template_path=None,
+    template_id=None,
+    drama_name=None,
+):
+    """Prepare a watermark canvas/filter without encoding the input video."""
+    if template_path:
+        try:
+            plan = build_filter_plan_from_template(
+                template_path,
+                input_path,
+                template_id=template_id,
+                drama_name=drama_name,
+            )
+            if plan.filter_complex:
+                canvas_path = _render_watermark_canvas(
+                    plan,
+                    input_path,
+                    output_path,
+                    template_path,
+                    template_id,
+                    drama_name,
+                )
+                if canvas_path:
+                    mode = "partial" if plan.skipped_image_ids else "full"
+                    return PreparedWatermark(canvas_path=canvas_path, mode=mode)
+
+            if plan.has_extra_inputs():
+                text_plan = build_text_only_filter_plan_from_template(
+                    template_path,
+                    input_path,
+                    template_id=template_id,
+                    drama_name=drama_name,
+                )
+                if text_plan.filter_complex:
+                    canvas_path = _render_watermark_canvas(
+                        text_plan,
+                        input_path,
+                        output_path,
+                        template_path,
+                        template_id,
+                        drama_name,
+                        cache_suffix="text",
+                    )
+                    if canvas_path:
+                        return PreparedWatermark(canvas_path=canvas_path, mode="text_only")
+        except Exception as exc:
+            print("[WARN] Single-pass watermark preparation failed:", exc, flush=True)
+
+    vf = build_vf(
+        title,
+        input_path,
+        template_path=template_path,
+        template_id=template_id,
+        drama_name=drama_name,
+    )
+    return PreparedWatermark(vf=vf, mode="legacy")
+
+
 def _canvas_cache_key(
     plan,
     template_path,
@@ -340,7 +414,16 @@ def _part_output_path(output_path):
     return f"{root}.part{extension or '.mp4'}"
 
 
-def _canvas_overlay_common_args(input_path, canvas_path, keyframes):
+def _canvas_overlay_common_args(input_path, canvas_path, keyframes, use_gpu_decode=True):
+    try:
+        input_info = probe_media_info(input_path)
+    except Exception:
+        input_info = {}
+    accel_args = decode_input_args(
+        input_info.get("video_codec") or "",
+        use_gpu=bool(use_gpu_decode) and nvenc_requested(),
+        keep_frames_on_gpu=False,
+    )
     args = [
         config_module.FFMPEG_EXE,
         "-y",
@@ -348,6 +431,7 @@ def _canvas_overlay_common_args(input_path, canvas_path, keyframes):
         "-loglevel",
         "error",
         *ffmpeg_resource_args(include_filter_complex=True),
+        *accel_args,
         "-i",
         input_path,
         "-i",
@@ -376,7 +460,8 @@ def _run_canvas_overlay(
     target_bitrate,
     duration,
 ):
-    common = _canvas_overlay_common_args(input_path, canvas_path, keyframes)
+    common = _canvas_overlay_common_args(input_path, canvas_path, keyframes, True)
+    software_common = _canvas_overlay_common_args(input_path, canvas_path, keyframes, False)
     return _run_watermark_encode(
         common,
         input_path,
@@ -384,32 +469,49 @@ def _run_canvas_overlay(
         target_bitrate,
         duration,
         audio_copy=True,
+        software_common_args=software_common,
     )
 
 
 def _run_vf(input_path, output_path, vf, keyframes, target_bitrate, duration):
-    common = [
-        config_module.FFMPEG_EXE,
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        *ffmpeg_resource_args(False),
-        "-i",
-        input_path,
-        "-vf",
-        vf,
-        "-map",
-        "0:v:0",
-        "-r",
-        "25",
-        "-sc_threshold",
-        "0",
-        "-g",
-        "99999",
-    ]
-    if keyframes:
-        common.extend(["-force_key_frames", keyframes])
+    try:
+        input_info = probe_media_info(input_path)
+    except Exception:
+        input_info = {}
+
+    def _common(use_gpu_decode):
+        accel_args = decode_input_args(
+            input_info.get("video_codec") or "",
+            use_gpu=bool(use_gpu_decode) and nvenc_requested(),
+            keep_frames_on_gpu=False,
+        )
+        args = [
+            config_module.FFMPEG_EXE,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            *ffmpeg_resource_args(False),
+            *accel_args,
+            "-i",
+            input_path,
+            "-vf",
+            vf,
+            "-map",
+            "0:v:0",
+            "-r",
+            "25",
+            "-sc_threshold",
+            "0",
+            "-g",
+            "99999",
+        ]
+        if keyframes:
+            args.extend(["-force_key_frames", keyframes])
+        return args
+
+    common = _common(True)
+    software_common = _common(False)
     return _run_watermark_encode(
         common,
         input_path,
@@ -417,6 +519,7 @@ def _run_vf(input_path, output_path, vf, keyframes, target_bitrate, duration):
         target_bitrate,
         duration,
         audio_copy=True,
+        software_common_args=software_common,
     )
 
 
@@ -427,6 +530,7 @@ def _run_watermark_encode(
     target_bitrate,
     duration,
     audio_copy,
+    software_common_args=None,
 ):
     part_path = _part_output_path(output_path)
     if os.path.exists(part_path):
@@ -434,11 +538,30 @@ def _run_watermark_encode(
 
     last_error_text = ""
     last_out_time = 0.0
-    for codec in ("nvenc", "cpu"):
+    attempts = []
+    nvenc_attempt = 0
+    for codec in encoder_attempts():
+        if codec == "nvenc":
+            # The first GPU attempt retains NVDEC where possible. The retry
+            # deliberately uses software decode + NVENC, which isolates a
+            # transient NVDEC/filter incompatibility without abandoning GPU
+            # encoding.
+            nvenc_attempt += 1
+            attempts.append((
+                codec,
+                (
+                    software_common_args
+                    if nvenc_attempt > 1 and software_common_args is not None
+                    else common_args
+                ),
+            ))
+        else:
+            attempts.append((codec, software_common_args or common_args))
+    for codec, attempt_common_args in attempts:
         if os.path.exists(part_path):
             os.remove(part_path)
 
-        command = list(common_args)
+        command = list(attempt_common_args)
         command.extend(["-map", "0:a?"])
         command.extend(build_final_watermark_encode_args(codec, target_bitrate))
         if audio_copy:
@@ -449,7 +572,7 @@ def _run_watermark_encode(
 
         print(
             f"[WATERMARK] encoder={codec} fixed_bitrate={int(target_bitrate)}kbps "
-            f"duration={duration:.3f}",
+            f"duration={duration:.3f} accel_policy={video_accel_mode()}",
             flush=True,
         )
         success, last_out_time, last_error_text = _run_ffmpeg_progress(command, duration)
@@ -465,7 +588,8 @@ def _run_watermark_encode(
             os.remove(part_path)
         print(
             f"[WARN] Watermark {codec} encode failed; "
-            f"out_time={last_out_time:.3f}s error={last_error_text[-600:]}",
+            f"out_time={last_out_time:.3f}s accel_policy={video_accel_mode()} "
+            f"error={last_error_text[-600:]}",
             flush=True,
         )
 

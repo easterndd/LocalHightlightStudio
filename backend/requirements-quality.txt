@@ -1,0 +1,11 @@
+# Optional quality-model dependencies.  Do not merge these into requirements.txt:
+# the default desktop build must remain usable without their large runtimes.
+
+# Burned-in subtitle and end-card OCR.
+paddlepaddle>=3.0,<4.0
+paddleocr>=3.0,<4.0
+
+# Neural shot-boundary detection.  Uses the PyTorch runtime already present in
+# the standard video-analysis environment; avoids an additional TensorFlow GPU
+# runtime competing with rendering/CLIP.
+transnetv2-pytorch>=1.0,<2.0

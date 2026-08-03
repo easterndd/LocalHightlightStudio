@@ -65,6 +65,8 @@ class LocalBackendController:
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
         if getattr(sys, "frozen", False):
+            env.pop("LICENSE_DEV_SKIP", None)
+            env["LOCALHIGHLIGHTSTUDIO_BUILD_FLAVOR"] = "release"
             data_root = user_data_root() / "data"
             data_root.mkdir(parents=True, exist_ok=True)
         else:
@@ -134,9 +136,25 @@ class LocalBackendController:
                 return False
             payload = response.json()
             capabilities = payload.get("capabilities") or {}
-            return (
+            healthy = (
                 payload.get("status") == "ok"
                 and all(capabilities.get(name) is True for name in self.REQUIRED_CAPABILITIES)
+                and (not getattr(sys, "frozen", False) or capabilities.get("license_enforcement") is True)
+            )
+            if not healthy:
+                return False
+
+            # Do not attach a new desktop shell to an older backend that only
+            # implements the legacy ``activated/dev_skip`` response. It makes
+            # the shell interpret a development backend as an unactivated one.
+            license_response = requests.get(f"{self.base_url}/license/status", timeout=timeout)
+            if license_response.status_code != 200:
+                return False
+            license_status = license_response.json()
+            return (
+                isinstance(license_status, dict)
+                and isinstance(license_status.get("state"), str)
+                and license_status.get("enforcement") in {"development", "required"}
             )
         except requests.RequestException:
             return False

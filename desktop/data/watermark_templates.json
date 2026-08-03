@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "active_template_id": "template_812b3eaf",
+  "active_template_id": "default_portrait",
   "templates": [
     {
       "id": "default_portrait",
@@ -11,7 +11,7 @@
       "applicable_sizes": [
         "9:16"
       ],
-      "updated_at": "2026-07-16 16:20:16",
+      "updated_at": "2026-07-30 17:27:25",
       "layers": [
         {
           "id": "title",
@@ -114,7 +114,7 @@
       "applicable_sizes": [
         "16:9"
       ],
-      "updated_at": "2026-07-13 17:52:56",
+      "updated_at": "2026-07-30 17:27:26",
       "layers": [
         {
           "id": "title",
@@ -544,7 +544,7 @@
           "y": 1505,
           "width": 120,
           "height": 58,
-          "font_family": "Agency FB",
+          "font_family": "Microsoft YaHei",
           "font_size": 36,
           "font_weight": 500,
           "italic": false,

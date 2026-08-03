@@ -224,13 +224,54 @@ def test_required_source_tail_mode_converts_confirmed_no_tail_to_fixed_fallback(
     )
 
     assert calls == [(str(concat), 94.5, 100.0), (str(concat), 214.5, 220.0)]
-    assert [item["boundary_status"] for item in manifest] == ["conservative_local", "conservative_local"]
+    assert [item["boundary_status"] for item in manifest] == ["fallback_fixed_duration", "fallback_fixed_duration"]
     assert [item["global_body_end_seconds"] for item in manifest] == [94.5, 214.5]
     assert all(Path(item["tail_asset_path"]).is_file() for item in manifest)
     assert all(item["tail_duration_seconds"] == 5.5 for item in manifest)
     assert all(item["fallbacks"][-1]["from_boundary_status"] == "confirmed_no_tail" for item in manifest)
     assert runtime.source_tail_manifest == manifest
     assert (output_dir / "_source_tail" / "source_tail_manifest.json").is_file()
+
+
+def test_required_source_tail_mode_recovers_when_detected_tail_asset_is_missing(tmp_path, monkeypatch):
+    concat = Path(_touch(tmp_path / "concat.mp4"))
+    runtime = SimpleNamespace(
+        video_path=str(concat),
+        episode_time_map=[(0.0, 100.0, 1)],
+        source_tail_manifest=[
+            {
+                "schema_version": "3.0",
+                "source_video_index": 0,
+                "episode_number": 1,
+                "boundary_status": "reliable",
+                "tail_asset_path": "",
+                "global_body_start_seconds": 0.0,
+                "global_body_end_seconds": 95.0,
+            }
+        ],
+    )
+    calls: list[tuple[str, float, float]] = []
+
+    def fake_extract(input_path, output_path, start_time, end_time, _use_gpu):
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(output_path).write_text("fallback tail", encoding="utf-8")
+        calls.append((str(input_path), float(start_time), float(end_time)))
+        return True
+
+    monkeypatch.setattr(pipeline_nodes, "extract_tail_segment", fake_extract)
+
+    manifest = asyncio.run(
+        pipeline_nodes._ensure_source_tail_manifest(
+            runtime,
+            tmp_path / "output",
+            require_source_tail=True,
+        )
+    )
+
+    assert calls == [(str(concat), 94.5, 100.0)]
+    assert manifest[0]["boundary_status"] == "fallback_fixed_duration"
+    assert manifest[0]["fallbacks"][-1]["from_boundary_status"] == "reliable"
+    assert Path(manifest[0]["tail_asset_path"]).is_file()
 
 
 def test_source_tail_fallback_is_not_used_when_mode_does_not_require_it(tmp_path, monkeypatch):
@@ -453,7 +494,12 @@ def test_manifest_result_index_and_summary_metrics(tmp_path):
 
     assert job_routes._summary_metrics(
         {"planned_clips": 3, "rendered_clips": 2, "failed_clips": 1}
-    ) == {"planned_clips": 3, "rendered_clips": 2, "failed_clips": 1}
+    ) == {
+        "planned_clips": 3,
+        "rendered_clips": 2,
+        "failed_clips": 1,
+        "shortfall_clips": 1,
+    }
 
 
 def test_font_discovery_filters_fonts_without_required_glyphs(monkeypatch, tmp_path):

@@ -1,24 +1,44 @@
+# Python and build environments
 .venv/
 .build_envs/
 .build_venv/
+
+# Local secrets and machine-specific configuration
 .env
+desktop/config.json
+license_issuer/keys/
+license_issuer/*.sqlite
+license_issuer/*.csv
+*.pem
+*.key
+*.p8
+LicenseIssuer.spec
+LicenseIssuer-*.spec
+
+# Python/tool caches
 __pycache__/
 *.pyc
 *.pyo
-*.log
-*.db
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 *.font_cache.json
+.codegraph/
+.agents/
+
+# Runtime state
+*.log
+*.db
 backend/data/
 backend/logs/
 logs/
 desktop/logs/
-desktop/config.json
+
+# Generated release artifacts
 dist/
 build/
-.codegraph/
+
+# Local model assets
 models/*
 !models/.gitkeep
 backend/*.pt
@@ -26,6 +46,8 @@ backend/*.onnx
 backend/*.bin
 backend/*.safetensors
 backend/build_assets/
+
+# Local media binaries
 tools/ffmpeg/*
 !tools/ffmpeg/.gitkeep
 !tools/ffmpeg/bin/

@@ -1,34 +1,69 @@
-"""
-生成硬件指纹（用于许可证绑定）。
-由于反编译的 WMIC 代码不可用，此处使用 platform 模块生成跨平台标识。
-"""
+"""Stable local machine fingerprinting for Windows offline licenses."""
 from __future__ import annotations
 
 import hashlib
+import os
 import platform
+import re
+import subprocess
 from functools import lru_cache
+
+FINGERPRINT_VERSION = 1
+MACHINE_CODE_PREFIX = "LHS1-"
+_PLACEHOLDERS = {"", "none", "unknown", "default string", "to be filled by o.e.m.", "system serial number"}
+
+
+def _clean(value: str | None) -> str:
+    result = re.sub(r"\s+", " ", (value or "").strip()).upper()
+    return "" if result.lower() in _PLACEHOLDERS else result
+
+
+def _powershell_value(script: str) -> str:
+    if os.name != "nt":
+        return ""
+    try:
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=8, check=False,
+        )
+        return _clean(completed.stdout.splitlines()[0] if completed.stdout.strip() else "")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _windows_values() -> list[str]:
+    values = [
+        _powershell_value("(Get-CimInstance Win32_ComputerSystemProduct).UUID"),
+        _powershell_value("(Get-CimInstance Win32_BaseBoard).SerialNumber"),
+        _powershell_value("(Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\").VolumeSerialNumber"),
+    ]
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as key:
+            values.append(_clean(winreg.QueryValueEx(key, "MachineGuid")[0]))
+    except (ImportError, OSError):
+        pass
+    return [item for item in values if item]
 
 
 @lru_cache(maxsize=1)
-def get_machine_id() -> str:
-    """
-    生成机器唯一标识（基于主机名、系统架构、处理器信息）。
-    在 Windows 下可考虑使用 WMIC 获取更稳定的硬件 ID，但为简化且跨平台，采用现有信息。
-    """
-    # 收集多个系统信息片段
-    parts = [
-        platform.node(),          # 主机名
-        platform.machine(),       # 架构（如 AMD64）
-        platform.processor(),     # 处理器型号（可能为空）
-        platform.system(),        # Windows/Linux/Darwin
-        platform.release(),       # 系统版本号
-    ]
-    raw = "|".join((p.strip() for p in parts if p and p.strip()))
-    # 如果 raw 为空（罕见），使用随机数作为后备（但会导致每次不同，不适合生产）
-    if not raw:
-        raw = platform.node() or "unknown"
+def get_machine_fingerprint() -> str:
+    values = _windows_values() if os.name == "nt" else []
+    if not values:
+        values = [_clean(platform.node()), _clean(platform.machine()), _clean(platform.system())]
+    material = "|".join(value for value in values if value)
+    if not material:
+        material = "LOCAL-HIGHLIGHT-STUDIO"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-    # 格式化：XXXX-XXXX-XXXX-XXXX
-    value = digest[:16].upper()
-    return f"{value[0:4]}-{value[4:8]}-{value[8:12]}-{value[12:16]}"
+
+def get_machine_code() -> str:
+    """Return the complete device binding value in a copy-friendly format.
+
+    The previous short display code could not be used to create a license: the
+    issuer still needed a request file to obtain the complete fingerprint.  The
+    formatted code below contains all 64 hexadecimal characters, so it can be
+    copied directly to the issuer without exposing the underlying hardware IDs.
+    """
+    value = get_machine_fingerprint().upper()
+    return MACHINE_CODE_PREFIX + "-".join(value[index:index + 8] for index in range(0, len(value), 8))

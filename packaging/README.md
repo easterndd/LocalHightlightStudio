@@ -5,6 +5,24 @@ Desktop、Sidecar 和 Updater，组装离线资源，执行发布校验后再生
 
 ## 一键入口
 
+### 一次生成全部离线交付格式
+
+```powershell
+.\tools\package_all_formats.ps1
+```
+
+该入口只构建一次 Desktop、Sidecar 和 Updater，随后复用组件输出，依次
+生成完整发布目录、便携 ZIP 和离线安装器。迁移 Python 或构建机后使用：
+
+```powershell
+.\tools\package_all_formats.ps1 -CleanBuild -RefreshEnvironments `
+  -PythonExecutable C:\path\to\python.exe
+```
+
+刷新环境时，构建器会检查已有 `.build_envs` 是否仍绑定当前构建 Python；
+若环境已失效、Python 版本不一致或仍指向旧解释器，会自动删除并重建对应
+的隔离构建环境。
+
 ### 完整发布目录
 
 ```powershell

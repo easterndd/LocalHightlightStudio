@@ -18,6 +18,7 @@ SIGNAL_WEIGHTS = {
     "object_event_score": 0.15,
     "clip_semantic_score": 0.2,
     "scene_change_bonus": 0.1,
+    "end_card_penalty": -0.2,
 }
 
 KEYWORDS = (
@@ -98,7 +99,7 @@ def _score_scene(
     """计算单个场景的综合得分和信号。"""
     scene_text = " ".join(
         seg.text for seg in asr_segments
-        if _overlap(scene.start, scene.end, seg.start, seg.end) > 0.2
+        if seg.usable_for_highlight and _overlap(scene.start, scene.end, seg.start, seg.end) > 0.2
     )
 
     keywords = sum(1 for kw in KEYWORDS if kw.lower() in scene_text.lower())
@@ -106,8 +107,20 @@ def _score_scene(
 
     scene_visions = [v for v in vision_events if scene.start <= v.timestamp <= scene.end]
     object_event_score = min(max((v.confidence for v in scene_visions), default=0.0), 1.0)
-    clip_semantic_score = min(max((v.clip_score for v in scene_visions), default=0.0), 1.0)
-    visual_action_score = min(len(scene_visions) / 3.0, 1.0)
+    clip_semantic_score = min(max((
+        max(
+            v.clip_score,
+            v.semantic_scores.get("conflict", 0.0),
+            v.semantic_scores.get("twist", 0.0),
+            v.semantic_scores.get("emotion", 0.0),
+        )
+        for v in scene_visions
+    ), default=0.0), 1.0)
+    visual_action_score = min(max((
+        max(v.motion_score, v.semantic_scores.get("action", 0.0))
+        for v in scene_visions
+    ), default=0.0), 1.0)
+    end_card_penalty = min(max((1.0 if v.is_end_card else 0.0 for v in scene_visions), default=0.0), 1.0)
 
     peak_energy = [
         p.energy for p in audio_peaks
@@ -124,6 +137,7 @@ def _score_scene(
         "object_event_score": object_event_score,
         "clip_semantic_score": clip_semantic_score,
         "scene_change_bonus": scene_change_bonus,
+        "end_card_penalty": end_card_penalty,
     }
 
     score = sum(signals[key] * SIGNAL_WEIGHTS[key] for key in SIGNAL_WEIGHTS) * 100.0
@@ -548,7 +562,7 @@ def classify_hook_type(
     # 获取候选时间范围内的 ASR 文本
     scene_text = " ".join(
         seg.text for seg in asr_segments
-        if not (seg.end < candidate.start or seg.start > candidate.end)
+        if seg.usable_for_highlight and not (seg.end < candidate.start or seg.start > candidate.end)
     ).lower()
 
     # 统计各钩子类型的关键词匹配数
@@ -583,7 +597,7 @@ def compute_3s_hook_strength(
     # 1. 前3秒内的ASR关键词密度
     early_text = " ".join(
         seg.text for seg in asr_segments
-        if seg.start < first_3s_end and seg.end > candidate.start
+        if seg.usable_for_highlight and seg.start < first_3s_end and seg.end > candidate.start
     ).lower()
 
     all_keywords = []
@@ -616,7 +630,7 @@ def check_suspense_ending(
 
     ending_text = " ".join(
         seg.text for seg in asr_segments
-        if seg.end > last_2s_start and seg.start < candidate.end
+        if seg.usable_for_highlight and seg.end > last_2s_start and seg.start < candidate.end
     ).lower()
 
     return any(kw in ending_text for kw in SUSPENSE_END_KEYWORDS)

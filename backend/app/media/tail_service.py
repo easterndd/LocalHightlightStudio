@@ -21,6 +21,7 @@ try:
     from .media_probe import probe_media_info, can_stream_copy_concat, get_video_bitrate_kbps
     from .video_commands import _run_ffmpeg_command, _video_encode_args, ffmpeg_resource_args, ffmpeg_encoder_thread_args
     from .bitrate_policy import choose_bitrate_profile
+    from .gpu_accel import cpu_fallback_allowed, video_accel_mode
 except ImportError:
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -28,6 +29,7 @@ except ImportError:
     from media_probe import probe_media_info, can_stream_copy_concat, get_video_bitrate_kbps
     from video_commands import _run_ffmpeg_command, _video_encode_args, ffmpeg_resource_args, ffmpeg_encoder_thread_args
     from bitrate_policy import choose_bitrate_profile
+    from gpu_accel import cpu_fallback_allowed, video_accel_mode
 
 
 def _safe_float(value, default: float = 0.0) -> float:
@@ -207,6 +209,10 @@ def _preprocess_ending_for_concat(ending_video, target_profile=25.0, use_gpu=Tru
     )
     success, error = _run_ffmpeg_command(cmd, "片尾完整规格转换")
     if not success and use_gpu:
+        print(f"[WARN] ending normalize NVENC failed; retrying GPU once ({video_accel_mode()})")
+        success, error = _run_ffmpeg_command(cmd, "片尾 NVENC 规格转换重试")
+    if not success and use_gpu and cpu_fallback_allowed(use_gpu=use_gpu):
+        print(f"[WARN] ending normalize NVENC failed; CPU fallback allowed by {video_accel_mode()}")
         cmd = _build_normalize_ending_cmd(
             ending_video, output_path, target_profile, False, ending_info
         )
@@ -313,6 +319,10 @@ def _safe_concat_with_fallback(
     ]
     success, error = _run_ffmpeg_command(cmd, f"{plan_id}_stable_concat")
     if not success and use_gpu:
+        print(f"[WARN] {plan_id} NVENC concat failed; retrying GPU once ({video_accel_mode()})")
+        success, error = _run_ffmpeg_command(cmd, f"{plan_id}_stable_concat_gpu_retry")
+    if not success and use_gpu and cpu_fallback_allowed(use_gpu=use_gpu):
+        print(f"[WARN] {plan_id} NVENC concat failed; CPU fallback allowed by {video_accel_mode()}")
         return _safe_concat_with_fallback(
             clip_info, ending_info, clip, ending_video, output_path, plan_id,
             False, "libx264", "veryfast",
@@ -408,6 +418,10 @@ def _trim_ending_leading_seconds(
     ]
     success, _ = _run_ffmpeg_command(cmd, "片尾重叠去除")
     if not success and use_gpu:
+        print(f"[WARN] ending overlap NVENC failed; retrying GPU once ({video_accel_mode()})")
+        success, _ = _run_ffmpeg_command(cmd, "片尾重叠去除 GPU 重试")
+    if not success and use_gpu and cpu_fallback_allowed(use_gpu=use_gpu):
+        print(f"[WARN] ending overlap NVENC failed; CPU fallback allowed by {video_accel_mode()}")
         return _trim_ending_leading_seconds(
             input_path, output_path, offset_seconds, target_profile, False
         )

@@ -135,6 +135,10 @@ class WsVideoDoneEvent(WsEvent):
     job_id: str
     video_stem: str
     output_dir: str
+    requested_clip_count: int = 0
+    rendered_clip_count: int = 0
+    output_shortfall_count: int = 0
+    warning: str = ""
 
 
 class WsVideoFailedEvent(WsEvent):
@@ -219,9 +223,14 @@ class AppConfig(BaseModel):
     max_concurrency: int = 1
     mock_fail_rate: float = 0.08
     pipeline_mode: str = "ai"  # "ai" or "mock"
+    # Video encoding policy. ``True`` means prefer NVENC; the runtime mode
+    # (LHS_VIDEO_ACCEL_MODE) decides whether a CPU fallback is permitted.
+    use_gpu: bool = True
     enable_sensevoice: bool = True
     enable_yolo: bool = True
     enable_clip: bool = True
+    enable_ocr: bool = False              # 可选 PaddleOCR：硬字幕/片尾卡信号
+    enable_transnet: bool = False         # 可选 TransNetV2：神经镜头边界检测
     enable_transition: bool = True  # 片段间过渡特效
     transition_duration_sec: float = 0.5  # 过渡特效时长（秒）
     # 切片配置
@@ -279,9 +288,12 @@ class UpdateAppConfigRequest(BaseModel):
     max_concurrency: Optional[int] = None
     mock_fail_rate: Optional[float] = None
     pipeline_mode: Optional[str] = None
+    use_gpu: Optional[bool] = None
     enable_sensevoice: Optional[bool] = None
     enable_yolo: Optional[bool] = None
     enable_clip: Optional[bool] = None
+    enable_ocr: Optional[bool] = None
+    enable_transnet: Optional[bool] = None
     enable_transition: Optional[bool] = None
     transition_duration_sec: Optional[float] = None
     # 切片配置
@@ -388,20 +400,19 @@ class CancelJobResponse(BaseModel):
     status: JobStatus
 
 
-class ActivateLicenseRequest(BaseModel):
-    machine_id: str
-    activation_code: str
-
-
-class ActivateLicenseResponse(BaseModel):
-    activated: bool
-    token: str
-
-
 class LicenseStatusResponse(BaseModel):
-    activated: bool
-    machine_id: Optional[str] = None
-    dev_skip: bool = False
+    state: str
+    enforcement: str
+    machine_code: str
+    license_id: Optional[str] = None
+    edition: Optional[str] = None
+    customer_name: str = ""
+    expires_at: Optional[str] = None
+    message: str = ""
+
+
+class ImportLicenseRequest(BaseModel):
+    license_text: str
 
 
 # ===== v2.0 短剧切片模型 =====

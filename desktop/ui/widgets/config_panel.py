@@ -7,7 +7,8 @@ import os
 import re
 from datetime import date
 
-from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -22,7 +23,6 @@ from PyQt6.QtWidgets import (
     QRadioButton,
     QSizePolicy,
     QSpinBox,
-    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -62,6 +62,123 @@ FINAL_VIDEO_BITRATE_MIN_KBPS = 800
 FINAL_VIDEO_BITRATE_MAX_KBPS = 50000
 DEFAULT_FINAL_VIDEO_BITRATE_KBPS = 4000
 _USER_NAME_INVALID_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+HIGHLIGHT_MODE_ICON_SIZE = QSize(24, 18)
+
+
+def _render_highlight_mode_icon(
+    mode: str,
+    color: str,
+    *,
+    is_dark: bool = False,
+) -> QPixmap:
+    """Render a compact timeline icon for one highlight composition mode."""
+    mode_parts = {
+        "keep_source_tail_append_ending": (True, True),
+        "trim_source_tail_append_ending": (False, True),
+        "keep_source_tail_only": (True, False),
+        "body_only_to_source_end": (False, False),
+    }
+    if mode not in mode_parts:
+        raise ValueError(f"Unknown highlight mode: {mode}")
+
+    has_source_tail, has_external_tail = mode_parts[mode]
+    scale = 2
+    pixmap = QPixmap(
+        HIGHLIGHT_MODE_ICON_SIZE.width() * scale,
+        HIGHLIGHT_MODE_ICON_SIZE.height() * scale,
+    )
+    pixmap.setDevicePixelRatio(scale)
+    pixmap.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    stroke = QColor(color)
+    pen = QPen(stroke, 1.35)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+
+    body_fill = QColor(stroke)
+    body_fill.setAlpha(34 if is_dark else 20)
+    tail_fill = QColor(stroke)
+    tail_fill.setAlpha(70 if is_dark else 44)
+
+    if has_source_tail and has_external_tail:
+        body_rect = QRectF(1.25, 3.0, 8.25, 12.0)
+        source_rect = QRectF(9.0, 3.0, 6.1, 12.0)
+        external_rect = QRectF(17.15, 4.15, 5.6, 9.7)
+    elif has_source_tail:
+        body_rect = QRectF(2.0, 3.0, 10.4, 12.0)
+        source_rect = QRectF(11.95, 3.0, 8.15, 12.0)
+        external_rect = None
+    elif has_external_tail:
+        body_rect = QRectF(1.75, 3.0, 11.0, 12.0)
+        source_rect = None
+        external_rect = QRectF(16.0, 4.0, 6.3, 10.0)
+    else:
+        body_rect = QRectF(5.0, 3.0, 14.0, 12.0)
+        source_rect = None
+        external_rect = None
+
+    # The main highlight clip is always the first segment and carries a play mark.
+    painter.setBrush(body_fill)
+    painter.drawRoundedRect(body_rect, 2.2, 2.2)
+    play_center = body_rect.center()
+    play_size = 2.3 if body_rect.width() >= 10 else 1.9
+    play = QPolygonF(
+        [
+            QPointF(play_center.x() - play_size * 0.55, play_center.y() - play_size),
+            QPointF(play_center.x() - play_size * 0.55, play_center.y() + play_size),
+            QPointF(play_center.x() + play_size, play_center.y()),
+        ]
+    )
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(stroke)
+    painter.drawPolygon(play)
+
+    # A source tail is visually connected to the body and ends with a stop marker.
+    painter.setPen(pen)
+    if source_rect is not None:
+        painter.setBrush(tail_fill)
+        painter.drawRoundedRect(source_rect, 1.8, 1.8)
+        marker_x = source_rect.right() - 2.15
+        painter.drawLine(
+            QPointF(marker_x, source_rect.top() + 3.0),
+            QPointF(marker_x, source_rect.bottom() - 3.0),
+        )
+
+    # An external ending remains detached and uses a plus mark to show insertion.
+    if external_rect is not None:
+        painter.setBrush(body_fill)
+        painter.drawRoundedRect(external_rect, 1.8, 1.8)
+        painter.drawLine(
+            QPointF(external_rect.center().x() - 1.45, external_rect.center().y()),
+            QPointF(external_rect.center().x() + 1.45, external_rect.center().y()),
+        )
+        painter.drawLine(
+            QPointF(external_rect.center().x(), external_rect.center().y() - 1.45),
+            QPointF(external_rect.center().x(), external_rect.center().y() + 1.45),
+        )
+
+    painter.end()
+    return pixmap
+
+
+def build_highlight_mode_icon(mode: str, *, is_dark: bool = False) -> QIcon:
+    """Build a state-aware vector-style icon for a highlight mode button."""
+    normal_color = "#A9B7C8" if is_dark else "#5F6F86"
+    active_color = "#60A5FA" if is_dark else "#2563EB"
+    normal = _render_highlight_mode_icon(mode, normal_color, is_dark=is_dark)
+    active = _render_highlight_mode_icon(mode, active_color, is_dark=is_dark)
+
+    icon = QIcon()
+    icon.addPixmap(normal, QIcon.Mode.Normal, QIcon.State.Off)
+    icon.addPixmap(active, QIcon.Mode.Active, QIcon.State.Off)
+    icon.addPixmap(active, QIcon.Mode.Normal, QIcon.State.On)
+    icon.addPixmap(active, QIcon.Mode.Active, QIcon.State.On)
+    icon.addPixmap(active, QIcon.Mode.Selected, QIcon.State.Off)
+    icon.addPixmap(active, QIcon.Mode.Selected, QIcon.State.On)
+    return icon
 
 
 def sanitize_user_name_input(raw: str | None) -> str:
@@ -339,7 +456,7 @@ class ConfigPanel(QWidget):
         self.output_number_spin.setFixedHeight(ControlSize.INPUT_DEFAULT)
         self.output_number_spin.setFixedWidth(ControlSize.SPINBOX_SHORT)
         self.output_number_spin.setFont(self._create_font(FontSize.INPUT_TEXT))
-        self.output_number_spin.setToolTip("每部剧必须成功生成的最终视频数量；无法补齐时该剧任务会失败")
+        self.output_number_spin.setToolTip("每部剧期望准确生成的最终视频数量；无法补齐时保留实际产出并提示原因")
         self.output_number_spin.valueChanged.connect(self._on_value_changed)
         self.output_number_spin.valueChanged.connect(lambda *_: self._refresh_duration_bucket_hint())
 
@@ -455,14 +572,14 @@ class ConfigPanel(QWidget):
         self.mode_group = QButtonGroup(self)
         self.mode_buttons = []
         modes = [
-            ("高光正文\n+ 原片片尾\n+ 外部片尾", "keep_source_tail_append_ending", QStyle.StandardPixmap.SP_DirLinkIcon),
-            ("高光正文\n+ 外部片尾", "trim_source_tail_append_ending", QStyle.StandardPixmap.SP_CommandLink),
-            ("高光正文\n+ 原片片尾", "keep_source_tail_only", QStyle.StandardPixmap.SP_FileDialogDetailedView),
-            ("仅高光正文", "body_only_to_source_end", QStyle.StandardPixmap.SP_DialogDiscardButton),
+            ("高光正文\n+ 原片片尾\n+ 外部片尾", "keep_source_tail_append_ending"),
+            ("高光正文\n+ 外部片尾", "trim_source_tail_append_ending"),
+            ("高光正文\n+ 原片片尾", "keep_source_tail_only"),
+            ("仅高光正文", "body_only_to_source_end"),
         ]
         row = QHBoxLayout()
         row.setSpacing(Spacing.SM)
-        for index, (text, _, icon_name) in enumerate(modes):
+        for index, (text, mode) in enumerate(modes):
             # QPushButton centers its combined icon/text label. QToolButton's
             # TextBesideIcon paint path ignores the stylesheet text alignment
             # and leaves these mode choices visually anchored to the left.
@@ -470,8 +587,10 @@ class ConfigPanel(QWidget):
             button.setText(text)
             button.setObjectName("modeButton")
             button.setCheckable(True)
-            button.setIcon(self.style().standardIcon(icon_name))
-            button.setIconSize(QSize(16, 16))
+            button.setProperty("highlightMode", mode)
+            button.setIcon(build_highlight_mode_icon(mode, is_dark=self._is_dark))
+            button.setIconSize(HIGHLIGHT_MODE_ICON_SIZE)
+            button.setAccessibleName(text.replace("\n", " "))
             # Keep the four mode choices fully visible in the compact desktop
             # layout.  The labels are three short lines, so 54px leaves enough
             # breathing room without pushing the card beneath the process bar.
@@ -637,7 +756,7 @@ class ConfigPanel(QWidget):
             return f"{value:.1f}".rstrip("0").rstrip(".")
 
         self.duration_bucket_hint.setText(
-            f"必须生成 {self.output_number_spin.value()} 个；单片失败自动补位，无法补齐则该剧任务失败。\n"
+            f"目标生成 {self.output_number_spin.value()} 个；单片失败自动补位，无法补齐时按实际数量正常产出并提示原因。\n"
             "时长分档（约 30% / 50% / 20%）："
             f"A {a} 个（{fmt(minimum)}–{fmt(a_max)} 分钟）｜"
             f"B {b} 个（{fmt(a_max)}–{fmt(b_max)} 分钟）｜"
@@ -753,6 +872,9 @@ class ConfigPanel(QWidget):
             "episode_start": self.start_episode_spin.value(),
             "episode_end": self.end_episode_spin.value(),
             "encode_mode": self.gpu_combo.value(),
+            # GPU encoding is now an explicit backend setting. The legacy
+            # numeric field remains only for compatibility with older builds.
+            "use_gpu": True,
             "watermark_enabled": self.watermark_enabled_check.isChecked(),
             "watermark_template_id": self.watermark_template_id or "default_portrait",
             "watermark_template_path": self.watermark_template_path or default_storage_path(),
@@ -931,6 +1053,9 @@ class ConfigPanel(QWidget):
 
     def update_theme(self, is_dark: bool):
         self._is_dark = is_dark
+        for button in self.mode_buttons:
+            mode = button.property("highlightMode")
+            button.setIcon(build_highlight_mode_icon(mode, is_dark=is_dark))
 
     def _on_highlight_mode_changed(self, index):
         hints = [

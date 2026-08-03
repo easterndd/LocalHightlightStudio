@@ -12,10 +12,14 @@ from app.core.database import execute, fetch_one
 from app.core.logging import get_logger
 from app.media.ffmpeg_utils import probe_video, smart_concat
 from app.media.media_probe import probe_media_info
-from app.media.source_tail_assets import generate_source_tail_assets
+from app.media.source_tail_assets import (
+    BOUNDARY_STATUS_FALLBACK_FIXED_DURATION,
+    generate_source_tail_assets,
+)
 from app.media.tail_boundary_fusion import detect_tail_boundary
 from app.media.bitrate_policy import set_active_bitrate_profile
 from app.media import config as media_config
+from app.media.gpu_accel import nvenc_requested
 from app.pipeline.emitter import PipelineEmitter
 from app.pipeline.graph import build_video_graph
 from app.pipeline.messages import format_error, format_mode_notice, stage_index, stage_message
@@ -209,6 +213,55 @@ async def _run_with_progress_heartbeat(job_id: str, video_stem: str, stage: Pipe
             task.cancel()
 
 
+def _fallback_unresolved_tail_boundary(detection: dict, episode_path: Path) -> dict:
+    """Convert an inconclusive tail-boundary probe into a safe body fallback.
+
+    A boundary detector can be inconclusive because an optional model or its
+    short tail probe is unavailable.  That must not abort an otherwise
+    playable drama.  Keep the whole source as body material here; C/A mode
+    later creates its conservative fixed-duration source tail from the
+    concatenated timeline before a clip is rendered.
+
+    A source that cannot be probed as playable is deliberately *not* hidden by
+    this fallback: concatenating or extracting a tail from it is unsafe.
+    """
+    info = probe_media_info(str(episode_path))
+    duration = float(info.get("duration") or 0.0)
+    if not info.get("has_video") or duration < 3.0:
+        raise RuntimeError(
+            "片尾边界无法确认且源视频不可用于保守兜底: "
+            f"{episode_path} (has_video={bool(info.get('has_video'))}, "
+            f"duration={duration:.3f}s)"
+        )
+
+    fallback = dict(detection)
+    reason = str(detection.get("reason") or "unknown")
+    fallbacks = list(detection.get("fallbacks") or [])
+    fallbacks.append(
+        {
+            "type": "unresolved_boundary_fixed_duration_source_tail",
+            "reason": reason,
+            "tail_seconds": 5.5,
+        }
+    )
+    fallback.update(
+        {
+            "source": str(episode_path),
+            "boundary_status": BOUNDARY_STATUS_FALLBACK_FIXED_DURATION,
+            "body_end_local_seconds": round(duration, 3),
+            "tail_asset_start_local_seconds": round(duration, 3),
+            "tail_visual_start_local_seconds": round(duration, 3),
+            "tail_end_local_seconds": round(duration, 3),
+            "has_tail_ending": False,
+            "tail_type": "",
+            "confidence": 0.0,
+            "reason": f"unresolved_boundary_fallback:{reason}",
+            "fallbacks": fallbacks,
+        }
+    )
+    return fallback
+
+
 async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, float, int]], list[dict]]:
     """Prepare or reuse the concat video for a drama task."""
     concat_path = Path(task.video_path)
@@ -298,7 +351,17 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
                 )
                 detection.update({"source_video_index": index, "episode_number": ep_start + index})
             if detection.get("boundary_status") == "unresolved":
-                raise RuntimeError(f"tail boundary unresolved: {episode.path}: {detection.get('reason', 'unknown')}")
+                detection = await asyncio.to_thread(
+                    _fallback_unresolved_tail_boundary,
+                    detection,
+                    Path(episode.path),
+                )
+                logger.warning(
+                    "tail_boundary_fallback_used",
+                    episode=ep_start + index,
+                    source=str(episode.path),
+                    reason=detection["reason"],
+                )
             boundary_manifest.append(detection)
 
         body_paths, body_manifest, _tail_manifest = await asyncio.to_thread(
@@ -306,7 +369,11 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
             [str(ep.path) for ep in selected],
             str(temp_dir),
             boundary_manifest,
-            bool(getattr(config, "use_gpu", getattr(media_config, "USE_GPU", False))),
+            # Honour the explicit runtime acceleration mode for source-body and
+            # source-tail extraction as well as final delivery rendering.
+            nvenc_requested(
+                use_gpu=bool(getattr(config, "use_gpu", getattr(media_config, "USE_GPU", False)))
+            ),
         )
         for index, record in enumerate(body_manifest):
             record["episode_number"] = ep_start + index
@@ -437,7 +504,11 @@ async def run_ai_job(job_id: str) -> None:
             await increment_job_counters(job_id, failed=1)
             await ws_hub.broadcast(
                 job_id,
-                WsVideoFailedEvent(job_id=job_id, video_stem=task.video_stem, error="job cancelled"),
+                WsVideoFailedEvent(
+                    job_id=job_id,
+                    video_stem=task.video_stem,
+                    error=format_error("CONCAT_FAILED", str(exc)),
+                ),
             )
             continue
 
@@ -466,24 +537,23 @@ async def run_ai_job(job_id: str) -> None:
 
             planned_clips = int(runtime.planned_clip_count or len(runtime.ranked_highlights) or 0)
             rendered_clips = len(runtime.rendered_files or [])
-            failed_clips = len(runtime.clip_failures or [])
-            if not _exact_output_count_met(planned_clips, rendered_clips):
-                error_msg = (
-                    f"exact output count not met; requested={planned_clips}, "
-                    f"rendered={rendered_clips}, missing={max(planned_clips - rendered_clips, 0)}"
+            shortfall_clips = max(0, planned_clips - rendered_clips)
+            shortfall_warning = ""
+            if shortfall_clips:
+                shortfall_warning = (
+                    f"设置准确输出 {planned_clips} 个，实际产出 {rendered_clips} 个，"
+                    f"少 {shortfall_clips} 个。原因："
+                    f"{runtime.output_shortfall_reason or '备用候选和重试次数已用完'}"
                 )
-                await update_video_task(task.id, status=JobStatus.FAILED, progress=100, error=error_msg)
-                await increment_job_counters(job_id, failed=1)
-                await ws_hub.broadcast(
-                    job_id,
-                    WsVideoFailedEvent(
-                        job_id=job_id,
-                        video_stem=task.video_stem,
-                        error=format_error("EXACT_OUTPUT_COUNT_NOT_MET", error_msg),
-                    ),
+                logger.warning(
+                    "output_count_shortfall",
+                    job_id=job_id,
+                    video_stem=task.video_stem,
+                    requested=planned_clips,
+                    rendered=rendered_clips,
+                    shortfall=shortfall_clips,
+                    reason=runtime.output_shortfall_reason,
                 )
-                _cleanup_task_intermediates(task, config, temp_dir=_safe_task_temp_dir(task.video_path))
-                continue
 
             task_status = JobStatus.DONE
             await update_video_task(task.id, status=task_status, progress=100)
@@ -521,7 +591,15 @@ async def run_ai_job(job_id: str) -> None:
 
             await ws_hub.broadcast(
                 job_id,
-                WsVideoDoneEvent(job_id=job_id, video_stem=task.video_stem, output_dir=task.output_dir),
+                WsVideoDoneEvent(
+                    job_id=job_id,
+                    video_stem=task.video_stem,
+                    output_dir=task.output_dir,
+                    requested_clip_count=planned_clips,
+                    rendered_clip_count=rendered_clips,
+                    output_shortfall_count=shortfall_clips,
+                    warning=shortfall_warning,
+                ),
             )
             _cleanup_task_intermediates(task, config, temp_dir=_safe_task_temp_dir(task.video_path))
 
@@ -661,9 +739,7 @@ async def _finalize_job(job_id: str, output_root: Path) -> None:
 
     if await is_cancel_requested(job_id):
         final_status = JobStatus.CANCELLED
-    elif failed > 0 or failed_clips > 0 or (
-        planned_clips > 0 and not _exact_output_count_met(planned_clips, rendered_clips)
-    ):
+    elif failed > 0 or failed_clips > 0:
         final_status = JobStatus.FAILED
     else:
         final_status = JobStatus.DONE
@@ -703,6 +779,7 @@ async def _finalize_job(job_id: str, output_root: Path) -> None:
                 "planned_clips": planned_clips,
                 "rendered_clips": rendered_clips,
                 "failed_clips": failed_clips,
+                "shortfall_clips": output_metrics["shortfall_clips"],
                 "failures": failures,
                 "outputs": outputs,
                 "cleanup": cleanup_result,
@@ -798,8 +875,11 @@ def _collect_output_documents(
                 "planned_clip_count": int(manifest.get("planned_clip_count") or 0),
                 "rendered_clip_count": int(manifest.get("rendered_clip_count") or len(assets) or len(mp4_files)),
                 "failed_clip_count": int(manifest.get("failed_clip_count") or 0),
+                "output_shortfall_count": int(manifest.get("output_shortfall_count") or 0),
+                "output_shortfall_reason": str(manifest.get("output_shortfall_reason") or ""),
                 "clip_count": len(assets) or len(mp4_files),
                 "clip_failures": manifest.get("clip_failures") or [],
+                "output_warnings": manifest.get("output_warnings") or [],
                 "source_tail_count": len(manifest.get("source_tail_manifest") or []),
             }
         )
@@ -811,22 +891,22 @@ def _summarize_output_documents(outputs: list[dict]) -> dict[str, int]:
     planned = 0
     rendered = 0
     failed = 0
+    shortfall = 0
     for item in outputs:
         item_planned = int(item.get("planned_clip_count") or 0)
         item_rendered = int(item.get("rendered_clip_count") or item.get("clip_count") or 0)
         item_failed = int(item.get("failed_clip_count") or 0)
+        item_shortfall = int(
+            item.get("output_shortfall_count")
+            or max(item_planned - item_rendered, 0)
+        )
         planned += item_planned or item_rendered
         rendered += item_rendered
         failed += item_failed
+        shortfall += item_shortfall
     return {
         "planned_clips": planned,
         "rendered_clips": rendered,
         "failed_clips": failed,
+        "shortfall_clips": shortfall,
     }
-
-
-def _exact_output_count_met(requested: int, rendered: int) -> bool:
-    """Return true only when a positive exact-count contract is fulfilled."""
-    requested = int(requested or 0)
-    rendered = int(rendered or 0)
-    return requested > 0 and rendered == requested

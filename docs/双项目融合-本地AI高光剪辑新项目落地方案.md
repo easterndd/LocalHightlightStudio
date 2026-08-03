@@ -4,6 +4,25 @@
 >
 > 本文是项目产品需求、技术架构、交付策略和后续开发路线的主 PRD。其他专项文档用于补充细节，不得与本文产生冲突。
 
+> **实现状态基线：2026-07-17。** 本文后文的“已实现/部分实现/待开发”以当前仓库代码、测试和打包配置为准；早期章节中保留的迁移描述属于历史背景，不再代表当前目录结构。
+
+## 0. 2026-07-17 当前实现摘要
+
+| 领域 | 当前状态 | 事实依据 | 下一步 |
+|---|---|---|---|
+| 桌面端 | 已实现 | `desktop/` PyQt6、任务历史、进度、日志、结果总览、模型中心、激活和更新入口 | 结果审片和单片重渲染 |
+| 后端 | 已实现 | `backend/app/` FastAPI、队列、SQLite、WebSocket、LangGraph、本地模型和媒体服务 | checkpoint/resume、资源治理 |
+| 双项目融合 | 主链路已完成 | Coze 已退出主流程，桌面端通过 REST/WebSocket 调用 FastAPI | 清理历史描述和兼容代码 |
+| 任务契约 | 基本完成 | 任务快照、精确输出数量、`partial`、manifest、job summary、clip 级失败 | 统一事件 code/detail/action |
+| 片尾/水印/分辨率 | 已实现并有契约测试 | 四种片尾模式、模板校验、字体发现、输出分辨率、后处理状态 | 真实 FFmpeg E2E fixture |
+| 文件名/最终码率 | 已实现 | 用户标识、Windows 清洗、最终码率快照、CPU/NVENC、FFprobe ±10% 验收 | 继续完善平台输出模板 |
+| 模型中心 | 基础能力已实现 | `model_catalog.json`、状态检查、断点下载、SenseVoice 多文件检查、sidecar 下载代理 | 安全解压、签名、生产下载源、用户目录优先级 |
+| 打包 | 组件化已实现 | 独立 desktop/sidecar/updater 构建、目录包、ZIP、安装器、manifest、SHA256 | 干净机器真实 E2E、缩减重复依赖 |
+| 更新 | 核心链路已实现 | `update_manager.py`、updater、组件包、回滚校验、更新 feed 解析 | 配置生产 feed、签名、灰度渠道 |
+| AI 仿真人/漫剧 | 架构预留，专用算法未完成 | 现有 ASR、YOLO/CLIP、音频和评分可运行，但无正式角色/画风/口型指标 | 先做质量报告，再接入评分 |
+
+当前产品应被定义为：**短剧本地 AI 高光生产工具 v1.0.x，正在从“可运行闭环”进入“稳定生产和 AI 漫剧适配”阶段。**
+
 ## 1. 结论先行
 
 建议新项目采用下面的组合策略：
@@ -845,7 +864,7 @@ GPU 编码
 
 - 前端 `episode_end=0` 表示“当前最新集”，后端创建任务和 worker 必须在扫描到每部剧的实际集数后再展开到最后一集。
 - 前端的 `duration_min` / `duration_max` 是渲染计划的硬性时长区间来源，后端 A/B/C 三档只能在该区间内均分，不允许继续使用写死的 2-3、3-8、8-14 分钟。
-- 前端的 `output_number` 表示每部剧必须成功生成的准确数量，并同步拆分为 `clip_count_a + clip_count_b + clip_count_c`。后端收到异常 payload 时要重新归一；单片失败必须用备用候选补位，最终成功数不足 `output_number` 时整部剧任务标记为失败，不能降级为较小的计划数或“部分完成”。
+- 前端的 `output_number` 表示每部剧期望生成的准确数量，并同步拆分为 `clip_count_a + clip_count_b + clip_count_c`。后端收到异常 payload 时要重新归一；单片失败继续使用备用候选补位。最终成功数不足 `output_number` 时保留并登记全部实际产出，任务正常完成，同时向用户提示设置数、实际数、缺少数和原因。
 
 ## 20. 企业级产品目标与用户角色
 
@@ -1182,3 +1201,211 @@ Get-ChildItem .\dist -File -Recurse |
 8. 有固定片库、人工反馈和版本对比数据，模型和权重调整不再依赖主观判断。
 
 在达到以上标准前，优先投入稳定性、质量解释、AI 漫剧适配和审片闭环；暂缓无基准的模型堆叠、复杂云端化和大量装饰性功能。
+
+## 32. 现阶段实现审计与 PRD 修正
+
+### 32.1 已经不应再作为开发任务的内容
+
+以下内容已完成或已被当前架构替代，不应继续按“迁移任务”重复开发：
+
+- `HighLightEditor/front_project`、`back_project` 不再是当前活动目录，当前实现以 `desktop/`、`backend/`、`shared/` 为准。
+- Coze 不再参与主时间线和主高光链路，远端视觉能力只能作为未来可选 provider。
+- 桌面端不再直接启动旧 `highlight_pipeline_merged.py`，由 `LocalBackendController` 管理本地 sidecar。
+- 任务进度不再以普通日志文本为事实来源，后端阶段事件、任务完成事件和结构化结果为准。
+- 四种片尾模式、外部片尾文件夹轮询、水印模板校验、输出分辨率校验已进入实际后处理链路。
+- `user_name` 文件名标识和 `final_video_bitrate_kbps` 已经是正式任务快照字段，不应再作为概念方案重复设计。
+- `--full` 不再代表旧的“把全部内容追加进一个超大 EXE”的默认交付方式；当前正式交付以目录包、便携 ZIP 和安装器为主，Full 只保留兼容或离线渠道语义。
+
+### 32.2 已实现但必须补充真实验收的内容
+
+以下功能代码已经存在，但不能仅以单元测试作为完成标准：
+
+1. 打包后桌面端启动 sidecar、FFmpeg 路径定位、模型路径定位。
+2. 安装器首次安装、更新器停止进程、组件替换和失败回滚。
+3. 模型中心从用户目录安装 SenseVoice、YOLO、CLIP 后，后端真实加载并执行任务。
+4. 极短真实 MP4 的切割、片尾拼接、分辨率、水印、最终码率和 FFprobe 验收。
+5. 任务取消、单剧失败、部分成功、进程重启后的恢复行为。
+6. Windows 中文路径、无管理员权限、无 GPU 和缺少模型时的降级行为。
+
+### 32.3 当前已知的实现约束
+
+- 根目录直接执行 `pytest` 可能因未设置模块路径而出现 `ModuleNotFoundError: app`；统一从根目录执行时必须设置 `PYTHONPATH=backend;desktop`，或补充项目级 pytest 配置。
+- 当前 `packaging/release.json` 产品版本为 `1.0.2`、协议版本为 `1`，更新 feed 仍为空，自动更新尚未达到对外生产发布状态。
+- 当前发布元数据允许 manifest 管理的 runtime `.env`，该文件只能包含非敏感运行配置；任何 DeepSeek Key、私钥、许可证生成材料和用户配置都必须位于用户数据目录，不得被打入正式包。
+- 当前模型路径在不同运行形态下支持随包模型或用户模型，下一阶段应固定“正式标准版用户模型优先”的策略，并增加迁移、覆盖和回滚规则。
+- SenseVoice 仍有中文路径和 ModelScope 运行时兼容处理，不能仅凭“文件存在”判断模型健康，必须保留实际加载探针。
+- 片尾边界检测仍以启发式/融合探测为主，角色一致性、画风一致性、口型同步和字幕同步还没有成为正式评分指标。
+
+## 33. 以当前代码为准的后续开发路线
+
+### P0-A：把现有闭环变成可发布闭环
+
+目标：先保证 v1.0.x 在干净 Windows 环境可重复安装、运行和更新。
+
+- [ ] 增加根目录 `pytest.ini` 或 `pyproject.toml`，统一 `backend`、`desktop` 的测试导入路径。
+- [ ] 生成极短真实媒体 fixture，验证实际 FFmpeg 输出，而不是只 mock 媒体调用。
+- [ ] 用正式目录包完成一次端到端：启动 → 模型状态 → mock 任务 → 真实小样本 → 打开输出目录。
+- [ ] 验证安装器和更新器：旧版本 → 新版本、配置保留、模型保留、失败回滚。
+- [ ] 固化 `manifest.json`、组件版本、协议版本和 SHA256 的发布验收。
+- [ ] 增加发布包敏感信息扫描，明确 runtime `.env` 的允许字段白名单。
+
+完成标准：发布包在没有开发环境、没有源码路径、无管理员权限的 Windows 用户目录中可运行，并能完成一个真实小样本任务。
+
+### P0-B：统一事件、状态和恢复模型
+
+当前 manifest 和 summary 已经较完整，下一步应统一运行过程契约：
+
+```json
+{
+  "schema_version": 2,
+  "event_id": "evt-...",
+  "job_id": "job-...",
+  "task_id": "task-...",
+  "event_type": "stage_complete",
+  "stage": "watermark",
+  "stage_index": 8,
+  "stage_total": 10,
+  "percent": 84.0,
+  "code": "WATERMARK_APPLIED",
+  "detail": "水印已应用",
+  "action": "继续",
+  "payload": {}
+}
+```
+
+需要完成：
+
+- [ ] 所有阶段事件增加 `code/detail/action`。
+- [ ] 前端只根据结构化字段显示进度和恢复建议。
+- [ ] 为扫描、ASR、视觉、候选、精排、渲染、后处理、校验落盘 checkpoint。
+- [ ] 保存输入指纹、配置 hash、模型版本和输出指纹。
+- [ ] 配置改变时按影响范围选择恢复起点：输出设置从渲染恢复，模型设置从分析恢复，集数变化从拼接恢复。
+- [ ] 增加真正的 `/resume` 行为和运行中任务重启恢复。
+
+### P1-A：AI 仿真人/漫剧质量层
+
+不要立即增加更多模型，先建立质量报告和可观测指标：
+
+- [ ] 输入媒体质量报告：黑帧、静帧、重复帧、音量、音画同步、字幕和异常镜头。
+- [ ] 相邻镜头角色 embedding 相似度。
+- [ ] 角色服装、发型、主要颜色和画风漂移提示。
+- [ ] 配音与口型同步的可选指标。
+- [ ] 字幕和语音时间对齐、字幕安全区和残留检查。
+- [ ] AI 生成瑕疵标注，不直接把所有瑕疵片段淘汰。
+- [ ] 真人、仿真人、动漫三种素材类型的评分配置分开管理。
+
+第一版质量层只做“提示和轻度惩罚”，不做不可解释的硬过滤。先积累人工审片标签，再调整权重。
+
+### P1-B：高光选择器升级
+
+现有高光评分、精确数量和候选补位已经具备生产基础，下一步应增加：
+
+- [ ] `hook/conflict/emotion/reversal/narrative/character/continuity/publishability` 分项分数。
+- [ ] P10/P50/P90 或 MAD 的输入内归一化。
+- [ ] 反转、冲突、情绪、悬念、人物、预告六类模板。
+- [ ] 故事线和角色线去重，而不只是时间重叠去重。
+- [ ] 前 1～3 秒钩子和结尾留钩的独立评分。
+- [ ] 计划时长和实际时长误差报表。
+- [ ] 结果页显示选择理由和主要扣分原因。
+
+DeepSeek 仍只负责排序、标题、类型和解释；本地规则必须能独立完成时间轴和渲染。
+
+### P1-C：审片生产闭环
+
+现有结果总览已能展示计划数、完成数、失败数和后处理状态，下一阶段从总览升级为审片：
+
+- [ ] 缩略图/视频预览。
+- [ ] 按分数、类型、角色线、时长、失败状态筛选。
+- [ ] 通过、拒绝、需修改、重复、剧情不完整、字幕问题、AI 瑕疵标签。
+- [ ] 单片重试、单片修改 RenderPlan、单片重渲染。
+- [ ] 批量导出平台规格、标题、封面和字幕。
+- [ ] 反馈标签写入任务数据库和可导出的评估数据集。
+
+## 34. 当前正式测试与发布门禁
+
+### 34.1 开发机检查
+
+```powershell
+cd E:\myProject\LocalHighlightStudio
+$env:PYTHONPATH = 'backend;desktop'
+python tools\local_smoke_check.py
+python -m compileall backend\app backend\shared
+python -m compileall desktop\core desktop\ui desktop\main.py
+python -m pytest tests -q
+```
+
+### 34.2 后端健康检查
+
+```powershell
+cd E:\myProject\LocalHighlightStudio
+$env:LICENSE_DEV_SKIP = 'on'
+$p = Start-Process python -ArgumentList @('-m','uvicorn','app.main:app','--host','127.0.0.1','--port','8765') -WorkingDirectory '.\backend' -WindowStyle Hidden -PassThru
+try {
+  Invoke-RestMethod http://127.0.0.1:8765/health
+  Invoke-RestMethod http://127.0.0.1:8765/api/models/status
+} finally {
+  if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+}
+```
+
+### 34.3 当前组件化发布流程
+
+源码级构建：
+
+```powershell
+python tools\build_release.py build-desktop --clean-build
+python tools\build_release.py build-sidecar --clean-build
+python tools\build_release.py build-updater --clean-build
+python tools\build_release.py build-update-launcher --clean-build
+python tools\build_release.py assemble --channel standard
+python tools\build_release.py verify --channel standard
+```
+
+用户交付入口：
+
+```powershell
+.\tools\package_release_directory.ps1
+.\tools\package_portable_zip.ps1
+.\tools\package_offline_installer.ps1
+```
+
+组件更新包只有在存在旧版本 manifest 时生成：
+
+```powershell
+python tools\build_release.py update-bundle --channel standard --component all `
+  --base-manifest D:\path\to\installed-1.0.1-manifest.json
+```
+
+### 34.4 发布阻断条件
+
+出现以下任一情况不得发布 Stable：
+
+- 发布包无法在干净目录启动或 sidecar 握手失败；
+- manifest 中组件哈希与文件不一致；
+- 发现敏感字段、用户配置或未授权许可证材料；
+- 模型下载后不能被后端真实加载；
+- 真实小样本没有生成可 probe 的最终 MP4；
+- 更新包不能校验、回滚或保留用户配置/模型；
+- 协议不兼容但发布没有同时更新 desktop 和 sidecar。
+
+## 35. 文档同步规则
+
+以后以下内容变化时必须同时更新本 PRD、`README.md` 和 `RUNBOOK.md`：
+
+- 运行入口、端口、环境变量和模型目录；
+- API/WebSocket schema；
+- 输出目录、manifest 和 job summary；
+- 打包命令、安装器、更新器和回滚；
+- 版本号、协议版本和组件兼容矩阵。
+
+专项文档的职责如下：
+
+| 文档 | 职责 |
+|---|---|
+| 本文 | 产品目标、当前状态、总体架构和优先级路线 |
+| `docs/项目综合优化与后续开发执行总计划.md` | 综合执行清单、维护和发布细节 |
+| `docs/企业级短剧与AI仿真人漫剧后续开发路线.md` | AI 仿真人/漫剧、高光质量和企业化路线细节 |
+| `docs/LocalHighlightStudio打包优化与差异更新方案.md` | 组件化构建、安装器和差异更新实现细节 |
+| `docs/20260708-双项目融合方案实现审计与后续执行步骤.md` | 已完成 P0 修复和历史审计记录 |
+
+若专项文档与本文冲突，以当前代码和本文的“2026-07-17 当前实现摘要”优先，并在下次版本中修正专项文档。

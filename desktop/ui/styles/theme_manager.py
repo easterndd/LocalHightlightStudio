@@ -2138,7 +2138,7 @@ QPushButton#modeButton, QToolButton#modeButton {{
     color: {Color.TEXT_PRIMARY};
     text-align: center;
     padding: 4px 10px;
-    icon-size: 16px;
+    icon-size: 24px;
     font-size: {FontSize.SM}pt;
 }}
 QPushButton#modeButton:hover, QToolButton#modeButton:hover {{

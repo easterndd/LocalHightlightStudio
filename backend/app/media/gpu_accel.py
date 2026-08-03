@@ -1,28 +1,32 @@
-"""
-GPU 编码加速检测与编码器选择。
+"""GPU 视频编解码能力检测与 FFmpeg 参数选择。
 
-策略：全局重编码段强制使用 h264_nvenc，解码与滤镜仍走 CPU。
-- 检测显卡厂商与名称（Windows 用 PowerShell Get-CimInstance，避开已废弃的 WMIC）。
-- 查询当前 FFmpeg 是否编译进 h264_nvenc 编码器。
-- 对 h264_nvenc 跑一次极小编码测试，确认驱动/硬件确实可用。
-
-模块级缓存，整个进程生命周期只检测一次（与 ffmpeg_utils._resolved 同模式）。
+运行时只依赖 NVIDIA 驱动和项目自带 FFmpeg，不依赖 CUDA Toolkit。
+检测结果使用进程级缓存；实际输入仍允许在调用处按文件降级。
 """
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import subprocess
 import sys
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Optional
-
 from app.core.logging import get_logger
 from app.media.ffmpeg_utils import _ffmpeg_cmd, ffmpeg_available
 from app.media.process_utils import hidden_process_kwargs
 
 logger = get_logger(__name__)
+
+
+VIDEO_ACCEL_MODE_AUTO = "auto"
+VIDEO_ACCEL_MODE_REQUIRE_GPU = "require_gpu"
+VIDEO_ACCEL_MODE_CPU = "cpu"
+_VIDEO_ACCEL_MODES = {
+    VIDEO_ACCEL_MODE_AUTO,
+    VIDEO_ACCEL_MODE_REQUIRE_GPU,
+    VIDEO_ACCEL_MODE_CPU,
+}
 
 
 @dataclass
@@ -32,6 +36,69 @@ class GpuInfo:
     label: str = ""          # 显卡名称，如 "NVIDIA GeForce RTX 3060"
     encoder: str = "h264_nvenc" # 实际使用的视频编码器
     available: bool = False  # 是否启用了 GPU 编码
+
+
+@dataclass(frozen=True)
+class VideoAccelCapabilities:
+    """当前 FFmpeg/驱动组合可用的视频加速能力。"""
+
+    cuda: bool = False
+    nvenc_h264: bool = False
+    nvdec_h264: bool = False
+    nvdec_hevc: bool = False
+    nvdec_av1: bool = False
+    scale_cuda: bool = False
+    overlay_cuda: bool = False
+
+
+def video_accel_mode(mode: str | None = None) -> str:
+    """Return the normalized video-encoding policy for this process.
+
+    ``auto`` keeps delivery reliable: a real NVENC render is attempted before a
+    CPU fallback. ``require_gpu`` gives NVENC one additional retry before the
+    same CPU fallback, which is useful for transient driver/session failures.
+    ``cpu`` is the explicit opt-out.
+    """
+    value = (mode or os.getenv("LHS_VIDEO_ACCEL_MODE", VIDEO_ACCEL_MODE_AUTO)).strip().lower()
+    if value not in _VIDEO_ACCEL_MODES:
+        logger.warning("video_accel_mode_invalid", requested=value, fallback=VIDEO_ACCEL_MODE_AUTO)
+        return VIDEO_ACCEL_MODE_AUTO
+    return value
+
+
+def nvenc_requested(*, use_gpu: bool = True, mode: str | None = None) -> bool:
+    """Whether a production render should try NVENC.
+
+    Do not gate this on the cached probe. The old pipeline successfully used
+    NVENC even when a startup probe was transiently unavailable; only the real
+    FFmpeg command can decide whether this specific render is usable.
+    """
+    return bool(use_gpu) and video_accel_mode(mode) != VIDEO_ACCEL_MODE_CPU
+
+
+def cpu_fallback_allowed(*, use_gpu: bool = True, mode: str | None = None) -> bool:
+    """Return whether this policy may retry a failed GPU encode on CPU.
+
+    Delivery stability takes precedence over a strict hardware-only mode. The
+    ``require_gpu`` policy changes *attempt order* (two GPU attempts first),
+    not whether a job may finish on CPU after both real GPU commands fail.
+    """
+    del mode
+    return True
+
+
+def encoder_attempts(*, use_gpu: bool = True, mode: str | None = None) -> tuple[str, ...]:
+    """Return ordered encoder attempts for a single output.
+
+    The first attempt is always NVENC when GPU encoding is requested. This
+    intentionally avoids turning a false-negative probe into a task-wide CPU
+    performance regression.
+    """
+    if not nvenc_requested(use_gpu=use_gpu, mode=mode):
+        return ("cpu",)
+    if video_accel_mode(mode) == VIDEO_ACCEL_MODE_REQUIRE_GPU:
+        return ("nvenc", "nvenc", "cpu")
+    return ("nvenc", "cpu")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -95,19 +162,84 @@ def _pick_gpu(names: list[str]) -> tuple[str, str]:
 #  FFmpeg 编码器可用性
 # ─────────────────────────────────────────────────────────────
 
-def _ffmpeg_encoders() -> set[str]:
-    """查询当前 ffmpeg 编译进来的编码器集合（返回完整名 h264_nvenc 等）。"""
+def _ffmpeg_output(*args: str, timeout: int = 10) -> str:
+    """运行只读 FFmpeg 能力查询并返回合并后的文本。"""
     try:
         proc = subprocess.run(
-            [_ffmpeg_cmd(), "-hide_banner", "-encoders"],
-            capture_output=True, timeout=10,
+            [_ffmpeg_cmd(), "-hide_banner", *args],
+            capture_output=True,
+            timeout=timeout,
             **hidden_process_kwargs(),
         )
-        out = proc.stdout.decode("utf-8", errors="ignore")
-        return {m.group(0) for m in re.finditer(r"\bh264_(?:nvenc|amf|qsv)\b", out)}
+        return "\n".join(
+            (
+                proc.stdout.decode("utf-8", errors="ignore"),
+                proc.stderr.decode("utf-8", errors="ignore"),
+            )
+        )
     except Exception as exc:
-        logger.warning("gpu_query_encoders_failed", error=str(exc))
-        return set()
+        logger.warning("gpu_query_ffmpeg_capability_failed", args=list(args), error=str(exc))
+        return ""
+
+
+def _ffmpeg_encoders() -> set[str]:
+    """查询当前 ffmpeg 编译进来的编码器集合（返回完整名 h264_nvenc 等）。"""
+    out = _ffmpeg_output("-encoders")
+    return {m.group(0) for m in re.finditer(r"\b(?:h264|hevc|av1)_(?:nvenc|amf|qsv)\b", out)}
+
+
+@lru_cache(maxsize=1)
+def video_accel_capabilities() -> VideoAccelCapabilities:
+    """返回当前 FFmpeg 支持的 CUDA/NVDEC/NVENC 能力。"""
+    if not ffmpeg_available():
+        return VideoAccelCapabilities()
+
+    hwaccels = _ffmpeg_output("-hwaccels")
+    encoders = _ffmpeg_output("-encoders")
+    decoders = _ffmpeg_output("-decoders")
+    filters = _ffmpeg_output("-filters")
+    cuda = bool(re.search(r"(?m)^cuda\s*$", hwaccels))
+    return VideoAccelCapabilities(
+        cuda=cuda,
+        nvenc_h264=cuda and "h264_nvenc" in encoders,
+        nvdec_h264=cuda and "h264_cuvid" in decoders,
+        nvdec_hevc=cuda and "hevc_cuvid" in decoders,
+        nvdec_av1=cuda and "av1_cuvid" in decoders,
+        scale_cuda="scale_cuda" in filters,
+        overlay_cuda="overlay_cuda" in filters,
+    )
+
+
+def decode_input_args(
+    codec: str,
+    *,
+    use_gpu: bool = True,
+    keep_frames_on_gpu: bool = False,
+    gpu_index: int = 0,
+) -> list[str]:
+    """构建某个 FFmpeg 输入之前使用的 NVDEC 参数。
+
+    ``keep_frames_on_gpu`` 只适用于后续全部为 CUDA 滤镜的链路。包含
+    drawtext 等 CPU 滤镜时必须为 False，让 FFmpeg 输出系统内存帧。
+    """
+    if not use_gpu:
+        return []
+    caps = video_accel_capabilities()
+    normalized = (codec or "").strip().lower()
+    supported = {
+        "h264": caps.nvdec_h264,
+        "avc": caps.nvdec_h264,
+        "hevc": caps.nvdec_hevc,
+        "h265": caps.nvdec_hevc,
+        "av1": caps.nvdec_av1,
+    }.get(normalized, False)
+    if not caps.cuda or not supported:
+        return []
+
+    args = ["-hwaccel", "cuda", "-hwaccel_device", str(max(0, int(gpu_index)))]
+    if keep_frames_on_gpu:
+        args.extend(["-hwaccel_output_format", "cuda"])
+    return args
 
 
 def _test_encoder(encoder: str) -> bool:
@@ -156,13 +288,15 @@ def _detect() -> GpuInfo:
     return GpuInfo(vendor=vendor, label=label, encoder="h264_nvenc", available=available)
 
 
-def encode_args(bitrate_kbps: int = 4000, max_bitrate_kbps: int | None = None) -> list[str]:
+def nvenc_encode_args(
+    bitrate_kbps: int = 4000,
+    max_bitrate_kbps: int | None = None,
+) -> list[str]:
     """返回当前应使用的视频编码参数段，可直接展开进 ffmpeg 命令列表。
 
     NVENC uses target/max VBR. Do not use ``-b:v 0`` or CQ-only mode here:
     those settings ignore the user's bitrate ceiling.
     """
-    _detect()
     from app.media.bitrate_policy import get_active_bitrate_profile
     active = get_active_bitrate_profile()
     target = max(800, int(active.target_kbps if active else (bitrate_kbps or 4000)))
@@ -174,12 +308,53 @@ def encode_args(bitrate_kbps: int = 4000, max_bitrate_kbps: int | None = None) -
     ]
 
 
+def cpu_encode_args(
+    bitrate_kbps: int = 4000,
+    max_bitrate_kbps: int | None = None,
+) -> list[str]:
+    """返回与 NVENC 相同码率边界的 libx264 参数。"""
+    from app.media.video_commands import _video_encode_args
+
+    return _video_encode_args(
+        "cpu",
+        bitrate_kbps,
+        max_bitrate_kbps=max_bitrate_kbps,
+    )
+
+
+def encode_args(
+    bitrate_kbps: int = 4000,
+    max_bitrate_kbps: int | None = None,
+    *,
+    use_gpu: bool = True,
+) -> list[str]:
+    """Build encoder arguments using the explicit video acceleration policy.
+
+    A cached capability probe is diagnostic only. Returning libx264 solely
+    because that probe failed caused the update regression this module now
+    prevents; call sites run the real NVENC command first and decide any
+    fallback from its result.
+    """
+    if nvenc_requested(use_gpu=use_gpu):
+        return nvenc_encode_args(bitrate_kbps, max_bitrate_kbps)
+    return cpu_encode_args(bitrate_kbps, max_bitrate_kbps)
+
+
 def gpu_info() -> dict:
     """供 API 返回的字典形式。"""
     info = _detect()
+    caps = video_accel_capabilities()
     return {
         "vendor": info.vendor,
         "label": info.label,
         "encoder": info.encoder,
         "available": info.available,
+        "cuda": caps.cuda,
+        "nvdec_h264": caps.nvdec_h264,
+        "nvdec_hevc": caps.nvdec_hevc,
+        "nvdec_av1": caps.nvdec_av1,
+        "scale_cuda": caps.scale_cuda,
+        "overlay_cuda": caps.overlay_cuda,
+        "ffmpeg_path": _ffmpeg_cmd() if ffmpeg_available() else None,
+        "active_mode": video_accel_mode(),
     }

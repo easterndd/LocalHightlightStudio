@@ -302,11 +302,11 @@ def test_release_metadata_uses_current_product_version():
     metadata = json.loads((ROOT / "packaging" / "release.json").read_text(encoding="utf-8"))
     version_text = (ROOT / "desktop" / "version_info.txt").read_text(encoding="utf-8")
 
-    assert metadata["product_version"] == "1.0.2"
-    assert metadata["components"]["desktop"] == "1.0.2"
-    assert metadata["components"]["sidecar"] == "1.0.2"
+    assert metadata["product_version"] == "1.1.0"
+    assert metadata["components"]["desktop"] == "1.1.0"
+    assert metadata["components"]["sidecar"] == "1.1.0"
     assert metadata["minimum_upgrade_version"] == "1.0.0"
-    assert "version=1.0.2" in version_text
+    assert "version=1.1.0" in version_text
 
 
 def test_dist_checksum_file_is_updated_atomically_and_drops_missing_entries(monkeypatch, tmp_path):

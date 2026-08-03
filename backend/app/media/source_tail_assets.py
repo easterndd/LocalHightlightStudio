@@ -32,12 +32,14 @@ except ImportError:
 BOUNDARY_STATUS_RELIABLE = "reliable"
 BOUNDARY_STATUS_CONSERVATIVE_LOCAL = "conservative_local"
 BOUNDARY_STATUS_CONFIRMED_NO_TAIL = "confirmed_no_tail"
+BOUNDARY_STATUS_FALLBACK_FIXED_DURATION = "fallback_fixed_duration"
 BOUNDARY_STATUS_UNRESOLVED = "unresolved"
 
 ALLOWED_STATUSES = {
     BOUNDARY_STATUS_RELIABLE,
     BOUNDARY_STATUS_CONSERVATIVE_LOCAL,
     BOUNDARY_STATUS_CONFIRMED_NO_TAIL,
+    BOUNDARY_STATUS_FALLBACK_FIXED_DURATION,
     BOUNDARY_STATUS_UNRESOLVED,
 }
 
@@ -363,7 +365,8 @@ def generate_source_tail_assets(
             "tail_asset_path": "",  # filled below if tail exists
             "global_body_start_seconds": round(global_body_start, 3),
             "global_body_end_seconds": round(global_body_end, 3),
-            "fallbacks": [],
+            "fallbacks": list(record_data.get("fallbacks") or []),
+            "boundary_evidence": list(record_data.get("boundary_evidence") or []),
         }
 
         # -- Extract tail asset (if any) --------------------------------------
@@ -375,29 +378,53 @@ def generate_source_tail_assets(
                 end_time=tail_end_local,
                 use_gpu=use_gpu,
             )
-            if ok:
-                if _verify_extracted(tail_path, tail_duration, f"tail[{index}]"):
-                    body_record["tail_asset_path"] = tail_path
-                    tail_manifest.append({
-                        "schema_version": "3.0",
-                        "source_video_index": index,
-                        "source_path": video_path,
-                        "tail_asset_path": tail_path,
-                        "tail_duration_seconds": round(tail_duration, 3),
-                        "tail_asset_start_local_seconds": round(tail_asset_start_local, 3),
-                        "tail_visual_start_local_seconds": round(tail_visual_start_local, 3),
-                        "tail_end_local_seconds": round(tail_end_local, 3),
-                        "confidence": _safe_float(
-                            record_data.get("model_confidence", record_data.get("confidence", 0.0)),
-                            0.0,
-                        ),
-                        "tail_type": record_data.get("model_tail_type", "unknown"),
-                    })
-                    print(f"  [片尾素材] {os.path.basename(video_path)} 提取片尾 {tail_duration:.2f}s (status={status})")
-                else:
-                    print(f"  [片尾素材] {os.path.basename(video_path)} 片尾验证失败，跳过")
+            valid_tail = ok and _verify_extracted(tail_path, tail_duration, f"tail[{index}]")
+            from app.media.gpu_accel import cpu_fallback_allowed, video_accel_mode
+            if not valid_tail and use_gpu:
+                print(
+                    f"  [片尾素材] {os.path.basename(video_path)} GPU 提取/验证失败，重试一次 GPU",
+                    flush=True,
+                )
+                ok = extract_tail_segment(
+                    video_path, tail_path,
+                    tail_asset_start_local,
+                    end_time=tail_end_local,
+                    use_gpu=True,
+                )
+                valid_tail = ok and _verify_extracted(tail_path, tail_duration, f"tail[{index}]-gpu-retry")
+            if not valid_tail and use_gpu and cpu_fallback_allowed(use_gpu=use_gpu):
+                print(
+                    f"  [片尾素材] {os.path.basename(video_path)} GPU 提取/验证失败，"
+                    f"按 {video_accel_mode()} 策略改用 CPU 回退",
+                    flush=True,
+                )
+                ok = extract_tail_segment(
+                    video_path, tail_path,
+                    tail_asset_start_local,
+                    end_time=tail_end_local,
+                    use_gpu=False,
+                )
+                valid_tail = ok and _verify_extracted(tail_path, tail_duration, f"tail[{index}]-cpu")
+            if valid_tail:
+                body_record["tail_asset_path"] = tail_path
+                tail_manifest.append({
+                    "schema_version": "3.0",
+                    "source_video_index": index,
+                    "source_path": video_path,
+                    "tail_asset_path": tail_path,
+                    "tail_duration_seconds": round(tail_duration, 3),
+                    "tail_asset_start_local_seconds": round(tail_asset_start_local, 3),
+                    "tail_visual_start_local_seconds": round(tail_visual_start_local, 3),
+                    "tail_end_local_seconds": round(tail_end_local, 3),
+                    "confidence": _safe_float(
+                        record_data.get("model_confidence", record_data.get("confidence", 0.0)),
+                        0.0,
+                    ),
+                    "tail_type": record_data.get("model_tail_type", "unknown"),
+                })
+                print(f"  [片尾素材] {os.path.basename(video_path)} 提取片尾 {tail_duration:.2f}s (status={status})")
             else:
-                print(f"  [片尾素材] {os.path.basename(video_path)} 片尾提取失败，跳过")
+                print(f"  [片尾素材] {os.path.basename(video_path)} 片尾提取或验证失败，跳过")
         else:
             print(f"  [片尾素材] {os.path.basename(video_path)} 无独立片尾 (tail_duration={tail_duration:.2f}s, status={status})")
 

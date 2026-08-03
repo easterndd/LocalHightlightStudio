@@ -87,10 +87,15 @@ def _manifest_results_by_output(outputs: list[dict]) -> dict[str, dict]:
 
 
 def _summary_metrics(summary: dict) -> dict[str, int]:
+    planned = int(summary.get("planned_clips") or 0)
+    rendered = int(summary.get("rendered_clips") or 0)
     return {
-        "planned_clips": int(summary.get("planned_clips") or 0),
-        "rendered_clips": int(summary.get("rendered_clips") or 0),
+        "planned_clips": planned,
+        "rendered_clips": rendered,
         "failed_clips": int(summary.get("failed_clips") or 0),
+        "shortfall_clips": int(
+            summary.get("shortfall_clips") or max(planned - rendered, 0)
+        ),
     }
 
 
@@ -418,6 +423,7 @@ async def get_job_clips_endpoint(job_id: str):
     manifest_result_index = _manifest_results_by_output(outputs)
     clip_results: list[dict] = []
     clip_failures: list[dict] = []
+    output_warnings: list[dict] = []
 
     if not outputs:
         for task in job.video_tasks:
@@ -432,7 +438,10 @@ async def get_job_clips_endpoint(job_id: str):
                     "planned_clip_count": int(manifest.get("planned_clip_count") or 0),
                     "rendered_clip_count": int(manifest.get("rendered_clip_count") or 0),
                     "failed_clip_count": int(manifest.get("failed_clip_count") or 0),
+                    "output_shortfall_count": int(manifest.get("output_shortfall_count") or 0),
+                    "output_shortfall_reason": str(manifest.get("output_shortfall_reason") or ""),
                     "clip_failures": manifest.get("clip_failures") or [],
+                    "output_warnings": manifest.get("output_warnings") or [],
                 }
             )
             for item in manifest.get("clip_results") or []:
@@ -445,6 +454,7 @@ async def get_job_clips_endpoint(job_id: str):
         manifest = _read_json_file(output.get("manifest_path") or "")
         clip_results.extend(manifest.get("clip_results") or [])
         clip_failures.extend(manifest.get("clip_failures") or output.get("clip_failures") or [])
+        output_warnings.extend(manifest.get("output_warnings") or output.get("output_warnings") or [])
 
     clips = await get_clip_assets_by_job(job_id)
     enriched_clips = []
@@ -468,6 +478,7 @@ async def get_job_clips_endpoint(job_id: str):
         "clips": enriched_clips,
         "clip_results": clip_results,
         "clip_failures": clip_failures,
+        "output_warnings": output_warnings,
     }
 
 

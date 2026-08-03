@@ -39,10 +39,15 @@ def _decode_process_output(data: bytes | None) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def encode_args(bitrate_kbps: int = 4000, max_bitrate_kbps: int | None = None) -> list[str]:
+def encode_args(
+    bitrate_kbps: int = 4000,
+    max_bitrate_kbps: int | None = None,
+    *,
+    use_gpu: bool = True,
+) -> list[str]:
     """视频编码参数段（GPU 加速代理）。延迟导入避免与 gpu_accel 的循环依赖。"""
     from app.media.gpu_accel import encode_args as _encode_args
-    return _encode_args(bitrate_kbps, max_bitrate_kbps)
+    return _encode_args(bitrate_kbps, max_bitrate_kbps, use_gpu=use_gpu)
 
 
 @dataclass
@@ -648,6 +653,7 @@ async def render_clip(
     extra_inputs: list[str] = []
 
     # 0a. 最小分辨率保障：探测输入视频分辨率，宽不足则放大
+    src_meta = None
     try:
         src_meta = await probe_video(video_path)
         src_w = src_meta.width if src_meta else 0
@@ -738,29 +744,92 @@ async def render_clip(
         except Exception as exc:
             logger.warning("sticker_overlay_skipped", error=str(exc))
 
-    cmd = [_ffmpeg_cmd(), "-y", "-ss", f"{start_sec:.3f}", "-i", str(video_path), "-t", f"{duration:.3f}"]
-    # 贴纸额外输入
-    for ei in extra_inputs:
-        cmd += ["-i", ei]
-    # 滤镜
-    if filter_complex:
-        cmd += ["-filter_complex", filter_complex, "-map", "[vt]", "-map", "0:a?"]
-    elif vf_parts:
-        cmd += ["-vf", ",".join(vf_parts)]
+    from app.media.gpu_accel import (
+        cpu_fallback_allowed,
+        decode_input_args,
+        nvenc_requested,
+        video_accel_mode,
+    )
 
-    cmd += [
-        *encode_args(),
-        "-c:a", "aac",
-        "-af", "aresample=async=1:first_pts=0",
-        "-t", f"{duration:.3f}",  # 再次限制输出时长（贴纸额外输入会使 -t 对第一输入失效）
-        "-avoid_negative_ts", "make_zero",
-        "-fflags", "+genpts",
-        "-movflags", "+faststart",
-        str(output_path),
-    ]
+    use_gpu_encode = nvenc_requested()
+    gpu_decode_args = decode_input_args(
+        src_meta.codec if src_meta else "",
+        use_gpu=use_gpu_encode,
+        keep_frames_on_gpu=False,
+    )
 
-    # 快速输入 seek + 重编码（精确且音画同步）
-    code, _, stderr = await run_cmd(cmd)
+    def _build_render_cmd(input_accel_args: list[str], use_gpu_encode: bool) -> list[str]:
+        cmd = [
+            _ffmpeg_cmd(), "-y",
+            *input_accel_args,
+            "-ss", f"{start_sec:.3f}",
+            "-i", str(video_path),
+            "-t", f"{duration:.3f}",
+        ]
+        for extra_input in extra_inputs:
+            cmd += ["-i", extra_input]
+        if filter_complex:
+            cmd += ["-filter_complex", filter_complex, "-map", "[vt]", "-map", "0:a?"]
+        elif vf_parts:
+            cmd += ["-vf", ",".join(vf_parts)]
+        cmd += [
+            *encode_args(use_gpu=use_gpu_encode),
+            "-c:a", "aac",
+            "-af", "aresample=async=1:first_pts=0",
+            "-t", f"{duration:.3f}",
+            "-avoid_negative_ts", "make_zero",
+            "-fflags", "+genpts",
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+        return cmd
+
+    attempts: list[tuple[str, list[str], bool]] = []
+    if use_gpu_encode:
+        if gpu_decode_args:
+            attempts.append(("nvdec+nvenc", gpu_decode_args, True))
+        # NVENC remains useful even where NVDEC is unsupported or a CPU filter
+        # requires system-memory frames.
+        attempts.append(("software_decode+nvenc", [], True))
+        if not gpu_decode_args and video_accel_mode() == "require_gpu":
+            attempts.append(("software_decode+nvenc_retry", [], True))
+    if cpu_fallback_allowed():
+        attempts.append(("cpu", [], False))
+
+    code = -1
+    stderr = ""
+    seen_commands: set[tuple[str, ...]] = set()
+    for attempt_index, (mode, input_accel_args, use_gpu_encode) in enumerate(attempts):
+        cmd = _build_render_cmd(input_accel_args, use_gpu_encode)
+        signature = tuple(cmd)
+        # A retry is intentionally allowed to repeat an identical GPU command;
+        # it covers transient NVENC session/driver failures. Other duplicate
+        # command shapes remain suppressed.
+        if signature in seen_commands and not mode.endswith("_retry"):
+            continue
+        seen_commands.add(signature)
+        output_path.unlink(missing_ok=True)
+        code, _, stderr = await run_cmd(cmd)
+        if code == 0 and output_path.exists() and output_path.stat().st_size > 0:
+            logger.info(
+                "clip_render_accel_selected",
+                mode=mode,
+                attempt=attempt_index + 1,
+                encoder="h264_nvenc" if use_gpu_encode else "libx264",
+                accel_policy=video_accel_mode(),
+                ffmpeg=_ffmpeg_cmd(),
+                out=output_path.name,
+            )
+            break
+        logger.warning(
+            "clip_render_accel_fallback",
+            mode=mode,
+            attempt=attempt_index + 1,
+            accel_policy=video_accel_mode(),
+            next_action=("retry" if attempt_index + 1 < len(attempts) else "fail"),
+            error=(stderr or "ffmpeg render failed")[-600:],
+        )
+
     # 渲染完成后清理临时 textfile
     for p in cleanup_paths:
         try:
@@ -768,7 +837,7 @@ async def render_clip(
         except Exception:
             pass
     if code != 0 or not output_path.exists() or output_path.stat().st_size == 0:
-        raise RuntimeError(f"ffmpeg render failed: {stderr[:300]}")
+        raise RuntimeError(f"ffmpeg render failed after GPU retry and CPU fallback: {stderr[:300]}")
 
 
 async def _scale_to_resolution(
@@ -1287,6 +1356,26 @@ async def smart_concat(
             trim_ends[i] = freeze
             logger.info("smart_concat_freeze", ep=i + 1, freeze_sec=freeze)
 
+    # Fast path: when the smart probes did not request any trimming, concat
+    # the original episodes directly.  The previous implementation first
+    # copied every full episode to a temporary file and then concatenated the
+    # copies, doubling NAS/disk I/O for no media benefit.
+    if not any(start > 0.1 or end > 0.1 for start, end in zip(trim_starts, trim_ends)):
+        await _concat_demuxer(episode_paths, output_path)
+        current_offset = 0.0
+        episode_time_map: list[tuple[float, float, int]] = []
+        for index, duration in enumerate(durations):
+            episode_time_map.append((current_offset, current_offset + duration, index + 1))
+            current_offset += duration
+        logger.info(
+            "smart_concat_done",
+            episodes=len(episode_paths),
+            total_sec=current_offset,
+            map=episode_time_map,
+            fast_path=True,
+        )
+        return episode_time_map
+
     # Step 3: 裁剪每集并拼接
     import tempfile
     tmp_dir = Path(tempfile.mkdtemp(prefix="ai_clipper_concat_"))
@@ -1412,9 +1501,11 @@ async def render_clip_with_slowmo_freeze(
 
     # 直接渲染片段（不再做片尾定格，避免 concat 导致音画不同步）
     temp_base = output_path.parent / f"_temp_base_{output_path.stem}.mp4"
+    has_intro_outro = intro_path is not None or outro_path is not None
+    render_target = temp_base if has_intro_outro else output_path
     try:
         await render_clip(
-            video_path, temp_base, start_sec, end_sec,
+            video_path, render_target, start_sec, end_sec,
             overlay_drama_name=overlay_drama_name,
             overlay_font_path=overlay_font_path,
             text_overlays=text_overlays,
@@ -1423,8 +1514,7 @@ async def render_clip_with_slowmo_freeze(
             blur_strength=blur_strength,
         )
 
-        # 如有片头/片尾，拼接到前后；否则直接复制 temp_base 到 output_path
-        has_intro_outro = intro_path is not None or outro_path is not None
+        # 如有片头/片尾，拼接到前后；无片头片尾时已直接原子目标渲染。
         if has_intro_outro:
             try:
                 main_meta = await probe_video(temp_base)
@@ -1437,19 +1527,16 @@ async def render_clip_with_slowmo_freeze(
                 intro_path=intro_path, outro_path=outro_path,
                 width=vid_w, height=vid_h,
             )
-        else:
-            import shutil
-            shutil.copy2(str(temp_base), str(output_path))
-
         # 验证输出
         if not output_path.exists() or output_path.stat().st_size == 0:
-            import shutil
-            shutil.copy2(str(temp_base), str(output_path))
+            if has_intro_outro and temp_base.exists():
+                import shutil
+                shutil.copy2(str(temp_base), str(output_path))
 
     finally:
         # 清理临时文件
         try:
-            if temp_base.exists():
+            if has_intro_outro and temp_base.exists():
                 temp_base.unlink()
         except OSError:
             pass

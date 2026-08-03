@@ -25,6 +25,12 @@ PROJECT_ROOT = os.path.abspath(os.path.join(BACKEND_DIR, os.pardir))
 datas = []
 binaries = []
 hiddenimports = []
+runtime_hooks = []
+
+# build_release.py sets this only for the PyInstaller invocation. The hook is
+# compiled into the sidecar, not read from mutable runtime configuration.
+if os.getenv("LOCALHIGHLIGHTSTUDIO_RELEASE_BUILD", "") == "1":
+    runtime_hooks.append(os.path.join(BACKEND_DIR, "app", "core", "release_build_hook.py"))
 
 # ---- 内置 FFmpeg：优先从项目 tools/ffmpeg/bin 随包带走，避免用户手动安装 ----
 # FFmpeg is a release-level component.  It is placed once in
@@ -38,15 +44,15 @@ for _pkg in ("funasr", "modelscope", "open_clip", "ultralytics", "torchaudio"):
     except Exception:
         pass
 
-# ---- SenseVoice 关键小文件内置打包（防杀毒软件如360删除外置 .model 文件）----
-# model.pt 893MB 不内置（太大且一般不被删）；bpe.model/am.mvn/config.yaml/tokens.json 共~1MB 内置，
-# sidecar 启动时若外置目录缺这些文件，从内置自动恢复。
-import os as _os
-_sv_src = _os.path.join(BACKEND_DIR, "build_assets", "models", "iic", "SenseVoiceSmall")
-if _os.path.isdir(_sv_src):
+# Models are a release-level component. Offline releases copy them once from
+# the repository-root models/ directory; standard releases download them into
+# user data. Only the small SenseVoice repair metadata is also embedded in the
+# sidecar, so model_paths.py can restore files removed by antivirus software.
+_sv_src = os.path.join(PROJECT_ROOT, "models", "iic", "SenseVoiceSmall")
+if os.path.isdir(_sv_src):
     for _f in ("chn_jpn_yue_eng_ko_spectok.bpe.model", "am.mvn", "config.yaml", "tokens.json"):
-        _fp = _os.path.join(_sv_src, _f)
-        if _os.path.isfile(_fp):
+        _fp = os.path.join(_sv_src, _f)
+        if os.path.isfile(_fp):
             datas.append((_fp, "sensevoice_builtin"))
 
 # ---- 本地业务包：显式收集全部子模块，防止动态/字符串导入被漏掉 ----
@@ -71,7 +77,7 @@ except Exception:
 hiddenimports += [
     "websockets", "wsproto", "multipart", "python_multipart",
     "orjson", "yaml", "regex", "cv2", "PIL", "numpy", "torch",
-    "torchvision", "torchaudio", "ultralytics", "funasr", "modelscope", "open_clip",
+    "torchvision", "torchaudio", "ultralytics", "lap", "funasr", "modelscope", "open_clip",
     "chromadb", "langgraph", "langchain_core", "scenedetect", "requests",
     "httpx", "cryptography",
     "chromadb.utils.embedding_functions",
@@ -105,7 +111,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=runtime_hooks,
     excludes=[
         "PyQt5", "PyQt6", "PySide2", "PySide6",
         "sphinx", "IPython", "jupyter", "notebook", "tensorflow",
@@ -145,7 +151,7 @@ for _entry in sorted(a.binaries, key=_binary_priority):
     _dest, _src, _kind = _entry
     if _dest.lower().endswith(".lib"):
         continue
-    _source_key = _os.path.normcase(_os.path.realpath(_src))
+    _source_key = os.path.normcase(os.path.realpath(_src))
     if _source_key in _binary_sources:
         continue
     _binary_sources.add(_source_key)

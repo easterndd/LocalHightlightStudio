@@ -45,7 +45,7 @@ UPDATER_ICON = ROOT / "desktop" / "assets" / "icons" / "LocalHighlightStudio-Upd
 SENSITIVE_NAMES = {
     ".env", ".env.local", ".env.production", "secrets.json", "credentials.json",
 }
-FORBIDDEN_SUFFIXES = {".log", ".db", ".sqlite", ".sqlite3", ".pyc", ".pyo"}
+FORBIDDEN_SUFFIXES = {".log", ".db", ".sqlite", ".sqlite3", ".pyc", ".pyo", ".p8"}
 DESKTOP_FORBIDDEN_PARTS = {
     "torch", "torchvision", "torchaudio", "cv2", "scipy", "onnxruntime",
     "ultralytics", "funasr", "modelscope", "open_clip", "chromadb", "llvmlite",
@@ -56,9 +56,9 @@ def log(message: str) -> None:
     print(f"[release] {message}", flush=True)
 
 
-def run(command: list[str], cwd: Path = ROOT) -> None:
+def run(command: list[str], cwd: Path = ROOT, *, env: dict[str, str] | None = None) -> None:
     log(" ".join(command))
-    subprocess.run(command, cwd=cwd, check=True)
+    subprocess.run(command, cwd=cwd, check=True, env=env)
 
 
 def replace_dir(path: Path) -> None:
@@ -85,17 +85,59 @@ def venv_python(component: str) -> Path:
     return BUILD_ENVS / component / "Scripts" / "python.exe"
 
 
-def require_build_python(component: str) -> Path:
+def inspect_build_env(component: str) -> tuple[bool, str]:
+    """Return whether a component venv is usable with the active build Python."""
     python = venv_python(component)
     if not python.is_file():
+        return False, f"environment Python is missing: {python}"
+    probe = (
+        "import json,sys;"
+        "print(json.dumps({'base':sys._base_executable,"
+        "'version':list(sys.version_info[:2])}))"
+    )
+    try:
+        completed = subprocess.run(
+            [str(python), "-c", probe],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        details = json.loads(completed.stdout.strip())
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        return False, f"environment Python cannot run: {exc}"
+
+    expected_version = list(sys.version_info[:2])
+    if details.get("version") != expected_version:
+        return False, (
+            f"Python version mismatch: environment={details.get('version')}, "
+            f"builder={expected_version}"
+        )
+
+    environment_base = os.path.normcase(os.path.abspath(str(details.get("base", ""))))
+    active_base = os.path.normcase(os.path.abspath(sys.executable))
+    if environment_base != active_base:
+        return False, (
+            f"base interpreter mismatch: environment={details.get('base')}, "
+            f"builder={sys.executable}"
+        )
+    return True, "ok"
+
+
+def require_build_python(component: str) -> Path:
+    python = venv_python(component)
+    valid, reason = inspect_build_env(component)
+    if not valid:
         raise RuntimeError(
-            f"missing isolated {component} build environment: {python}\n"
-            "Run: python tools\\build_release.py prepare-envs"
+            f"invalid isolated {component} build environment: {reason}\n"
+            "Run the package command with -RefreshEnvironments, or run: "
+            f"python tools\\build_release.py prepare-envs --component {component}"
         )
     return python
 
 
-def run_pyinstaller(component: str, spec: Path, dist: Path, work: Path, *, clean: bool) -> None:
+def run_pyinstaller(component: str, spec: Path, dist: Path, work: Path, *, clean: bool, release: bool = False) -> None:
     python = require_build_python(component)
     command = [
         str(python), "-S", str(TOOLS / "pyinstaller_runner.py"), str(spec),
@@ -103,13 +145,21 @@ def run_pyinstaller(component: str, spec: Path, dist: Path, work: Path, *, clean
     ]
     if clean:
         command.append("--clean")
-    run(command, spec.parent)
+    environment = os.environ.copy()
+    if release:
+        environment["LOCALHIGHLIGHTSTUDIO_RELEASE_BUILD"] = "1"
+    run(command, spec.parent, env=environment)
 
 
 def prepare_env(component: str, requirements: Path) -> None:
     python = venv_python(component)
-    if not python.is_file():
-        run([sys.executable, "-m", "venv", str(python.parents[1])])
+    environment_root = python.parents[1]
+    valid, reason = inspect_build_env(component)
+    if not valid:
+        if environment_root.exists():
+            log(f"recreating invalid {component} build environment: {reason}")
+            replace_dir(environment_root)
+        run([sys.executable, "-m", "venv", str(environment_root)])
     run([str(python), "-m", "pip", "install", "--upgrade", "pip"])
     run([str(python), "-m", "pip", "install", "-r", str(requirements)])
     report = BUILD / "reports" / f"{component}-requirements.lock"
@@ -149,9 +199,10 @@ def build_desktop(*, clean: bool) -> None:
 
 
 def build_sidecar(*, clean: bool) -> None:
+    verify_license_contract("release")
     run_pyinstaller(
         "sidecar", ROOT / "backend" / "ai-clipper-sidecar.spec", SIDECAR_OUT,
-        BUILD / "sidecar_work", clean=clean,
+        BUILD / "sidecar_work", clean=clean, release=True,
     )
 
 
@@ -241,9 +292,34 @@ def security_errors(release: Path, *, allow_env: bool = False) -> list[str]:
             errors.append(f"sensitive file: {relative}")
         if path.suffix.lower() in FORBIDDEN_SUFFIXES:
             errors.append(f"forbidden artifact: {relative}")
+        if path.suffix.lower() in {".pem", ".key"} and any(token in lower_name for token in {"private", "issuer", "license"}):
+            errors.append(f"private key artifact: {relative}")
         if "__pycache__" in lower_parts or ".pytest_cache" in lower_parts:
             errors.append(f"cache artifact: {relative}")
     return errors
+
+
+def verify_license_contract(flavor: str) -> None:
+    """Fail closed before packaging if the release license boundary regresses."""
+    metadata = load_metadata()
+    if flavor != "release":
+        raise ValueError("only release license contracts may be packaged")
+    if metadata.get("license_enforcement") != "required":
+        raise ValueError("release metadata must require license enforcement")
+    if not isinstance(metadata.get("bundle_env_file"), bool):
+        raise ValueError("release metadata bundle_env_file must be a boolean")
+    key_id = str(metadata.get("license_public_key_id") or "")
+    crypto_source = (ROOT / "backend" / "app" / "core" / "license_crypto.py").read_text(encoding="utf-8")
+    if not key_id or f'"{key_id}"' not in crypto_source:
+        raise ValueError("configured release license public key is missing")
+    for path in (
+        ROOT / "backend" / "tools" / "generate_license.py",
+        ROOT / "backend" / "tools" / "license_generator_gui.py",
+        ROOT / "backend" / "tools" / "build_license_generator.py",
+    ):
+        if path.exists() and "AI-HIGHLIGHT-CLIPPER-DEV-SECRET" in path.read_text(encoding="utf-8", errors="ignore"):
+            raise ValueError(f"legacy HMAC material remains in {path.relative_to(ROOT)}")
+    log("license contract verified: release enforcement is required")
 
 
 def desktop_boundary_errors(release: Path) -> list[str]:
@@ -612,6 +688,7 @@ def clean(scope: str) -> None:
 
 
 def build_all(channel: str, *, clean_build: bool, installer: bool, archive: bool) -> None:
+    verify_license_contract("release")
     build_desktop(clean=clean_build)
     build_sidecar(clean=clean_build)
     build_updater(clean=clean_build)
@@ -631,10 +708,11 @@ def make_parser() -> argparse.ArgumentParser:
         choices=[
             "all", "prepare-envs", "clean", "build-desktop", "build-sidecar",
             "build-updater", "build-update-launcher", "assemble", "verify", "publish", "archive",
-            "update-package", "update-bundle", "installer",
+            "update-package", "update-bundle", "installer", "verify-license-contract",
         ],
     )
     parser.add_argument("--channel", choices=["standard", "offline"], default="offline")
+    parser.add_argument("--flavor", choices=["release"], default="release")
     parser.add_argument("--component", choices=["all", "desktop", "sidecar", "updater", "ffmpeg", "models"], default="all")
     parser.add_argument("--release-dir", type=Path)
     parser.add_argument("--base-manifest", type=Path, help="older release manifest used to list removed files")
@@ -653,7 +731,9 @@ def main(argv: list[str] | None = None) -> int:
         log("--full is deprecated; generating the offline channel and portable archive")
         args.channel = "offline"
         args.archive = True
-    if args.command == "prepare-envs":
+    if args.command == "verify-license-contract":
+        verify_license_contract(args.flavor)
+    elif args.command == "prepare-envs":
         prepare_envs(args.component)
     elif args.command == "clean":
         clean(args.component if args.component in {"desktop", "sidecar", "updater"} else "all")

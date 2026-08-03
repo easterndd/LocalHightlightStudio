@@ -10,13 +10,32 @@ from shared.protocol.schemas import NarrativeRole
 
 
 @dataclass
+class AsrWord:
+    """带时间戳的词/字级 ASR 单元。"""
+    text: str
+    start: float
+    end: float
+    confidence: float = 1.0
+
+
+@dataclass
 class AsrSegment:
-    """语音识别片段。"""
+    """语音识别片段，保留来源和时间定位质量供评分阶段使用。"""
     start: float
     end: float
     text: str
     emotion: str = ""
     event: str = ""
+    confidence: float = 1.0
+    timing_estimated: bool = False
+    is_fallback: bool = False
+    source: str = "sensevoice"
+    words: list[AsrWord] = field(default_factory=list)
+
+    @property
+    def usable_for_highlight(self) -> bool:
+        """模拟文本或无置信度文本不能作为高光语义证据。"""
+        return bool(self.text.strip()) and not self.is_fallback and self.confidence > 0.0
 
 
 @dataclass
@@ -26,6 +45,11 @@ class VisionEvent:
     labels: list[str] = field(default_factory=list)
     confidence: float = 0.0
     clip_score: float = 0.0
+    motion_score: float = 0.0
+    semantic_scores: dict[str, float] = field(default_factory=dict)
+    ocr_text: str = ""
+    ocr_confidence: float = 0.0
+    is_end_card: bool = False
 
 
 @dataclass
@@ -77,6 +101,11 @@ class PipelineRuntime:
     output_dir: str
     duration_sec: float = 0.0
     metadata: Optional[VideoMetadataState] = None
+    analysis_video_path: str = ""
+    analysis_proxy_used: bool = False
+    analysis_proxy_width: int = 0
+    analysis_proxy_height: int = 0
+    analysis_proxy_mode: str = "source"
     scenes: list[Any] = field(default_factory=list)
     asr_segments: list[AsrSegment] = field(default_factory=list)
     vision_events: list[VisionEvent] = field(default_factory=list)
@@ -85,6 +114,8 @@ class PipelineRuntime:
     ranked_highlights: list[HighlightCandidate] = field(default_factory=list)
     rendered_files: list[str] = field(default_factory=list)
     planned_clip_count: int = 0
+    output_shortfall_count: int = 0
+    output_shortfall_reason: str = ""
     clip_results: list[dict[str, Any]] = field(default_factory=list)
     clip_failures: list[dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None

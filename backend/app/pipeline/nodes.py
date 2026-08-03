@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import time
 import uuid
@@ -16,6 +17,13 @@ from typing import TypedDict, Optional
 
 from app.core.logging import get_logger
 from app.media.audio_analysis import detect_audio_peaks
+from app.media.analysis_proxy import (
+    DEFAULT_MAX_DIMENSION,
+    default_analysis_cache_dir,
+    ensure_analysis_proxy,
+)
+from app.media.delivery_renderer import render_portrait_delivery, supports_unified_delivery_mode
+from app.media.gpu_accel import gpu_info, nvenc_requested, video_accel_mode
 from app.media.ffmpeg_utils import (
     ffmpeg_available, ffmpeg_missing_message, probe_video, render_clip,
     render_clip_with_slowmo_freeze, _pick_drama_font, _scale_to_resolution,
@@ -36,10 +44,15 @@ from app.media.narrative_naming import (
     dedupe_output_path,
     sanitize_title,
 )
-from app.media.scene_detect import detect_scenes
+from app.media.scene_detect import SceneSegment, detect_scenes
 from app.pipeline.emitter import PipelineEmitter
 from app.pipeline.logging_util import stage_timer
-from app.pipeline.performance import STAGE_TIMEOUT_SEC, assert_duration_supported, get_sampling_profile
+from app.pipeline.performance import (
+    STAGE_TIMEOUT_SEC,
+    SamplingProfile,
+    assert_duration_supported,
+    get_sampling_profile,
+)
 from app.pipeline.types import HighlightCandidate, PipelineRuntime
 from app.providers.deepseek import rank_highlights_with_deepseek
 from app.providers.sensevoice import transcribe_video
@@ -50,7 +63,7 @@ from app.services.job_repository import is_cancel_requested
 from app.services.highlight_scoring import (
     build_candidates, expand_candidate_pool,
     classify_hook_type, compute_3s_hook_strength, check_suspense_ending,
-    SUSPENSE_END_KEYWORDS,
+    SIGNAL_WEIGHTS, SUSPENSE_END_KEYWORDS,
 )
 from shared.protocol.schemas import NarrativeRole, PipelineStage
 
@@ -124,9 +137,10 @@ async def _ensure_source_tail_manifest(
     if not require_source_tail or not runtime.episode_time_map:
         return manifest
 
-    # ``confirmed_no_tail`` means the detectors saw no reliable boundary.  In
-    # a mode that explicitly requires the original ending, use a conservative
-    # fixed-duration tail instead of allowing the later append stage to fail.
+    # A missing tail asset must not break a mode that requires an original
+    # ending.  Whether the detector found no tail, was inconclusive, or the
+    # first extraction failed, create a conservative fixed-duration tail from
+    # the successfully concatenated source before append time.
     # The fallback is cut from the concat timeline before planning so the body
     # end is moved to the same boundary and the final video cannot duplicate it.
     tail_dir = output_dir / "_source_tail"
@@ -157,14 +171,13 @@ async def _ensure_source_tail_manifest(
                 continue
 
         previous_status = str(record.get("boundary_status") or "missing")
-        if record and previous_status != "confirmed_no_tail":
+        if record and previous_status not in {"confirmed_no_tail", "fallback_fixed_duration"}:
             logger.warning(
-                "source_tail_detected_asset_missing",
+                "source_tail_detected_asset_missing_using_fallback",
                 episode=ep_num,
                 boundary_status=previous_status,
                 asset=existing_asset,
             )
-            continue
 
         ep_duration = max(0.0, float(ep_end) - float(ep_start))
         if ep_duration < 3.0:
@@ -217,7 +230,7 @@ async def _ensure_source_tail_manifest(
                 "global_body_end_seconds": round(global_start, 3),
                 "tail_asset_start_global_seconds": round(global_start, 3),
                 "tail_end_global_seconds": round(global_end, 3),
-                "boundary_status": "conservative_local",
+                "boundary_status": "fallback_fixed_duration",
                 "has_tail_ending": True,
                 "confidence": 0.25,
                 "tail_type": "fixed_duration_source_tail",
@@ -262,6 +275,7 @@ async def _append_source_tail_if_needed(
     status = {
         "tail_mode": mode,
         "source_tail_status": "pending" if needs_source_tail else "not_required",
+        "source_tail_fallback_used": False,
         "external_ending_status": "pending" if needs_external else "not_required",
     }
     if mode == BODY_ONLY_TO_SOURCE_END:
@@ -311,6 +325,9 @@ async def _append_source_tail_if_needed(
     logger.info("source_tail_appended", episode=episode_number, out=output_path.name, mode=mode)
     if needs_source_tail:
         status["source_tail_status"] = "applied"
+        status["source_tail_fallback_used"] = (
+            str(tail.get("boundary_status") or "") == "fallback_fixed_duration"
+        )
     if needs_external:
         status["external_ending_status"] = "applied"
     return status
@@ -451,13 +468,60 @@ async def scene_detect_node(state: GraphState) -> GraphState:
     emitter = state["emitter"]
 
     async def _work():
+        source_path = Path(runtime.video_path)
+        analysis_path = source_path
+        runtime.analysis_video_path = str(source_path)
+        config = await get_app_config()
+        try:
+            max_dimension = max(
+                320,
+                int(os.getenv("LHS_ANALYSIS_PROXY_MAX_DIMENSION", str(DEFAULT_MAX_DIMENSION))),
+            )
+            use_gpu = nvenc_requested(use_gpu=bool(getattr(config, "use_gpu", True)))
+            logger.info(
+                "video_accel_policy_selected",
+                stage="analysis_proxy",
+                policy=video_accel_mode(),
+                use_gpu=use_gpu,
+                gpu=gpu_info(),
+            )
+            proxy = await ensure_analysis_proxy(
+                source_path,
+                default_analysis_cache_dir(source_path, Path(runtime.output_dir)),
+                max_dimension=max_dimension,
+                use_gpu=use_gpu,
+            )
+            analysis_path = proxy.path
+            runtime.analysis_video_path = str(proxy.path)
+            runtime.analysis_proxy_used = proxy.used_proxy
+            runtime.analysis_proxy_width = proxy.width
+            runtime.analysis_proxy_height = proxy.height
+            runtime.analysis_proxy_mode = f"{proxy.decode_mode}+{proxy.encoder}"
+        except Exception as exc:
+            logger.warning("analysis_proxy_fallback_source", error=str(exc)[:600])
+            runtime.analysis_video_path = str(source_path)
+            runtime.analysis_proxy_used = False
+            runtime.analysis_proxy_mode = "source_fallback"
+
         runtime.scenes = await asyncio.to_thread(
             detect_scenes,
-            Path(runtime.video_path),
+            analysis_path,
             runtime.duration_sec,
+            enable_transnet=bool(getattr(config, "enable_transnet", False)),
         )
-        logger.info("scene_detect_done", scenes=len(runtime.scenes),
-                    duration=round(runtime.duration_sec, 2))
+        logger.info(
+            "scene_detect_done",
+            scenes=len(runtime.scenes),
+            duration=round(runtime.duration_sec, 2),
+            analysis_video=str(analysis_path),
+            proxy_used=runtime.analysis_proxy_used,
+            proxy_resolution=(
+                f"{runtime.analysis_proxy_width}x{runtime.analysis_proxy_height}"
+                if runtime.analysis_proxy_used
+                else "source"
+            ),
+            proxy_mode=runtime.analysis_proxy_mode,
+        )
 
     await _run_stage(emitter, PipelineStage.SCENE_DETECT, 20, _work)
     return state
@@ -470,6 +534,7 @@ async def parallel_extract_node(state: GraphState) -> GraphState:
     await _check_cancelled(runtime)
     config = await get_app_config()
     profile = get_sampling_profile(runtime.duration_sec)
+    analysis_video_path = Path(runtime.analysis_video_path or runtime.video_path)
     logger.info("parallel_extract_start",
                 duration=round(runtime.duration_sec, 2),
                 scenes=len(runtime.scenes),
@@ -482,7 +547,7 @@ async def parallel_extract_node(state: GraphState) -> GraphState:
         await emitter.stage_start(PipelineStage.ASR)
         asr_enabled = config.enable_sensevoice and profile.enable_sensevoice
         with stage_timer("asr", enabled=asr_enabled):
-            # 重试3次，全部失败则降级到模拟片段，不中断流水线
+            # 重试3次，全部失败则保留空 ASR，不能让伪对白污染高光评分。
             last_err = None
             for attempt in range(3):
                 try:
@@ -502,10 +567,9 @@ async def parallel_extract_node(state: GraphState) -> GraphState:
                     last_err = exc
                     logger.warning("asr_error_retry", attempt=attempt+1, error=str(exc)[:150])
             else:
-                # 3次全部失败，降级到模拟片段
+                # 3次全部失败：音频和视觉信号仍可完成流水线。
                 logger.error("asr_fallback_after_retries", error=str(last_err)[:150] if last_err else "unknown")
-                from app.providers.sensevoice import _fallback_segments
-                runtime.asr_segments = _fallback_segments(runtime.duration_sec)
+                runtime.asr_segments = []
         logger.info("asr_result", segments=len(runtime.asr_segments))
         await emitter.stage_complete(PipelineStage.ASR, 35)
 
@@ -522,11 +586,12 @@ async def parallel_extract_node(state: GraphState) -> GraphState:
                     events, _embeddings = await asyncio.wait_for(
                         asyncio.to_thread(
                             analyze_scenes,
-                            Path(runtime.video_path),
+                            analysis_video_path,
                             runtime.scenes,
                             profile,
                             config.enable_yolo,
                             config.enable_clip,
+                            bool(getattr(config, "enable_ocr", False)),
                         ),
                         timeout=900,
                     )
@@ -616,9 +681,66 @@ async def score_node(state: GraphState) -> GraphState:
     runtime = state["runtime"]
     emitter = state["emitter"]
     await _check_cancelled(runtime)
+    config = await get_app_config()
 
     async def _work():
         runtime.candidates.sort(key=lambda item: item.score, reverse=True)
+        if runtime.analysis_proxy_used and runtime.candidates:
+            source_profile = get_sampling_profile(runtime.duration_sec)
+            enable_yolo = bool(source_profile.enable_yolo and config.enable_yolo)
+            enable_clip = bool(source_profile.enable_clip and config.enable_clip)
+            if enable_yolo or enable_clip:
+                output_count = max(
+                    1,
+                    int(getattr(config, "clip_count_a", 5) or 0)
+                    + int(getattr(config, "clip_count_b", 15) or 0)
+                    + int(getattr(config, "clip_count_c", 10) or 0),
+                )
+                refine_limit = max(1, int(os.getenv("LHS_PROXY_REFINE_MAX", "12")))
+                refine_count = min(len(runtime.candidates), output_count * 2, refine_limit)
+                selected = runtime.candidates[:refine_count]
+                refine_scenes: list[SceneSegment] = []
+                for index, candidate in enumerate(selected):
+                    latest = max(candidate.start, candidate.end - 0.1)
+                    timestamp = min(candidate.start + 1.5, latest)
+                    refine_scenes.append(
+                        SceneSegment(index, timestamp, min(timestamp + 0.1, runtime.duration_sec))
+                    )
+                refine_profile = SamplingProfile(
+                    frames_per_scene=1,
+                    scene_window_sec=1.0,
+                    min_scene_sec=0.1,
+                    enable_yolo=enable_yolo,
+                    enable_clip=enable_clip,
+                    enable_sensevoice=False,
+                    asr_chunk_sec=source_profile.asr_chunk_sec,
+                )
+                try:
+                    refined_events, _ = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            analyze_scenes,
+                            Path(runtime.video_path),
+                            refine_scenes,
+                            refine_profile,
+                            enable_yolo,
+                            enable_clip,
+                        ),
+                        timeout=90,
+                    )
+                    _apply_original_frame_refinement(selected, refined_events)
+                    runtime.candidates.sort(key=lambda item: item.score, reverse=True)
+                    logger.info(
+                        "proxy_candidate_refinement_done",
+                        requested=refine_count,
+                        events=len(refined_events),
+                        source=str(runtime.video_path),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "proxy_candidate_refinement_skipped",
+                        requested=refine_count,
+                        error=str(exc)[:600],
+                    )
         for candidate in runtime.candidates:
             if not candidate.hook_type:
                 candidate.hook_type = classify_hook_type(candidate, runtime.asr_segments)
@@ -641,6 +763,43 @@ async def score_node(state: GraphState) -> GraphState:
             candidate.start,
         )
     return state
+
+
+def _apply_original_frame_refinement(
+    candidates: list[HighlightCandidate],
+    events: list,
+) -> None:
+    """Blend a small original-frame sample into proxy-derived visual scores."""
+    if not candidates or not events:
+        return
+    unmatched = list(events)
+    for candidate in candidates:
+        if not unmatched:
+            break
+        expected_timestamp = min(
+            candidate.start + 1.5,
+            max(candidate.start, candidate.end - 0.1),
+        )
+        event = min(unmatched, key=lambda item: abs(float(item.timestamp) - expected_timestamp))
+        unmatched.remove(event)
+        old_object = float(candidate.signals.get("object_event_score", 0.0))
+        old_clip = float(candidate.signals.get("clip_semantic_score", 0.0))
+        candidate.signals["object_event_score"] = round(
+            old_object * 0.5 + float(event.confidence or 0.0) * 0.5,
+            6,
+        )
+        candidate.signals["clip_semantic_score"] = round(
+            old_clip * 0.5 + float(event.clip_score or 0.0) * 0.5,
+            6,
+        )
+        candidate.score = round(
+            sum(
+                float(candidate.signals.get(key, 0.0)) * weight
+                for key, weight in SIGNAL_WEIGHTS.items()
+            )
+            * 100.0,
+            2,
+        )
 
 
 async def llm_rank_node(state: GraphState) -> GraphState:
@@ -982,7 +1141,7 @@ def _select_diverse_clips(
         for i, cand in enumerate(candidates):
             text = " ".join(
                 seg.text for seg in asr_segments
-                if not (seg.end <= cand.start or seg.start >= cand.end)
+                if seg.usable_for_highlight and not (seg.end <= cand.start or seg.start >= cand.end)
             ).lower()
             cand_texts[i] = text
 
@@ -1242,7 +1401,7 @@ def _pick_first_episode_diverse(
         for src_idx, cand in candidates_with_idx:
             text = " ".join(
                 seg.text for seg in asr_segments
-                if not (seg.end <= cand.start or seg.start >= cand.end)
+                if seg.usable_for_highlight and not (seg.end <= cand.start or seg.start >= cand.end)
             ).lower()
             text_map[src_idx] = text
 
@@ -1327,6 +1486,30 @@ def _distribute_indices_across_buckets(
                 chosen.append(by_bucket[bk][cursor[bk]])
                 cursor[bk] += 1
     return chosen
+
+
+def _build_output_shortfall_reason(
+    requested: int,
+    rendered: int,
+    attempted: int,
+    attempt_failures: list[dict],
+) -> str:
+    """Build a user-facing explanation when the exact count cannot be filled."""
+    missing = max(0, int(requested) - int(rendered))
+    if missing <= 0:
+        return ""
+
+    reasons: list[str] = []
+    if attempted < requested:
+        reasons.append(f"可用及可衍生候选不足（共得到 {attempted} 个可尝试候选）")
+    if attempt_failures:
+        reasons.append(f"有 {len(attempt_failures)} 次候选渲染或后处理失败")
+        last_error = str(attempt_failures[-1].get("error") or "").strip()
+        if last_error:
+            reasons.append(f"最后一次失败原因：{last_error[:240]}")
+    if not reasons:
+        reasons.append("备用候选和重试次数已用完，仍没有足够的可用片段")
+    return "；".join(reasons)
 
 
 async def clip_render_node(state: GraphState) -> GraphState:
@@ -1566,6 +1749,8 @@ async def clip_render_node(state: GraphState) -> GraphState:
                     min(actual_start, max(episode_start, body_end_limit - 0.5)),
                 )
                 ending_duration_sec = 0.0
+                tail_item = None
+                selected_ending = None
                 if highlight_mode in {KEEP_SOURCE_TAIL_APPEND_ENDING, KEEP_SOURCE_TAIL_ONLY}:
                     available_episode_numbers = _get_episode_numbers(
                         actual_start, body_end_limit, runtime.episode_time_map
@@ -1678,9 +1863,63 @@ async def clip_render_node(state: GraphState) -> GraphState:
                     external_ending_path = None
                 else:
                     outro_path = external_ending_path
-                # 单片段渲染重试3次，全部失败则跳过该片段
+                optimized_ending_paths: list[Path] = []
+                if highlight_mode in {KEEP_SOURCE_TAIL_APPEND_ENDING, KEEP_SOURCE_TAIL_ONLY}:
+                    tail_asset = str((tail_item or {}).get("tail_asset_path") or "")
+                    if tail_asset:
+                        optimized_ending_paths.append(Path(tail_asset))
+                if highlight_mode in {KEEP_SOURCE_TAIL_APPEND_ENDING, TRIM_SOURCE_TAIL_APPEND_ENDING}:
+                    if external_ending_path:
+                        optimized_ending_paths.append(Path(external_ending_path))
+
+                required_ending_count = (
+                    2 if highlight_mode == KEEP_SOURCE_TAIL_APPEND_ENDING
+                    else 1 if highlight_mode in {
+                        TRIM_SOURCE_TAIL_APPEND_ENDING,
+                        KEEP_SOURCE_TAIL_ONLY,
+                    }
+                    else 0
+                )
+                use_single_pass = (
+                    supports_unified_delivery_mode(highlight_mode)
+                    and not _convert_to_portrait
+                    and bool(getattr(config, "watermark_enabled", False))
+                    and not overlay_name
+                    and not text_overlays
+                    and not image_stickers
+                    and intro_path is None
+                    and _configured_output_resolution(config) is None
+                    and len(optimized_ending_paths) == required_ending_count
+                )
+
                 _rendered_ok = False
-                for _retry in range(3):
+                single_pass_result = None
+                if use_single_pass:
+                    try:
+                        single_pass_result = await render_portrait_delivery(
+                            video_path,
+                            output_path,
+                            actual_start, actual_end,
+                            ending_paths=optimized_ending_paths,
+                            title=runtime.drama_name or "",
+                            template_path=getattr(config, "watermark_template_path", "") or None,
+                            template_id=getattr(config, "watermark_template_id", "") or None,
+                            drama_name=runtime.drama_name or "",
+                            final_video_bitrate_kbps=runtime.final_video_bitrate_kbps,
+                            use_gpu=bool(getattr(config, "use_gpu", True)),
+                            delivery_mode=highlight_mode,
+                        )
+                        _rendered_ok = True
+                    except Exception as _rerr:
+                        logger.warning(
+                            "delivery_single_pass_fallback_legacy",
+                            rank=item.rank,
+                            idx=slot_idx,
+                            attempt_idx=attempt_idx,
+                            error=str(_rerr)[:600],
+                        )
+
+                if not _rendered_ok:
                     try:
                         await render_clip_with_slowmo_freeze(
                             video_path, output_path,
@@ -1696,11 +1935,16 @@ async def clip_render_node(state: GraphState) -> GraphState:
                             blur_strength=int(getattr(config, "blur_strength", 10) or 10),
                         )
                         _rendered_ok = True
-                        break
                     except Exception as _rerr:
-                        logger.warning("render_clip_retry", rank=item.rank, idx=slot_idx, attempt_idx=attempt_idx, retry=_retry+1, error=str(_rerr)[:150])
+                        logger.warning(
+                            "render_clip_failed",
+                            rank=item.rank,
+                            idx=slot_idx,
+                            attempt_idx=attempt_idx,
+                            error=str(_rerr)[:600],
+                        )
                 if not _rendered_ok:
-                    logger.error("render_clip_skipped", rank=item.rank, idx=slot_idx, attempt_idx=attempt_idx, error="3 retries failed")
+                    logger.error("render_clip_skipped", rank=item.rank, idx=slot_idx, attempt_idx=attempt_idx, error="accelerated and legacy render failed")
                     if output_path:
                         output_path.unlink(missing_ok=True)
                     attempt_failures.append({
@@ -1708,22 +1952,60 @@ async def clip_render_node(state: GraphState) -> GraphState:
                         "attempt_index": attempt_idx,
                         "rank": item.rank,
                         "error_code": "body_render_failed",
-                        "error": "3 retries failed",
+                        "error": "accelerated and legacy render failed",
                         "start_sec": actual_start,
                         "end_sec": actual_end,
                     })
                     continue  # 跳过该片段，继续下一个
-                postprocess_result = await _postprocess_rendered_clip(
-                    config,
-                    runtime,
-                    output_path,
-                    runtime.drama_name or "",
-                    actual_start,
-                    actual_end,
-                    episode_numbers,
-                    source_tail_manifest,
-                    external_ending_path,
-                )
+                if single_pass_result is not None:
+                    bitrate_result = await asyncio.to_thread(
+                        validate_target_video_bitrate,
+                        output_path,
+                        runtime.final_video_bitrate_kbps,
+                    )
+                    if bitrate_result["status"] != "within_target":
+                        raise RuntimeError(
+                            "最终视频码率不符合用户设置: "
+                            f"target={bitrate_result['target_kbps']}kbps "
+                            f"actual={bitrate_result['actual_video_kbps']}kbps "
+                            f"allowed={bitrate_result['lower_kbps']}-"
+                            f"{bitrate_result['upper_kbps']}kbps"
+                        )
+                    postprocess_result = {
+                        "status": "validated",
+                        "tail_mode": highlight_mode,
+                        "source_tail_status": (
+                            "applied"
+                            if highlight_mode in {KEEP_SOURCE_TAIL_APPEND_ENDING, KEEP_SOURCE_TAIL_ONLY}
+                            else "not_required"
+                        ),
+                        "external_ending_status": (
+                            "applied"
+                            if highlight_mode in {KEEP_SOURCE_TAIL_APPEND_ENDING, TRIM_SOURCE_TAIL_APPEND_ENDING}
+                            else "not_required"
+                        ),
+                        "resolution_status": "source",
+                        "watermark_status": "applied",
+                        "watermark_mode": single_pass_result.watermark_mode,
+                        "delivery_mode": highlight_mode,
+                        "render_mode": single_pass_result.mode,
+                        "render_pass_count": single_pass_result.render_pass_count,
+                        "encoder": single_pass_result.encoder,
+                        "decode_mode": single_pass_result.decode_mode,
+                        "bitrate": bitrate_result,
+                    }
+                else:
+                    postprocess_result = await _postprocess_rendered_clip(
+                        config,
+                        runtime,
+                        output_path,
+                        runtime.drama_name or "",
+                        actual_start,
+                        actual_end,
+                        episode_numbers,
+                        source_tail_manifest,
+                        external_ending_path,
+                    )
                 actual_output_duration = (await probe_video(output_path)).duration_sec
                 postprocess_result.update({
                     "planned_body_duration_sec": round(actual_end - actual_start, 3),
@@ -1788,24 +2070,30 @@ async def clip_render_node(state: GraphState) -> GraphState:
                 })
 
         missing_count = max(0, max_clips - len(rendered_files))
-        last_attempt_error = (
-            str(attempt_failures[-1].get("error") or "未知渲染错误")
-            if attempt_failures
-            else "可用候选素材不足"
+        attempts_used = min(
+            len(ranked_to_render),
+            len(rendered_files) + len(attempt_failures),
         )
-        clip_failures = [
-            {
-                "index": len(rendered_files) + offset,
-                "rank": 0,
-                "error_code": "exact_output_count_not_met",
-                "error": (
-                    f"要求准确输出 {max_clips} 个，实际成功 {len(rendered_files)} 个；"
-                    f"已尝试 {len(ranked_to_render)} 个候选。最后错误：{last_attempt_error}。"
-                    "请根据运行日志修复片尾、编码、水印或素材问题后重新运行"
+        shortfall_reason = _build_output_shortfall_reason(
+            max_clips,
+            len(rendered_files),
+            attempts_used,
+            attempt_failures,
+        )
+        output_warnings = []
+        if missing_count:
+            output_warnings.append({
+                "warning_code": "output_count_shortfall",
+                "drama_name": runtime.drama_name or runtime.video_stem,
+                "message": (
+                    f"设置准确输出 {max_clips} 个，实际产出 {len(rendered_files)} 个，"
+                    f"少 {missing_count} 个。原因：{shortfall_reason}"
                 ),
-            }
-            for offset in range(missing_count)
-        ]
+                "requested_clip_count": max_clips,
+                "rendered_clip_count": len(rendered_files),
+                "shortfall_count": missing_count,
+                "reason": shortfall_reason,
+            })
 
         # 写入 manifest.json
         manifest = {
@@ -1818,7 +2106,10 @@ async def clip_render_node(state: GraphState) -> GraphState:
             "requested_clip_count": max_clips,
             "planned_clip_count": max_clips,
             "rendered_clip_count": len(rendered_files),
-            "failed_clip_count": missing_count,
+            "failed_clip_count": 0,
+            "output_count_satisfied": missing_count == 0,
+            "output_shortfall_count": missing_count,
+            "output_shortfall_reason": shortfall_reason,
             "attempt_failed_count": len(attempt_failures),
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "clips": [
@@ -1839,6 +2130,7 @@ async def clip_render_node(state: GraphState) -> GraphState:
             "assets": all_clip_assets,
             "clip_results": clip_results,
             "clip_failures": clip_failures,
+            "output_warnings": output_warnings,
             "attempt_failures": attempt_failures,
         }
         (output_dir / "manifest.json").write_text(
@@ -1854,12 +2146,14 @@ async def clip_render_node(state: GraphState) -> GraphState:
         runtime.clip_assets = all_clip_assets
         runtime.clip_results = clip_results
         runtime.clip_failures = clip_failures
+        runtime.output_shortfall_count = missing_count
+        runtime.output_shortfall_reason = shortfall_reason
         logger.info(
             "clip_render_summary",
             requested=max_clips,
             rendered=len(rendered_files),
             missing=missing_count,
-            attempts=min(len(ranked_to_render), len(rendered_files) + len(attempt_failures)),
+            attempts=attempts_used,
         )
 
     await _run_stage(emitter, PipelineStage.CLIP_RENDER, 100, _work)

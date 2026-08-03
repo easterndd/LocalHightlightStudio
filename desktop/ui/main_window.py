@@ -25,6 +25,7 @@ from ui.widgets.log_viewer import LogViewer
 from ui.widgets.config_panel import ConfigPanel
 from ui.dialogs.watermark_template_dialog import WatermarkTemplateDialog
 from ui.dialogs.activation_dialog import ActivationDialog
+from core.license_client import LicenseClient
 from ui.dialogs.model_manager_dialog import ModelManagerDialog
 
 from core.config_manager import ConfigManager, PipelineConfig, get_default_config
@@ -47,7 +48,7 @@ from ui.design_system import Spacing, FontSize, ControlSize
 class MainWindow(QMainWindow):
     """主窗口"""
 
-    def __init__(self, config_path: str = "config.json"):
+    def __init__(self, config_path: str = "config.json", backend_controller: LocalBackendController | None = None):
         super().__init__()
         self.config_manager = ConfigManager(config_path)
         
@@ -68,7 +69,7 @@ class MainWindow(QMainWindow):
         self._resume_requested_after_thread_exit = False
         self.current_drama_index = 0
         self.drama_folders_to_process = []
-        self._api_backend_controller = None
+        self._api_backend_controller = backend_controller
         self._last_output_root = ""
         self._environment_check_result = None
         self._environment_check_thread = None
@@ -224,7 +225,7 @@ class MainWindow(QMainWindow):
 
         api_btn = QPushButton("配置 API Key")
         api_btn.setObjectName("titleActionButton")
-        api_btn.setText("软件激活")
+        api_btn.setText("许可证")
         api_btn.setIcon(self._make_header_icon("key"))
         api_btn.setIconSize(QSize(14, 14))
         api_btn.setFixedHeight(24)
@@ -587,7 +588,10 @@ class MainWindow(QMainWindow):
             'duration_max': config.duration_max,
             'duration_min': config.duration_min,
             'output_number': config.output_number,
+            # Keep the legacy field for old sidecars, but send an explicit
+            # backend contract so an update cannot silently disable NVENC.
             'encode_mode': 0,
+            'use_gpu': bool(getattr(config, 'use_gpu', True)),
             'watermark_enabled': getattr(config, 'watermark_enabled', True),
             'watermark_template_id': getattr(config, 'watermark_template_id', ''),
             'watermark_template_path': getattr(config, 'watermark_template_path', ''),
@@ -857,6 +861,7 @@ class MainWindow(QMainWindow):
         self.drama_folders_to_process = selected_folders
         self.current_drama_index = 0
         self._batch_failed_count = 0
+        self._batch_output_warnings = []
         if self._api_backend_controller is not None:
             self._api_backend_controller.stop()
         self._api_backend_controller = LocalBackendController()
@@ -1001,6 +1006,7 @@ class MainWindow(QMainWindow):
         self.drama_folders_to_process = folders_to_resume
         self.resume_from_checkpoint = True
         self._batch_failed_count = 0
+        self._batch_output_warnings = []
         if self.current_drama_index >= len(self.drama_folders_to_process):
             self.current_drama_index = 0
 
@@ -1144,12 +1150,35 @@ class MainWindow(QMainWindow):
 
         self._refresh_optional_panels()
 
-        reply = QMessageBox.information(
-            self,
-            "处理完成",
-            f"已完成 {total} 个剧文件夹的处理！\n\n是否打开输出目录？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
+        output_warnings = getattr(self, "_batch_output_warnings", [])
+        if output_warnings:
+            warning_lines = []
+            for item in output_warnings[:10]:
+                warning_lines.append(
+                    f"• {item.get('video_stem') or '当前剧'}：设置 {item.get('planned', 0)} 个，"
+                    f"实际 {item.get('rendered', 0)} 个，少 {item.get('shortfall', 0)} 个。"
+                    f"{item.get('reason') or ''}"
+                )
+            if len(output_warnings) > 10:
+                warning_lines.append(f"• 另有 {len(output_warnings) - 10} 个产出不足提示，请查看运行日志。")
+            message = (
+                f"已完成 {total} 个剧文件夹的处理，但部分剧未达到设置的准确输出数量。\n\n"
+                + "\n".join(warning_lines)
+                + "\n\n已有视频均已正常保留。是否打开输出目录？"
+            )
+            reply = QMessageBox.warning(
+                self,
+                "处理完成（产出数量不足）",
+                message,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+        else:
+            reply = QMessageBox.information(
+                self,
+                "处理完成",
+                f"已完成 {total} 个剧文件夹的处理！\n\n是否打开输出目录？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
         if reply == QMessageBox.StandardButton.Yes:
             self.on_open_output()
 
@@ -1242,6 +1271,22 @@ class MainWindow(QMainWindow):
         output_root = payload.get("output_root") or ""
         if output_root:
             self._last_output_root = output_root
+        shortfall = int(payload.get("shortfall") or 0)
+        if shortfall:
+            warnings = payload.get("output_warnings") or []
+            first_warning = warnings[0] if warnings else {}
+            entry = {
+                "job_id": payload.get("job_id") or "",
+                "video_stem": first_warning.get("drama_name") or "当前剧",
+                "planned": int(payload.get("planned") or 0),
+                "rendered": int(payload.get("rendered") or 0),
+                "shortfall": shortfall,
+                "reason": first_warning.get("reason") or first_warning.get("message") or "",
+            }
+            batch_warnings = getattr(self, "_batch_output_warnings", [])
+            if not any(item.get("job_id") == entry["job_id"] for item in batch_warnings):
+                batch_warnings.append(entry)
+            self._batch_output_warnings = batch_warnings
         self._append_result_details_to_log(payload)
 
     def _append_result_details_to_log(self, payload: dict):
@@ -1258,8 +1303,9 @@ class MainWindow(QMainWindow):
         planned = int(payload.get("planned") or 0)
         rendered = int(payload.get("rendered") or 0)
         failed = int(payload.get("failed") or 0)
+        shortfall = int(payload.get("shortfall") or max(planned - rendered, 0))
         clips = payload.get("clips") or []
-        clip_total = len(clips) or rendered or planned or 0
+        clip_total = len(clips) or rendered or 0
         watermark = int(payload.get("watermark_applied") or 0)
         source_tail = int(payload.get("source_tail_applied") or 0)
         external_tail = int(payload.get("external_ending_applied") or 0)
@@ -1267,8 +1313,8 @@ class MainWindow(QMainWindow):
 
         log("INFO", "-" * 60)
         log(
-            "SUCCESS" if failed == 0 and status in {"done", ""} else "WARN",
-            f"任务结果：{status_text}，要求 {planned} 个，完成 {rendered or clip_total} 个，缺少 {failed} 个",
+            "SUCCESS" if failed == 0 and shortfall == 0 and status in {"done", ""} else "WARN",
+            f"任务结果：{status_text}，设置 {planned} 个，实际产出 {rendered or clip_total} 个，缺少 {shortfall} 个，失败 {failed} 个",
         )
         log(
             "INFO",
@@ -1280,6 +1326,11 @@ class MainWindow(QMainWindow):
         summary_path = payload.get("summary_path") or ""
         if summary_path:
             log("INFO", f"结果清单：{normalize_path(summary_path)}")
+
+        for warning in payload.get("output_warnings") or []:
+            message = warning.get("message") or warning.get("reason") or ""
+            if message:
+                log("WARN", f"产出数量提示：{message}")
 
         failures = payload.get("clip_failures") or []
         if failures:
@@ -1523,6 +1574,7 @@ Python: {info['python_version'].split()[0]}
 平台: {info['platform']}
 
 FFmpeg: {'已安装' if results['ffmpeg'] else '未安装'}
+路径: {results.get('ffmpeg_path') or 'N/A'}
 NVENC: {'支持' if results['nvenc'] else '不支持'}
 CUDA: {'可用' if results['cuda'] else '不可用'}
 
@@ -1561,29 +1613,13 @@ GPU: {info.get('gpu_name', 'N/A')}
             QApplication.instance().setStyleSheet(original_style)
 
     def on_open_activation_dialog(self):
-        """Fetch the machine code and activate with an issuer-provided code."""
+        """Open current license status and replacement flow."""
         try:
             backend = self._api_backend_controller or LocalBackendController()
             self._api_backend_controller = backend
             base_url = backend.ensure_running()
-            response = requests.get(f"{base_url}/api/license/machine-id", timeout=10)
-            response.raise_for_status()
-            machine_id = response.json().get("machine_id", "")
-            dialog = ActivationDialog(self, machine_id)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
-                return
-            activate = requests.post(
-                f"{base_url}/api/license/activate",
-                json={"machine_id": machine_id, "activation_code": dialog.activation_code},
-                timeout=15,
-            )
-            if activate.status_code >= 400:
-                try:
-                    detail = activate.json().get("detail", "激活码无效")
-                except ValueError:
-                    detail = "激活码无效"
-                raise RuntimeError(detail)
-            QMessageBox.information(self, "激活成功", "软件已激活，可以开始处理任务。")
+            dialog = ActivationDialog(self, LicenseClient(base_url))
+            dialog.exec()
         except Exception as exc:
             QMessageBox.critical(self, "激活失败", str(exc))
 

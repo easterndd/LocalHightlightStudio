@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 
-from app.pipeline.nodes import _derive_start_variants
+from app.pipeline.nodes import _build_output_shortfall_reason, _derive_start_variants
 from app.pipeline.types import HighlightCandidate
 from app.providers.deepseek import _pad_ranked_clips
-from app.services.pipeline_service import _collect_output_documents, _exact_output_count_met
+from app.services.pipeline_service import _collect_output_documents, _summarize_output_documents
 
 
 def _candidate(start: float, rank: int) -> HighlightCandidate:
@@ -47,11 +47,17 @@ def test_deepseek_seed_padding_obeys_requested_count():
     assert len(ranked) == 3
 
 
-def test_exact_output_contract_rejects_reduced_plan_and_overproduction():
-    assert _exact_output_count_met(30, 30) is True
-    assert _exact_output_count_met(30, 12) is False
-    assert _exact_output_count_met(30, 31) is False
-    assert _exact_output_count_met(0, 0) is False
+def test_output_shortfall_reason_explains_candidate_and_render_failures():
+    reason = _build_output_shortfall_reason(
+        requested=30,
+        rendered=12,
+        attempted=18,
+        attempt_failures=[{"error": "watermark validation failed"}],
+    )
+
+    assert "可用及可衍生候选不足" in reason
+    assert "1 次候选渲染或后处理失败" in reason
+    assert "watermark validation failed" in reason
 
 
 def test_output_summary_is_scoped_to_current_job_directories(tmp_path):
@@ -73,3 +79,29 @@ def test_output_summary_is_scoped_to_current_job_directories(tmp_path):
     assert len(outputs) == 1
     assert outputs[0]["output_dir"] == str(current)
     assert outputs[0]["planned_clip_count"] == 30
+
+
+def test_output_summary_treats_count_shortfall_as_warning_not_failure(tmp_path):
+    current = tmp_path / "Drama_current"
+    current.mkdir()
+    (current / "manifest.json").write_text(
+        json.dumps(
+            {
+                "planned_clip_count": 30,
+                "rendered_clip_count": 12,
+                "failed_clip_count": 0,
+                "output_shortfall_count": 18,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    outputs = _collect_output_documents(tmp_path, output_dirs=[current])
+    metrics = _summarize_output_documents(outputs)
+
+    assert metrics == {
+        "planned_clips": 30,
+        "rendered_clips": 12,
+        "failed_clips": 0,
+        "shortfall_clips": 18,
+    }

@@ -24,6 +24,20 @@ _clip_preprocess = None
 _clip_tokenizer = None
 
 
+# A single pair of near-synonymous prompts cannot measure dramatic value.  These
+# labels are intentionally competing hypotheses so their relative scores remain
+# useful as a lightweight, all-local first-pass signal.
+HIGHLIGHT_PROMPTS = {
+    "conflict": "a dramatic argument or confrontation between people",
+    "action": "an action scene, chase, fight or urgent movement",
+    "emotion": "a close-up of strong emotion, crying or shock",
+    "twist": "a dramatic reveal, surprise or important discovery",
+    "dialogue": "a calm ordinary dialogue scene",
+    "end_card": "an ending card, credits, advertisement or text screen",
+}
+HIGHLIGHT_POSITIVE_LABELS = ("conflict", "action", "emotion", "twist")
+
+
 def _load_yolo():
     """加载 YOLOv8 模型（惰性）。"""
     global _yolo_model
@@ -114,6 +128,7 @@ def analyze_scenes(
     profile: SamplingProfile,
     enable_yolo: bool,
     enable_clip: bool,
+    enable_ocr: bool = False,
     text_prompts: list[str] | None = None,
 ) -> tuple[list[VisionEvent], list[list[float]]]:
     """
@@ -146,10 +161,18 @@ def analyze_scenes(
                 yolo_load_elapsed=round(t_yolo_load, 2),
                 clip_load_elapsed=round(t_clip_load, 2))
 
-    # 准备 CLIP 文本提示
+    # 准备 CLIP 文本提示。默认使用竞争类别，避免两个近义提示词的 softmax
+    # 伪装成“精彩度”分数；片尾检测仍可传入它自己的二分类提示。
     prompt = None
+    prompt_labels: list[str] = []
+    use_default_highlight_prompts = text_prompts is None
     if clip_tokenizer is not None:
-        prompt = clip_tokenizer(text_prompts or ["精彩瞬间", "highlight moment"])
+        if use_default_highlight_prompts:
+            prompt_labels = list(HIGHLIGHT_PROMPTS)
+            prompt = clip_tokenizer([HIGHLIGHT_PROMPTS[label] for label in prompt_labels])
+        else:
+            prompt_labels = [f"prompt_{index}" for index, _ in enumerate(text_prompts)]
+            prompt = clip_tokenizer(text_prompts)
 
     total_frames = len(scenes) * max(profile.frames_per_scene, 1)
     logger.info("vision_plan", scenes=len(scenes),
@@ -164,13 +187,14 @@ def analyze_scenes(
     scenes_done = 0
     next_log_at = max(1, total_frames // 20)  # 约 5% 进度打一次
 
+    previous_gray = None
     for scene in scenes:
         sample_points = np.linspace(
             scene.start,
             max(scene.end - 0.1, scene.start),
             num=max(profile.frames_per_scene, 1),
         )
-        for ts in sample_points:
+        for sample_index, ts in enumerate(sample_points):
             t0 = time.perf_counter()
             capture.set(cv2.CAP_PROP_POS_FRAMES, int(ts * fps))
             ok, frame = capture.read()
@@ -181,6 +205,9 @@ def analyze_scenes(
 
             labels = []
             confidence = 0.0
+            ocr_text = ""
+            ocr_confidence = 0.0
+            ocr_end_card = False
 
             # YOLO 检测
             if yolo is not None:
@@ -198,9 +225,22 @@ def analyze_scenes(
                     logger.warning("vision_yolo_frame_error", ts=round(ts, 2), error=str(exc))
                 t_yolo_total += time.perf_counter() - t0
 
-            # 运动模糊评分（作为基础视觉分数）
-            clip_score = _frame_motion_score(frame)
+            # OCR 每个场景仅抽第一帧，避免把字幕增强变成全片的重型逐帧任务。
+            if enable_ocr and sample_index == 0:
+                from app.providers.ocr import extract_ocr_signal
+
+                ocr_signal = extract_ocr_signal(frame, enabled=True)
+                ocr_text = ocr_signal.text
+                ocr_confidence = ocr_signal.confidence
+                ocr_end_card = ocr_signal.is_end_card
+
+            # 连续采样帧差作为实际运动信号；首帧自然为 0。
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            motion_score = _frame_motion_score(gray, previous_gray)
+            previous_gray = gray
+            clip_score = 0.0
             embedding = []
+            semantic_scores: dict[str, float] = {}
 
             # CLIP 语义评分
             if clip_model is not None and clip_preprocess is not None and prompt is not None:
@@ -217,8 +257,21 @@ def analyze_scenes(
                         text_features = clip_model.encode_text(prompt.to(device))
                         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
                         text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-                        similarity = (100.0 * image_features @ text_features.T).softmax(dim=-1)
-                        clip_score = float(similarity[0][0].cpu().item())
+                        similarity = (100.0 * image_features @ text_features.T).softmax(dim=-1)[0]
+                        semantic_scores = {
+                            label: float(similarity[index].cpu().item())
+                            for index, label in enumerate(prompt_labels)
+                        }
+                        if use_default_highlight_prompts:
+                            positive = max(
+                                (semantic_scores.get(label, 0.0) for label in HIGHLIGHT_POSITIVE_LABELS),
+                                default=0.0,
+                            )
+                            # 片尾卡不能作为剧情高光，即使画面本身显著。
+                            clip_score = max(0.0, positive - semantic_scores.get("end_card", 0.0) * 0.5)
+                        else:
+                            # 调用方传入的首个 prompt 是目标类（当前用于片尾卡判断）。
+                            clip_score = float(similarity[0].cpu().item())
                         embedding = image_features[0].detach().cpu().numpy().tolist()[:64]
                 except Exception as exc:
                     logger.warning("vision_clip_frame_error", ts=round(ts, 2), error=str(exc))
@@ -230,6 +283,11 @@ def analyze_scenes(
                 labels=labels,
                 confidence=confidence,
                 clip_score=clip_score,
+                motion_score=motion_score,
+                semantic_scores=semantic_scores,
+                ocr_text=ocr_text,
+                ocr_confidence=ocr_confidence,
+                is_end_card=ocr_end_card,
             ))
             embeddings.append(embedding or [clip_score, confidence, float(ts % 10)])
 
@@ -260,10 +318,11 @@ def analyze_scenes(
     return events, embeddings
 
 
-def _frame_motion_score(frame: np.ndarray) -> float:
-    """基于灰度图像标准差估算画面活跃度。"""
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    return float(min(np.std(gray) / 64.0, 1.0))
+def _frame_motion_score(gray: np.ndarray, previous_gray: np.ndarray | None) -> float:
+    """使用连续采样帧差估算真实运动，避免把纹理当成动作。"""
+    if previous_gray is None or previous_gray.shape != gray.shape:
+        return 0.0
+    return float(min(np.mean(cv2.absdiff(gray, previous_gray)) / 48.0, 1.0))
 
 
 def analyze_tail_window(

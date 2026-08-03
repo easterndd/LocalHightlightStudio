@@ -60,7 +60,7 @@ def _output_directories(output_root: Path) -> list[Path]:
 
 
 def _cleanup_output_dir(output_dir: Path, policy: ArtifactCleanupPolicy, result: dict) -> None:
-    removable_dirs = ["_tail_outputs", "_body_tmp", "_faded_tmp", ".tmp"]
+    removable_dirs = ["_tail_outputs", "_body_tmp", "_faded_tmp", "analysis_proxy", ".tmp"]
     conditional_dirs = [
         ("_source_tail", policy.keep_source_tail_cache),
         ("watermark_cache", policy.keep_watermark_cache),

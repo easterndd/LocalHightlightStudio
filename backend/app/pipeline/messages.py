@@ -70,7 +70,7 @@ ERROR_MESSAGES = {
     "CLIP_RENDER_FAILED": "高光片段渲染失败",
     "CONCAT_FAILED": "剧集拼接失败",
     "NO_VALID_OUTPUT": "没有生成有效高光视频",
-    "EXACT_OUTPUT_COUNT_NOT_MET": "未达到准确输出数量，请根据失败原因修复后重试",
+    "EXACT_OUTPUT_COUNT_NOT_MET": "未达到准确输出数量，已保留实际产出并记录数量不足原因",
 }
 
 

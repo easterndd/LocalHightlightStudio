@@ -249,9 +249,15 @@ class ApiJobController(QThread):
         planned = int(metrics.get("planned_clips") or summary.get("planned_clips") or 0)
         rendered = int(metrics.get("rendered_clips") or summary.get("rendered_clips") or 0)
         failed = int(metrics.get("failed_clips") or summary.get("failed_clips") or 0)
+        shortfall = int(
+            metrics.get("shortfall_clips")
+            or summary.get("shortfall_clips")
+            or max(planned - rendered, 0)
+        )
         final_status = str(status.get("final_status") or summary.get("final_status") or status.get("status") or "")
         details = self._fetch_job_clips() or {}
         clip_failures = details.get("clip_failures") or []
+        output_warnings = details.get("output_warnings") or []
         clips = details.get("clips") or []
         watermark_applied = sum(1 for item in clips if item.get("watermark_status") == "applied")
         external_applied = sum(1 for item in clips if item.get("external_ending_status") == "applied")
@@ -265,8 +271,10 @@ class ApiJobController(QThread):
             "planned": planned,
             "rendered": rendered,
             "failed": failed,
+            "shortfall": shortfall,
             "clips": clips,
             "clip_failures": clip_failures,
+            "output_warnings": output_warnings,
             "watermark_applied": watermark_applied,
             "external_ending_applied": external_applied,
             "source_tail_applied": source_tail_applied,
@@ -276,8 +284,13 @@ class ApiJobController(QThread):
         if planned or rendered or failed:
             self.log_message.emit(
                 "INFO",
-                f"Output summary: status={final_status}, requested={planned}, rendered={rendered}, missing={failed}",
+                f"Output summary: status={final_status}, requested={planned}, rendered={rendered}, shortfall={shortfall}, failed={failed}",
             )
+
+        for warning in output_warnings:
+            message = warning.get("message") or warning.get("reason") or ""
+            if message:
+                self.log_message.emit("WARN", message)
 
         if clip_failures:
             self.log_message.emit("WARN", f"Clip failures: {len(clip_failures)}")
@@ -405,6 +418,9 @@ class ApiJobController(QThread):
             done += 1
             overall = int(((done + failed) / max(1, total)) * 100)
             self.progress_updated.emit(self.STAGE_TOTAL, 100, overall, event.get("video_stem") or "单剧处理完成")
+            warning = str(event.get("warning") or "").strip()
+            if warning:
+                self.log_message.emit("WARN", warning)
             # video_done 的 overall 是批次进度；下一条 video_progress 属于新视频，
             # 不能与上一个视频的阶段进度比较。
             self._stage_progress.clear()
@@ -424,9 +440,23 @@ class ApiJobController(QThread):
                 self.output_root_updated.emit(self.output_root)
             self.progress_updated.emit(self.STAGE_TOTAL, 100, 100, "任务完成")
             status = self._fetch_job_status()
-            self._publish_job_result_details(status)
+            result_payload = self._publish_job_result_details(status)
             ok = (final_status in {"", "done"}) and failed == 0
-            self.processing_finished.emit(ok, f"Job complete: status={final_status or 'done'}, done={done}, failed={failed}")
+            shortfall = int(result_payload.get("shortfall") or 0)
+            if ok and shortfall:
+                warnings = result_payload.get("output_warnings") or []
+                reason = ""
+                if warnings:
+                    reason = str(warnings[0].get("reason") or warnings[0].get("message") or "").strip()
+                message = (
+                    f"任务完成：设置 {result_payload.get('planned', 0)} 个，"
+                    f"实际产出 {result_payload.get('rendered', 0)} 个，少 {shortfall} 个。"
+                )
+                if reason:
+                    message += f"原因：{reason}"
+            else:
+                message = f"Job complete: status={final_status or 'done'}, done={done}, failed={failed}"
+            self.processing_finished.emit(ok, message)
         elif event_type == "error":
             detail = event.get("detail") or ""
             if detail:

@@ -6,7 +6,54 @@ from pathlib import Path
 
 from .tail_audio_detector import detect_audio_tail
 from .tail_probe import extract_tail_probe
+from .tail_scene_detector import detect_tail_scene
 from .tail_visual_detector import detect_visual_tail
+
+
+def _fuse_boundary_candidates(candidates: list[dict], probe_start: float, probe_end: float) -> dict | None:
+    """Choose a boundary from temporally corroborating, independent signals."""
+    usable = [
+        item for item in candidates
+        if item.get("time") is not None and probe_start <= float(item["time"]) <= probe_end - 0.5
+    ]
+    if not usable:
+        return None
+
+    best = None
+    for anchor in usable:
+        nearby = [item for item in usable if abs(float(item["time"]) - float(anchor["time"])) <= 3.0]
+        by_family = {}
+        for item in nearby:
+            family = str(item["family"])
+            if family not in by_family or float(item["weight"]) > float(by_family[family]["weight"]):
+                by_family[family] = item
+        evidence = list(by_family.values())
+        score = sum(float(item["weight"]) for item in evidence)
+        families = len(by_family)
+        # Start the tail at the earliest corroborating candidate so a cut into
+        # an end card is not lost when a black/silence signal appears later.
+        body_end = min(float(item["time"]) for item in evidence)
+        candidate = {"score": score, "families": families, "body_end": body_end, "evidence": evidence}
+        if best is None or (score, families, -body_end) > (best["score"], best["families"], -best["body_end"]):
+            best = candidate
+
+    if best is None:
+        return None
+    if best["families"] >= 2 and best["score"] >= 0.65:
+        status, confidence = "reliable", min(0.95, 0.55 + best["score"] * 0.25)
+    elif best["score"] >= 0.35:
+        status, confidence = "conservative_local", min(0.70, 0.30 + best["score"] * 0.35)
+    else:
+        return None
+    return {
+        "boundary_status": status,
+        "body_end_local_seconds": round(best["body_end"], 3),
+        "confidence": round(confidence, 3),
+        "evidence": [
+            {"signal": item["signal"], "family": item["family"], "time": round(float(item["time"]), 3), "weight": item["weight"]}
+            for item in best["evidence"]
+        ],
+    }
 
 
 def detect_tail_boundary(
@@ -23,6 +70,7 @@ def detect_tail_boundary(
         return {"source": str(source), "boundary_status": "unresolved", "reason": "probe_failed", "probe": probe}
     audio = detect_audio_tail(probe.get("audio_path", ""))
     visual = detect_visual_tail(probe["video_path"])
+    scene = detect_tail_scene(probe["video_path"])
     semantic = {"status": "disabled", "signals": []}
     if enable_yolo or enable_clip:
         try:
@@ -53,46 +101,46 @@ def detect_tail_boundary(
         except Exception as exc:
             sensevoice = {"status": "unknown", "signals": [], "error": str(exc)}
 
-    signals = (
-        list(audio.get("signals", []))
-        + list(visual.get("signals", []))
-        + list(semantic.get("signals", []))
-        + list(sensevoice.get("signals", []))
-    )
     duration = float(probe["probe_end_local_seconds"])
     start = float(probe["probe_start_local_seconds"])
-    candidates = []
+    candidates: list[dict] = []
     if audio.get("terminal_silence_start_seconds") is not None and "terminal_silence" in audio.get("signals", []):
-        candidates.append(start + float(audio["terminal_silence_start_seconds"]))
+        candidates.append({"time": start + float(audio["terminal_silence_start_seconds"]), "signal": "terminal_silence", "family": "audio", "weight": 0.42})
     if visual.get("freeze_start_seconds") is not None:
-        candidates.append(start + float(visual["freeze_start_seconds"]))
+        candidates.append({"time": start + float(visual["freeze_start_seconds"]), "signal": "freeze", "family": "visual", "weight": 0.30})
+    if visual.get("terminal_black_start_seconds") is not None:
+        candidates.append({"time": start + float(visual["terminal_black_start_seconds"]), "signal": "terminal_black", "family": "visual", "weight": 0.55})
+    if visual.get("local_scene_cut_seconds") is not None:
+        candidates.append({"time": start + float(visual["local_scene_cut_seconds"]), "signal": "local_scene_cut", "family": "scene", "weight": 0.24})
+    if scene.get("scene_cut_seconds") is not None:
+        candidates.append({"time": start + float(scene["scene_cut_seconds"]), "signal": "adaptive_scene_cut", "family": "scene", "weight": 0.30})
     if semantic.get("semantic_tail_start_seconds") is not None:
-        candidates.append(start + float(semantic["semantic_tail_start_seconds"]))
+        candidates.append({"time": start + float(semantic["semantic_tail_start_seconds"]), "signal": "semantic_tail", "family": "semantic", "weight": 0.40})
     speech_end = sensevoice.get("last_speech_end_seconds")
     if speech_end is not None and "sensevoice_speech_end" in sensevoice.get("signals", []):
-        speech_candidate = start + float(speech_end)
-        # ASR refines an independently detected tail; it does not cut a long
-        # dramatic pause by itself.
-        if candidates and min(abs(speech_candidate - item) for item in candidates) <= 3.0:
-            candidates.append(speech_candidate)
-    if candidates:
-        body_end = max(0.0, min(candidates))
+        candidates.append({"time": start + float(speech_end), "signal": "sensevoice_speech_end", "family": "speech", "weight": 0.22})
+
+    fused = _fuse_boundary_candidates(candidates, start, duration)
+    if fused:
+        body_end = max(0.0, float(fused["body_end_local_seconds"]))
         # Keep a small lead-in so the tail asset is not cut on the first silent frame.
         tail_start = max(0.0, body_end - 0.20)
-        return {"source": str(source), "boundary_status": "reliable" if len(signals) > 1 else "conservative_local",
+        evidence = fused.pop("evidence")
+        return {"source": str(source),
                 "body_end_local_seconds": round(body_end, 3), "tail_asset_start_local_seconds": round(tail_start, 3),
                 "tail_visual_start_local_seconds": round(body_end, 3), "tail_end_local_seconds": round(duration, 3),
-                "has_tail_ending": True, "tail_type": "+".join(signals), "confidence": 0.85 if len(signals) > 1 else 0.70,
-                "reason": "local_ai_tail_fusion", "probe": probe, "audio": audio,
-                "visual": visual, "semantic": semantic, "sensevoice": sensevoice}
+                "has_tail_ending": True, "tail_type": "+".join(item["signal"] for item in evidence),
+                "reason": "multi_signal_tail_fusion", "probe": probe, "audio": audio,
+                "visual": visual, "scene": scene, "semantic": semantic, "sensevoice": sensevoice,
+                "boundary_evidence": evidence, **fused}
     if audio.get("status") == "unknown" and visual.get("status") == "unknown":
         return {"source": str(source), "boundary_status": "unresolved", "reason": "detectors_unavailable",
                 "probe": probe, "audio": audio, "visual": visual,
-                "semantic": semantic, "sensevoice": sensevoice}
+                "scene": scene, "semantic": semantic, "sensevoice": sensevoice}
     # No evidence in the fixed local window is a valid result, not a failure.
     return {"source": str(source), "boundary_status": "confirmed_no_tail", "body_end_local_seconds": duration,
             "tail_asset_start_local_seconds": duration, "tail_visual_start_local_seconds": duration,
             "tail_end_local_seconds": duration, "has_tail_ending": False, "tail_type": "",
             "confidence": 0.80, "reason": "no_tail_signal_in_local_probe", "probe": probe,
-            "audio": audio, "visual": visual, "semantic": semantic,
+            "audio": audio, "visual": visual, "scene": scene, "semantic": semantic,
             "sensevoice": sensevoice}

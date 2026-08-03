@@ -24,7 +24,12 @@ class SceneSegment:
         return max(self.end - self.start, 0.0)
 
 
-def detect_scenes(video_path: Path, duration_sec: float) -> list[SceneSegment]:
+def detect_scenes(
+    video_path: Path,
+    duration_sec: float,
+    *,
+    enable_transnet: bool = False,
+) -> list[SceneSegment]:
     """
     检测视频中的场景切换，并调整片段长度至合理范围。
     若检测失败，则回退到均匀分段。
@@ -36,18 +41,33 @@ def detect_scenes(video_path: Path, duration_sec: float) -> list[SceneSegment]:
         from scenedetect.detectors import ContentDetector
 
         video = open_video(str(video_path))
-        manager = SceneManager()
-        manager.add_detector(ContentDetector(threshold=27.0))
-        manager.detect_scenes(video)
-        scene_list = manager.get_scene_list()
+        segments: list[SceneSegment] = []
+        if enable_transnet:
+            from app.providers.transnet import detect_transnet_scenes
 
-        segments = []
-        for idx, (start, end) in enumerate(scene_list):
-            segments.append(SceneSegment(
-                scene_id=idx,
-                start=start.get_seconds(),
-                end=end.get_seconds(),
-            ))
+            detected = detect_transnet_scenes(
+                video_path,
+                float(getattr(video, "frame_rate", 25.0) or 25.0),
+            )
+            if detected:
+                segments = [
+                    SceneSegment(index, start, min(end, duration_sec))
+                    for index, (start, end) in enumerate(detected)
+                    if end > start
+                ]
+                logger.info("scene_detect_transnet_done", scenes=len(segments))
+
+        if not segments:
+            manager = SceneManager()
+            manager.add_detector(ContentDetector(threshold=27.0))
+            manager.detect_scenes(video)
+            scene_list = manager.get_scene_list()
+            for idx, (start, end) in enumerate(scene_list):
+                segments.append(SceneSegment(
+                    scene_id=idx,
+                    start=start.get_seconds(),
+                    end=end.get_seconds(),
+                ))
 
         if segments:
             # 合并过短的场景，拆分过长的场景

@@ -9,11 +9,13 @@ from fastapi.responses import JSONResponse
 
 from app.api.routes import config, jobs, license, models, preview
 from app.api.ws import jobs as ws_jobs
-from app.core.database import init_db
+from app.core.database import init_db, get_db_path
 from app.core.license_middleware import LicenseMiddleware
 from app.core.logging import get_logger, setup_logging
 from app.core.settings import settings
 from app.services.queue import job_queue
+from app.services.license_service import migrate_legacy_license_store
+from app.core.license_policy import enforcement, runtime_build_consistent
 from shared.protocol.schemas import API_VERSION, HealthResponse
 
 # 初始化日志
@@ -27,7 +29,10 @@ async def lifespan(app: FastAPI):
     import time as _time
     _t0 = _time.perf_counter()
     logger.info("backend_starting", version=API_VERSION, license_dev_skip=settings.license_dev_skip)
+    if not runtime_build_consistent():
+        raise RuntimeError("release sidecar build-mode consistency check failed")
     await init_db()
+    await migrate_legacy_license_store(get_db_path())
     logger.info("startup_init_db_done", elapsed=round(_time.perf_counter() - _t0, 2))
     _t1 = _time.perf_counter()
     from app.services.config_service import get_app_config
@@ -96,6 +101,7 @@ async def health() -> HealthResponse:
             "stage_progress_mapping": True,
             "job_user_name_contract": True,
             "model_download": True,
+            "license_enforcement": enforcement() == "required",
         },
     )
 

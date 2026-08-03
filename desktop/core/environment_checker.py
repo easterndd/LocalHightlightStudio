@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -15,9 +17,14 @@ class EnvironmentChecker:
 
     @staticmethod
     def check() -> dict:
+        ffmpeg_path = EnvironmentChecker._find_ffmpeg()
         return {
-            "ffmpeg": EnvironmentChecker._check_ffmpeg(),
-            "nvenc": EnvironmentChecker._check_nvenc(),
+            # The backend uses the bundled tools/ffmpeg runtime when present.
+            # Keep this desktop diagnostic on the same lookup path so it does
+            # not report a false "not installed" result for a portable build.
+            "ffmpeg": bool(ffmpeg_path),
+            "ffmpeg_path": ffmpeg_path or "",
+            "nvenc": EnvironmentChecker._check_nvenc(ffmpeg_path),
             "cuda": EnvironmentChecker._check_cuda(),
         }
 
@@ -57,15 +64,53 @@ class EnvironmentChecker:
 
     @staticmethod
     def _ffmpeg_candidates() -> list[str]:
-        project_root = os.path.dirname(os.path.dirname(__file__))
-        return [
-            "ffmpeg",
-            os.path.join(project_root, "ffmpeg", "bin", "ffmpeg.exe"),
-            os.path.join(os.path.dirname(project_root), "ffmpeg-8.1-essentials_build", "bin", "ffmpeg.exe"),
-        ]
+        exe_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+        candidates: list[Path | str] = []
+
+        configured_dir = os.getenv("FFMPEG_BIN_DIR", "").strip()
+        if configured_dir:
+            candidates.append(Path(configured_dir) / exe_name)
+
+        # Source tree: the backend resolves this exact bundled runtime.
+        desktop_dir = Path(__file__).resolve().parents[1]
+        project_root = desktop_dir.parent
+        candidates.extend((
+            project_root / "tools" / "ffmpeg" / "bin" / exe_name,
+            project_root / "ffmpeg" / "bin" / exe_name,
+            desktop_dir / "ffmpeg" / "bin" / exe_name,
+            project_root / "ffmpeg-8.1-essentials_build" / "bin" / exe_name,
+        ))
+
+        # Packaged builds put data either beside the executable or under
+        # PyInstaller's extraction directory.
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).resolve().parent
+            mei_dir = Path(getattr(sys, "_MEIPASS", exe_dir)).resolve()
+            for root in (mei_dir, exe_dir):
+                candidates.extend((
+                    root / "ffmpeg" / "bin" / exe_name,
+                    root / "_internal" / "ffmpeg" / "bin" / exe_name,
+                    root / "tools" / "ffmpeg" / "bin" / exe_name,
+                ))
+
+        on_path = shutil.which(exe_name)
+        if on_path:
+            candidates.append(on_path)
+        candidates.append("ffmpeg")
+
+        # Preserve order (the bundled runtime must win) while removing aliases.
+        unique: list[str] = []
+        seen: set[str] = set()
+        for candidate in candidates:
+            value = str(candidate)
+            key = os.path.normcase(os.path.normpath(value))
+            if key not in seen:
+                unique.append(value)
+                seen.add(key)
+        return unique
 
     @staticmethod
-    def _check_ffmpeg() -> bool:
+    def _find_ffmpeg() -> str | None:
         for path in EnvironmentChecker._ffmpeg_candidates():
             try:
                 result = subprocess.run(
@@ -73,24 +118,28 @@ class EnvironmentChecker:
                     creationflags=_HIDDEN_PROCESS_FLAGS,
                 )
                 if result.returncode == 0:
-                    return True
+                    return path
             except Exception:
                 continue
-        return False
+        return None
 
     @staticmethod
-    def _check_nvenc() -> bool:
-        for path in EnvironmentChecker._ffmpeg_candidates():
-            try:
-                result = subprocess.run(
-                    [path, "-encoders"], capture_output=True, text=True, timeout=10,
-                    creationflags=_HIDDEN_PROCESS_FLAGS,
-                )
-                if result.returncode == 0 and "nvenc" in result.stdout.lower():
-                    return True
-            except Exception:
-                continue
-        return False
+    def _check_ffmpeg() -> bool:
+        return EnvironmentChecker._find_ffmpeg() is not None
+
+    @staticmethod
+    def _check_nvenc(ffmpeg_path: str | None = None) -> bool:
+        path = ffmpeg_path or EnvironmentChecker._find_ffmpeg()
+        if not path:
+            return False
+        try:
+            result = subprocess.run(
+                [path, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=10,
+                creationflags=_HIDDEN_PROCESS_FLAGS,
+            )
+            return result.returncode == 0 and "h264_nvenc" in result.stdout.lower()
+        except Exception:
+            return False
 
 
 def normalize_path(path: str) -> str:

@@ -7,13 +7,48 @@ AI pipeline from `PyChramProject`. Coze is not used or supported.
 
 ## Project Map
 
-- `desktop/`: PyQt desktop shell copied from `HighLightEditor/front_project`.
-- `backend/`: FastAPI backend and local AI pipeline copied from `PyChramProject/backend`.
-- `shared/`: shared protocol schemas.
-- `docs/`: PRD, architecture notes, ADRs, and execution plans.
-- `tools/`: local tooling such as FFmpeg and CodeGraph helpers.
-- `models/`: local model assets.
-- `tests/`: project-level tests.
+### Source directories
+
+| Path | Responsibility | Keep in Git |
+| --- | --- | --- |
+| `desktop/` | PyQt UI, desktop controllers, and desktop assets | Yes |
+| `backend/` | FastAPI routes, queue, AI pipeline, and media services | Yes |
+| `shared/` | Canonical REST/WebSocket protocol schemas | Yes |
+| `packaging/` | Release metadata, PyInstaller specs, and installer definitions | Yes |
+| `tools/` | Project-level launch, release, update, and verification scripts | Yes |
+| `tests/` | Project-level automated tests | Yes |
+| `docs/` | Product, architecture, operations, and implementation documents | Yes |
+
+`backend/tools/` is not a duplicate of the root `tools/` directory. It contains
+backend-only model preparation and license-owner utilities. Root `tools/` owns
+the whole-product development and release workflow.
+
+### Local dependencies and runtime state
+
+| Path | Responsibility | Safe to delete? |
+| --- | --- | --- |
+| `models/` | The only development/offline-release model source | Only if models can be downloaded again |
+| `tools/ffmpeg/bin/` | Local FFmpeg and FFprobe runtime binaries | Only if they can be restored |
+| `backend/data/` | Local databases and job/runtime state | No, unless local state may be reset |
+| `desktop/config.json` | Machine-specific desktop settings | No, unless local settings may be reset |
+| `.env` | Local runtime secrets and configuration | No |
+
+### Generated directories
+
+These paths are ignored by Git and may be removed whenever their outputs are no
+longer needed:
+
+- `.build_envs/`: current isolated release build environments; recreated by the release scripts.
+- `.build_venv/`: legacy build environment; no current script uses it.
+- `build/`: intermediate PyInstaller and packaging output.
+- `dist/`: final release output; keep only when a built installer/archive is needed.
+- `backend/build_assets/`: legacy/generated model staging; root `models/` is the source of truth.
+- `.pytest_cache/`, `__pycache__/`, `.codegraph/`, and log directories: disposable caches and logs.
+
+The temporary duplicate `backend/shared/` remains only because the documented
+backend command runs from inside `backend/`. Until all launch and packaging
+entry points run from the repository root, changes to protocol schemas must keep
+`shared/protocol/schemas.py` and `backend/shared/protocol/schemas.py` identical.
 
 ## Current Milestone
 

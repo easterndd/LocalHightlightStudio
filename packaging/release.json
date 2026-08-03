@@ -1,11 +1,13 @@
 {
   "product": "LocalHighlightStudio",
-  "product_version": "1.0.2",
-  "build_number": 3,
+  "product_version": "1.1.1",
+  "build_number": 6,
   "protocol_version": 1,
   "minimum_upgrade_version": "1.0.0",
   "update_feed_url": "",
   "bundle_env_file": true,
+  "license_enforcement": "required",
+  "license_public_key_id": "ed25519-2026-01",
   "size_limits_mb": {
     "desktop": 300,
     "sidecar": 950,
@@ -14,8 +16,8 @@
     "models": 1600
   },
   "components": {
-    "desktop": "1.0.2",
-    "sidecar": "1.0.2",
+    "desktop": "1.1.1",
+    "sidecar": "1.1.1",
     "updater": "1.0.2",
     "ffmpeg": "8.1.0",
     "models": "1.0.0",

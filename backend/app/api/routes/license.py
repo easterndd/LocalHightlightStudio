@@ -1,57 +1,46 @@
-"""
-许可证激活与状态查询。
-"""
+"""Public local API for the offline signed-license workflow."""
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, Field
 
-from app.core.fingerprint import get_machine_id
+from app.core.build_info import LICENSE_FORMAT_VERSION, PRODUCT_ID
 from app.services import license_service
-from shared.protocol.schemas import ActivateLicenseRequest, ActivateLicenseResponse, LicenseStatusResponse
 
 router = APIRouter(prefix="/license", tags=["license"])
 
 
-class MachineIdResponse(BaseModel):
-    """本机机器码。"""
-    machine_id: str
+class ImportLicenseRequest(BaseModel):
+    license_text: str = Field(min_length=2, max_length=100_000)
 
 
-@router.get("/machine-id", response_model=MachineIdResponse)
-async def machine_id() -> MachineIdResponse:
-    """返回本机机器码（由后端统一生成，稳定且跨 Windows 版本一致）。"""
-    return MachineIdResponse(machine_id=get_machine_id())
+class RemoveLicenseRequest(BaseModel):
+    confirmed: bool = False
 
 
-@router.get("/status", response_model=LicenseStatusResponse)
-async def license_status() -> LicenseStatusResponse:
-    """获取当前许可证状态。"""
+@router.get("/status")
+async def license_status() -> dict:
     return await license_service.get_license_status()
 
 
-class ActiveTokenResponse(BaseModel):
-    """当前激活 token（供 main 进程启动时恢复，仅本地调用）。"""
-    token: Optional[str] = None
+@router.post("/import")
+async def import_license(payload: ImportLicenseRequest) -> dict:
+    try:
+        return await license_service.import_license(payload.license_text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "LICENSE_INVALID", "message": str(exc)}) from exc
 
 
-@router.get("/active-token", response_model=ActiveTokenResponse)
-async def active_token() -> ActiveTokenResponse:
-    """返回 DB 中当前激活 token。
+@router.post("/remove")
+async def remove_license(payload: RemoveLicenseRequest) -> dict:
+    if not payload.confirmed:
+        raise HTTPException(status_code=400, detail={"code": "CONFIRMATION_REQUIRED", "message": "请确认删除本机许可证"})
+    if not await license_service.require_active_license():
+        raise HTTPException(status_code=403, detail={"code": "LICENSE_REQUIRED", "message": "软件尚未激活"})
+    await license_service.remove_current_license()
+    return await license_service.get_license_status()
 
-    main 进程启动时调用：若 /license/status 显示已激活，用此接口拿 DB token
-    注入主窗口 localStorage，避免 portable 每次解压到不同临时目录导致 token 丢失。
-    """
-    return ActiveTokenResponse(token=await license_service.get_active_token())
 
-
-@router.post("/activate", response_model=ActivateLicenseResponse)
-async def activate_license(payload: ActivateLicenseRequest) -> ActivateLicenseResponse:
-    """
-    激活许可证：校验激活码，生成 token 并存储。
-    """
-    activated, token = await license_service.activate_license(payload)
-    if not activated:
-        raise HTTPException(status_code=400, detail="Invalid activation code")
-    return ActivateLicenseResponse(activated=True, token=token)
+@router.get("/public-info")
+async def public_info() -> dict:
+    return {"product_id": PRODUCT_ID, "product_name": "LocalHighlightStudio", "license_format_version": LICENSE_FORMAT_VERSION, "help_url": "docs/LICENSE_ACTIVATION.md"}

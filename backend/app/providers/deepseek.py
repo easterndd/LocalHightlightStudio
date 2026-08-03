@@ -104,7 +104,7 @@ async def rank_highlights_with_deepseek(
     for idx, cand in enumerate(candidate_pool[:requested_count]):
         text = " ".join(
             seg.text for seg in asr_segments
-            if not (seg.end < cand.start or seg.start > cand.end)
+            if seg.usable_for_highlight and not (seg.end < cand.start or seg.start > cand.end)
         )
         payload_candidates.append({
             "id": idx,
@@ -239,7 +239,7 @@ def _ensure_candidate_pool(
         if key not in used and end - start >= 2.0:
             role_idx = len(pool)
             role = ROLE_ORDER[min(role_idx, len(ROLE_ORDER) - 1)]
-            text = " ".join(seg.text for seg in asr_segments if not (seg.end < start or seg.start > end)).strip()
+            text = " ".join(seg.text for seg in asr_segments if seg.usable_for_highlight and not (seg.end < start or seg.start > end)).strip()
             pool.append(HighlightCandidate(
                 start=start,
                 end=end,
@@ -287,7 +287,7 @@ def _pad_ranked_clips(
         if key in used:
             continue
         role = ROLE_ORDER[min(len(ranked), len(ROLE_ORDER) - 1)]
-        text = " ".join(seg.text for seg in asr_segments if not (seg.end < cand.start or seg.start > cand.end)).strip()
+        text = " ".join(seg.text for seg in asr_segments if seg.usable_for_highlight and not (seg.end < cand.start or seg.start > cand.end)).strip()
         title = text[:10] if text else ROLE_FALLBACK_TITLES[role]
         ranked.append(HighlightCandidate(
             start=cand.start,
@@ -419,7 +419,7 @@ def _fallback_rank(
 
         idx = len(ranked)
         role = ROLE_ORDER[min(idx, len(ROLE_ORDER) - 1)]
-        text = " ".join(seg.text for seg in asr_segments if not (seg.end < cand.start or seg.start > cand.end)).strip()
+        text = " ".join(seg.text for seg in asr_segments if seg.usable_for_highlight and not (seg.end < cand.start or seg.start > cand.end)).strip()
         title = text[:10] if text else ROLE_FALLBACK_TITLES[role]
         ranked.append(HighlightCandidate(
             start=cand.start,
@@ -443,7 +443,7 @@ def _fallback_rank(
                 continue
             idx = len(ranked)
             role = ROLE_ORDER[min(idx, len(ROLE_ORDER) - 1)]
-            text = " ".join(seg.text for seg in asr_segments if not (seg.end < cand.start or seg.start > cand.end)).strip()
+            text = " ".join(seg.text for seg in asr_segments if seg.usable_for_highlight and not (seg.end < cand.start or seg.start > cand.end)).strip()
             title = text[:10] if text else ROLE_FALLBACK_TITLES[role]
             ranked.append(HighlightCandidate(
                 start=cand.start,
@@ -487,7 +487,7 @@ async def generate_hook_copy(
     for idx, cand in enumerate(candidates[:12]):
         text = " ".join(
             seg.text for seg in asr_segments
-            if not (seg.end < cand.start or seg.start > cand.end)
+            if seg.usable_for_highlight and not (seg.end < cand.start or seg.start > cand.end)
         )
         clip_summaries.append({
             "id": idx,
@@ -587,7 +587,7 @@ def _fallback_hook_copy(
         # 从 ASR 文本截取标题
         text = " ".join(
             seg.text for seg in asr_segments
-            if not (seg.end < cand.start or seg.start > cand.end)
+            if seg.usable_for_highlight and not (seg.end < cand.start or seg.start > cand.end)
         ).strip()
 
         hook_type = cand.hook_type or "suspense"

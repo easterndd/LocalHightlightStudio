@@ -124,7 +124,10 @@ def _preload_font_cache() -> None:
 def main() -> None:
     signal.signal(signal.SIGINT, cleanup_and_exit)
     signal.signal(signal.SIGTERM, cleanup_and_exit)
-    _load_dotenv()
+    # Never load user .env files for frozen releases: a release must not be
+    # able to inherit development-only licensing settings.
+    if not getattr(sys, "frozen", False):
+        _load_dotenv()
     configure_python_paths()
     config_path = setup_runtime_environment()
     _startup_trace("runtime configured")
@@ -134,6 +137,9 @@ def main() -> None:
         from PyQt6.QtCore import Qt
         from PyQt6.QtGui import QFont, QIcon
         from ui.main_window import MainWindow
+        from ui.dialogs.activation_dialog import ActivationDialog
+        from core.local_backend_controller import LocalBackendController
+        from core.license_client import LicenseClient
         from ui.styles.theme_manager import ThemeManager, apply_light_platform_theme
         _startup_trace("imports complete")
 
@@ -155,7 +161,16 @@ def main() -> None:
         _preload_font_cache()
         _startup_trace("font cache complete")
         app.setStyleSheet(ThemeManager.get_prototype_light_style())
-        window = MainWindow(config_path)
+        backend = LocalBackendController()
+        base_url = backend.ensure_running()
+        license_client = LicenseClient(base_url)
+        license_status = license_client.status()
+        if license_status.get("state") not in {"active", "dev_bypass"}:
+            activation = ActivationDialog(client=license_client, allow_close=False)
+            if activation.exec() != activation.DialogCode.Accepted:
+                backend.stop()
+                return
+        window = MainWindow(config_path, backend_controller=backend)
         _startup_trace("main window created")
         window.show()
         _startup_trace("main window shown")

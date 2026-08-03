@@ -12,7 +12,7 @@ from app.core.logging import get_logger
 from app.core.model_paths import modelscope_cache_dir, sensevoice_available, sensevoice_dir
 from app.media.ffmpeg_utils import _ffmpeg_cmd
 from app.media.process_utils import hidden_process_kwargs
-from app.pipeline.types import AsrSegment
+from app.pipeline.types import AsrSegment, AsrWord
 
 logger = get_logger(__name__)
 
@@ -113,6 +113,55 @@ def _load_model():
         raise RuntimeError(f"SenseVoice 模型加载失败: {exc}") from exc
 
 
+def _seconds(value: object, *, chunk_dur: float) -> float | None:
+    """Normalize FunASR seconds/milliseconds to seconds."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if seconds < 0:
+        return None
+    if chunk_dur > 0 and seconds > chunk_dur * 10:
+        seconds /= 1000.0
+    return seconds
+
+
+def _timestamp_bounds(raw: object, *, chunk_dur: float) -> tuple[float, float] | None:
+    """Read sentence or token timestamp arrays from supported FunASR versions."""
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    values: list[float] = []
+    for entry in raw:
+        items = entry[:2] if isinstance(entry, (list, tuple)) else (entry,)
+        for value in items:
+            parsed = _seconds(value, chunk_dur=chunk_dur)
+            if parsed is not None:
+                values.append(parsed)
+    return (min(values), max(values)) if len(values) >= 2 else None
+
+
+def _item_words(item: dict, *, time_offset: float, chunk_dur: float) -> list[AsrWord]:
+    """Preserve word/character timing where the ASR backend supplies it."""
+    raw_words = item.get("words") or item.get("word_info") or []
+    if not isinstance(raw_words, list):
+        return []
+    words: list[AsrWord] = []
+    for raw_word in raw_words:
+        if not isinstance(raw_word, dict):
+            continue
+        text = str(raw_word.get("text") or raw_word.get("word") or "").strip()
+        start = _seconds(raw_word.get("start"), chunk_dur=chunk_dur)
+        end = _seconds(raw_word.get("end"), chunk_dur=chunk_dur)
+        if not text or start is None or end is None or end < start:
+            continue
+        try:
+            confidence = max(0.0, min(float(raw_word.get("confidence", raw_word.get("score", 1.0))), 1.0))
+        except (TypeError, ValueError):
+            confidence = 1.0
+        words.append(AsrWord(text, start + time_offset, end + time_offset, confidence))
+    return words
+
+
 def _asr_one_chunk(model, video_path: Path, time_offset: float, chunk_dur: float) -> list[AsrSegment]:
     """识别单个 chunk，返回带 time_offset 偏移的 AsrSegment 列表。
 
@@ -126,29 +175,64 @@ def _asr_one_chunk(model, video_path: Path, time_offset: float, chunk_dur: float
         except Exception as exc:
             logger.warning("asr_chunk_retry", batch_size_s=batch_s, error=str(exc)[:120])
             if batch_s == 5:
-                # 最小 batch 仍失败（内存严重不足），降级到模拟片段，不抛错
-                logger.warning("asr_chunk_fallback_simulated", time_offset=time_offset, chunk_dur=round(chunk_dur, 1))
-                return _fallback_segments(chunk_dur)
+                # 不再生成伪对白；空结果会在评分阶段安全降级。
+                logger.warning("asr_chunk_unavailable", time_offset=time_offset, chunk_dur=round(chunk_dur, 1))
+                return []
     if result is None:
         logger.warning("asr_chunk_no_result", time_offset=time_offset)
-        return _fallback_segments(chunk_dur)
+        return []
     segments = []
     if isinstance(result, list):
-        for idx, item in enumerate(result):
+        items: list[tuple[str, dict, tuple[float, float] | None]] = []
+        for item in result:
             if isinstance(item, dict):
                 text = str(item.get("text") or item.get("sentence") or "")
-                start = float(item.get("start", idx * 3)) + time_offset
-                end = float(item.get("end", start + 3 - time_offset)) + time_offset
+                start = _seconds(item.get("start"), chunk_dur=chunk_dur)
+                end = _seconds(item.get("end"), chunk_dur=chunk_dur)
+                bounds = (
+                    (start, end)
+                    if start is not None and end is not None and end >= start
+                    else _timestamp_bounds(item.get("timestamp") or item.get("timestamps"), chunk_dur=chunk_dur)
+                )
+                items.append((text, item, bounds))
             else:
-                text = str(item)
-                start = float(idx * 3) + time_offset
-                end = start + 3.0
-            if text.strip():
-                segments.append(AsrSegment(start=start, end=end, text=text.strip()))
+                items.append((str(item), {}, None))
+
+        # 旧模型可能不给时间戳。此时仅按文本长度估算位置并显式降置信度，
+        # 不再使用固定 3 秒片段制造错误的剪辑边界。
+        total_chars = sum(max(len(text.strip()), 1) for text, _, bounds in items if text.strip() and bounds is None)
+        estimated_cursor = 0.0
+        for text, item, bounds in items:
+            text = text.strip()
+            if not text:
+                continue
+            timing_estimated = bounds is None
+            if bounds is None:
+                share = chunk_dur * max(len(text), 1) / max(total_chars, 1)
+                start, end = estimated_cursor, min(chunk_dur, estimated_cursor + share)
+                estimated_cursor = end
+            else:
+                start, end = bounds
+            try:
+                confidence = max(
+                    0.0,
+                    min(float(item.get("confidence", item.get("score", 0.55 if timing_estimated else 1.0))), 1.0),
+                )
+            except (TypeError, ValueError):
+                confidence = 0.55 if timing_estimated else 1.0
+            segments.append(AsrSegment(
+                start=start + time_offset,
+                end=end + time_offset,
+                text=text,
+                emotion=str(item.get("emotion") or item.get("emo") or ""),
+                event=str(item.get("event") or item.get("audio_event") or ""),
+                confidence=confidence,
+                timing_estimated=timing_estimated,
+                source="sensevoice",
+                words=_item_words(item, time_offset=time_offset, chunk_dur=chunk_dur),
+            ))
     if not segments:
-        # 识别结果为空（可能是静音片段），返回模拟片段，不抛错
-        logger.warning("asr_chunk_empty_result_fallback", time_offset=time_offset, chunk_dur=round(chunk_dur, 1))
-        return _fallback_segments(chunk_dur)
+        logger.warning("asr_chunk_empty", time_offset=time_offset, chunk_dur=round(chunk_dur, 1))
     return segments
 
 
@@ -170,7 +254,7 @@ def _run_ffmpeg_chunk(src: Path, dst: Path, start: float, end: float) -> tuple:
 
 
 async def transcribe_video(video_path: Path, duration_sec: float, enabled: bool = True) -> list[AsrSegment]:
-    """异步语音识别。enabled=False 时返回模拟片段（用户主动关闭 ASR 的合法路径）。"""
+    """异步语音识别。enabled=False 时返回空结果，不伪造对白。"""
     return await asyncio.to_thread(transcribe_video_sync, video_path, duration_sec, enabled)
 
 
@@ -182,8 +266,8 @@ def transcribe_video_sync(video_path: Path, duration_sec: float, enabled: bool =
     """
     import time
     if not enabled:
-        logger.info("asr_disabled_using_fallback", duration=round(duration_sec, 2))
-        return _fallback_segments(duration_sec)
+        logger.info("asr_disabled", duration=round(duration_sec, 2))
+        return []
 
     model = _load_model()
 
@@ -232,14 +316,12 @@ def transcribe_video_sync(video_path: Path, duration_sec: float, enabled: bool =
                 segments=len(all_segments),
                 text_len=sum(len(s.text) for s in all_segments))
     if not all_segments:
-        # 所有 chunk 识别都失败/为空，降级到模拟片段，保证视频能产出
-        logger.warning("asr_all_chunks_empty_fallback", duration=round(duration_sec, 2))
-        return _fallback_segments(duration_sec)
+        logger.warning("asr_all_chunks_empty", duration=round(duration_sec, 2))
     return all_segments
 
 
-def _fallback_segments(duration_sec: float) -> list[AsrSegment]:
-    """生成模拟 ASR 片段（当模型不可用时）。"""
+def _fallback_segments(duration_sec: float, time_offset: float = 0.0) -> list[AsrSegment]:
+    """兼容旧调用的模拟片段；评分阶段会明确忽略它们。"""
     window = 8.0
     segments = []
     start = 0.0
@@ -247,11 +329,14 @@ def _fallback_segments(duration_sec: float) -> list[AsrSegment]:
     while start < duration_sec and idx < 12:
         end = min(start + window, duration_sec)
         segments.append(AsrSegment(
-            start=start,
-            end=end,
+            start=start + time_offset,
+            end=end + time_offset,
             text=f"对话片段{idx + 1}",
             emotion="neutral",
             event="speech",
+            confidence=0.0,
+            is_fallback=True,
+            source="fallback",
         ))
         start = end
         idx += 1

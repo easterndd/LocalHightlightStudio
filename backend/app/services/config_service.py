@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from app.core.database import get_config_value, set_config_value
@@ -35,7 +36,13 @@ def _load_local_env() -> None:
 
     backend_dir = Path(__file__).resolve().parents[2]
     project_root = backend_dir.parent
-    for env_path in (project_root / ".env", backend_dir / ".env"):
+    env_paths = [project_root / ".env", backend_dir / ".env"]
+    # The packaged sidecar runs from <install>/sidecar/_internal while the
+    # release-managed runtime configuration is intentionally placed at
+    # <install>/.env. Include that location only for the frozen layout.
+    if getattr(sys, "frozen", False):
+        env_paths.append(project_root.parent / ".env")
+    for env_path in env_paths:
         if env_path.exists():
             load_dotenv(env_path, override=False)
 
