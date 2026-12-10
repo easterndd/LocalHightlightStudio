@@ -774,8 +774,19 @@ def test_tail_skips_semantic_scan_when_terminal_dialogue_vetoes_every_candidate(
         raise AssertionError("Terminal dialogue already vetoes every possible cut")
 
     monkeypatch.setattr(yolo_clip, "analyze_tail_window", semantic)
-    monkeypatch.setattr(sensevoice, "transcribe_video_sync", lambda *_args, **_kwargs: [AsrSegment(27, 29.82, "Listen to me.")])
-    result = tail_boundary_fusion.detect_tail_boundary(tmp_path / "source.mp4", tmp_path)
+    observed_languages = []
+
+    def asr(*_args, **_kwargs):
+        observed_languages.append(sensevoice.asr_job_language.get())
+        return [AsrSegment(27, 29.82, "Listen to me.")]
+
+    monkeypatch.setattr(sensevoice, "transcribe_video_sync", asr)
+    token = sensevoice.asr_job_language.set("en")
+    try:
+        result = tail_boundary_fusion.detect_tail_boundary(tmp_path / "source.mp4", tmp_path)
+    finally:
+        sensevoice.asr_job_language.reset(token)
+    assert observed_languages == ["en"]
     assert result["boundary_status"] == "confirmed_no_tail"
     assert result["body_end_local_seconds"] == 100.0
     assert result["semantic"]["reason"] == "terminal_dialogue"

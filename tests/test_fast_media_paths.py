@@ -18,6 +18,32 @@ def test_media_subprocess_obeys_explicit_timeout():
         asyncio.run(ffmpeg_utils.run_cmd([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.2))
 
 
+def test_media_subprocess_cancellation_reaps_the_selector_fallback(monkeypatch):
+    children = []
+    popen = subprocess.Popen
+
+    async def unsupported(*_args, **_kwargs):
+        raise NotImplementedError()
+
+    def start(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    async def cancel_running_child():
+        running = asyncio.create_task(ffmpeg_utils.run_cmd([sys.executable, "-c", "import time; time.sleep(30)"]))
+        while not children:
+            await asyncio.sleep(0)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert children[0].poll() is not None
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", unsupported)
+    monkeypatch.setattr(subprocess, "Popen", start)
+    asyncio.run(asyncio.wait_for(cancel_running_child(), timeout=5))
+
+
 def test_concat_reencode_keeps_final_picture_when_last_audio_ends_early(tmp_path):
     if not ffmpeg_utils.ffmpeg_available():
         pytest.skip("FFmpeg is required")
@@ -185,6 +211,62 @@ def test_long_mixed_concat_limits_each_decoder_and_preserves_vfr(monkeypatch, tm
         assert "-shortest" not in args
     cpu_options = calls[-1][calls[-1].index("libx264") + 1 :]
     assert cpu_options[cpu_options.index("-threads:v") + 1] == "4"
+
+
+def test_gpu_batch_unsafe_timestamp_uses_existing_fallback(monkeypatch, tmp_path):
+    from app.media import gpu_accel
+
+    clips = [tmp_path / f"episode-{index}.mp4" for index in range(8)]
+    output = tmp_path / "merged.mp4"
+    calls = []
+
+    async def fake_probe(paths):
+        return [{"has_video": True, "has_audio": True, "duration": 1.0,
+                 "video": {"codec_name": "h264", "width": 1080, "height": 1920, "pix_fmt": "yuv420p"}}
+                for _ in paths]
+
+    async def fake_run(args, *, timeout=None):
+        calls.append(args)
+        Path(args[-1]).write_bytes(b"test media")
+        return 0, "", "Invalid DTS" if "-hwaccel" in args else ""
+
+    monkeypatch.setattr(gpu_accel, "encoder_attempts", lambda: ["nvenc", "cpu"])
+    monkeypatch.setattr(gpu_accel, "video_accel_capabilities",
+                        lambda: gpu_accel.VideoAccelCapabilities(cuda=True, nvdec_h264=True, nvenc_h264=True))
+    monkeypatch.setattr(ffmpeg_utils, "_probe_concat_inputs", fake_probe)
+    monkeypatch.setattr(ffmpeg_utils, "run_cmd", fake_run)
+    with capture_logs() as logs:
+        asyncio.run(ffmpeg_utils._concat_filter_reencode(clips, output))
+
+    assert output.read_bytes() == b"test media"
+    assert ["-hwaccel" in args for args in calls] == [True, False]
+    assert any(log["event"] == "concat_nvdec_batches_fallback" for log in logs)
+    assert not list(tmp_path.glob(".concat-nvdec-*"))
+
+
+def test_smart_concat_fails_instead_of_omitting_an_unreadable_trim(monkeypatch, tmp_path):
+    episodes = [tmp_path / "01.mp4", tmp_path / "02.mp4"]
+
+    async def probe(_path):
+        return ffmpeg_utils.VideoMetadata(10.0, 1080, 1920, 30.0, "h264", audio_codec="aac")
+
+    async def no_overlap(*_args):
+        return 0.0
+
+    async def freeze(*_args, **_kwargs):
+        return 2.0
+
+    async def fail(*_args, **_kwargs):
+        return 1, "", "could not read frame"
+
+    monkeypatch.setattr(ffmpeg_utils, "probe_video", probe)
+    monkeypatch.setattr(ffmpeg_utils, "_detect_audio_overlap", no_overlap)
+    monkeypatch.setattr(ffmpeg_utils, "_detect_freeze_at_end", freeze)
+    monkeypatch.setattr(ffmpeg_utils, "_run_video_encoders", fail)
+    monkeypatch.setattr(ffmpeg_utils, "run_cmd", fail)
+
+    with pytest.raises(RuntimeError, match=r"episode 1 could not be trimmed: could not read frame"):
+        asyncio.run(ffmpeg_utils.smart_concat(episodes, tmp_path / "joined.mp4"))
 
 
 def test_smart_concat_uses_original_episodes_when_no_trim_is_required(monkeypatch, tmp_path):

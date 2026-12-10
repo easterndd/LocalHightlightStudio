@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 
 from .tail_audio_detector import detect_audio_tail
@@ -56,6 +58,28 @@ def _fuse_boundary_candidates(candidates: list[dict], probe_start: float, probe_
     }
 
 
+def _detect_tail_speech(audio_path: Path, duration: float) -> dict:
+    try:
+        from app.providers.sensevoice import transcribe_video_sync
+
+        segments = transcribe_video_sync(audio_path, duration, enabled=True)
+        speech = [item for item in segments if item.usable_for_highlight]
+        last_speech_end = max((float(item.end) for item in speech), default=None)
+        result = {
+            "status": "ok",
+            "last_speech_end_seconds": round(last_speech_end, 3) if last_speech_end is not None else None,
+            "signals": [],
+        }
+        if speech and sum(item.end - item.start for item in speech) >= 3.0:
+            result["language"] = speech[0].language
+            result["language_probability"] = speech[0].language_probability
+        if last_speech_end is not None and last_speech_end < duration - 1.2:
+            result["signals"].append("sensevoice_speech_end")
+        return result
+    except Exception as exc:
+        return {"status": "unknown", "signals": [], "error": str(exc)}
+
+
 def detect_tail_boundary(
     source_path: str | Path,
     temp_dir: str | Path,
@@ -68,35 +92,23 @@ def detect_tail_boundary(
     probe = extract_tail_probe(source, temp_dir, probe_seconds)
     if probe.get("status") != "ok":
         return {"source": str(source), "boundary_status": "unresolved", "reason": "probe_failed", "probe": probe}
-    audio = detect_audio_tail(probe.get("audio_path", ""))
-    visual = detect_visual_tail(probe["video_path"])
-    scene = detect_tail_scene(probe["video_path"])
-    sensevoice = {"status": "disabled", "signals": []}
-    audio_path = probe.get("audio_path")
-    if enable_sensevoice and not audio_path:
-        sensevoice = {"status": "unknown", "signals": [], "reason": "audio_probe_unavailable"}
-    elif enable_sensevoice:
-        try:
-            from app.providers.sensevoice import transcribe_video_sync
-            tail_duration = float(probe["probe_end_local_seconds"] - probe["probe_start_local_seconds"])
-            segments = transcribe_video_sync(Path(audio_path), tail_duration, enabled=True)
-            last_speech_end = max((float(item.end) for item in segments if item.usable_for_highlight), default=None)
-            speech = [item for item in segments if item.usable_for_highlight]
-            sensevoice = {
-                "status": "ok",
-                "last_speech_end_seconds": round(last_speech_end, 3) if last_speech_end is not None else None,
-                "signals": [],
-            }
-            if speech and sum(item.end - item.start for item in speech) >= 3.0:
-                sensevoice["language"] = speech[0].language
-                sensevoice["language_probability"] = speech[0].language_probability
-            if last_speech_end is not None and last_speech_end < tail_duration - 1.2:
-                sensevoice["signals"].append("sensevoice_speech_end")
-        except Exception as exc:
-            sensevoice = {"status": "unknown", "signals": [], "error": str(exc)}
-
     duration = float(probe["probe_end_local_seconds"])
     start = float(probe["probe_start_local_seconds"])
+    audio_path = probe.get("audio_path")
+    sensevoice = {"status": "disabled", "signals": []}
+    if enable_sensevoice and not audio_path:
+        sensevoice = {"status": "unknown", "signals": [], "reason": "audio_probe_unavailable"}
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tail-asr") as worker:
+        # The ASR worker can use the GPU while detection reads the probe on CPU.
+        # Keep the job's selected language in the worker's context.
+        speech = (worker.submit(copy_context().run, _detect_tail_speech, Path(audio_path), duration - start)
+                  if enable_sensevoice and audio_path else None)
+        audio = detect_audio_tail(audio_path or "")
+        visual = detect_visual_tail(probe["video_path"])
+        scene = detect_tail_scene(probe["video_path"])
+        if speech is not None:
+            sensevoice = speech.result()
+
     semantic = {"status": "disabled", "signals": []}
     # Every usable candidate ends at least 0.5 s before the probe ends.
     # Dialogue this late vetoes any such cut, irrespective of the visual model score.

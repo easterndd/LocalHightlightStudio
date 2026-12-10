@@ -238,8 +238,7 @@ def _ffprobe_cmd() -> str:
 async def run_cmd(args: list[str], *, timeout: float | None = None) -> Tuple[int, str, str]:
     """
     异步执行外部命令，返回 (返回码, stdout, stderr)。
-    Windows 上 uvicorn 的 ProactorEventLoop 不支持 asyncio.create_subprocess_exec，
-    因此回退到 asyncio.to_thread + subprocess.run。
+    Windows SelectorEventLoop 不支持 asyncio 子进程管道时，使用可取消的线程读取。
     """
     import subprocess as _sp
     try:
@@ -268,15 +267,23 @@ async def run_cmd(args: list[str], *, timeout: float | None = None) -> Tuple[int
             _decode_process_output(stderr),
         )
     except NotImplementedError:
-        # Windows + ProactorEventLoop fallback
-        def _sync_run():
-            result = _sp.run(args, capture_output=True, timeout=600 if timeout is None else timeout, env=_subprocess_env(), **hidden_process_kwargs())
-            return (
-                result.returncode or 0,
-                _decode_process_output(result.stdout),
-                _decode_process_output(result.stderr),
-            )
-        return await asyncio.to_thread(_sync_run)
+        # A Windows selector loop cannot watch subprocess pipes. Keep ownership
+        # of the child here so cancelling the worker also terminates FFmpeg.
+        child = _sp.Popen(args, stdout=_sp.PIPE, stderr=_sp.PIPE, env=_subprocess_env(), **hidden_process_kwargs())
+        communication = asyncio.create_task(asyncio.to_thread(child.communicate, timeout=600 if timeout is None else timeout))
+        try:
+            stdout, stderr = await asyncio.shield(communication)
+        except (TimeoutExpired, asyncio.CancelledError) as exc:
+            if child.poll() is None:
+                try:
+                    child.kill()
+                except ProcessLookupError:
+                    pass
+            await asyncio.gather(communication, return_exceptions=True)
+            if isinstance(exc, TimeoutExpired):
+                exc.stdout, exc.stderr = await asyncio.to_thread(child.communicate)
+            raise
+        return child.returncode or 0, _decode_process_output(stdout), _decode_process_output(stderr)
 
 
 async def probe_video(video_path: Path) -> VideoMetadata:
@@ -1283,6 +1290,7 @@ async def _probe_concat_inputs(clip_paths: list[Path]) -> list[dict]:
             "-print_format", "json",
             "-show_format",
             "-show_streams",
+            "-show_data_hash", "sha256",
             str(clip_path),
         ])
         if code != 0:
@@ -1310,35 +1318,34 @@ async def _probe_concat_inputs(clip_paths: list[Path]) -> list[dict]:
             "has_video": bool(video_stream),
             "has_audio": bool(audio_stream),
             "duration": max(duration, 0.0),
+            "format_duration": format_duration,
+            "video_duration": video_duration,
+            "audio_duration": audio_duration,
+            "video": video_stream,
+            "audio": audio_stream,
         })
     return inputs
 
 
-async def _concat_filter_reencode(
-    clip_paths: list[Path],
-    output_path: Path,
-) -> None:
-    """Concat inputs after rebuilding independent audio/video timelines.
-
-    The concat demuxer keeps packet timestamps from each source. That is
-    unsafe when AAC inputs switch sample rates/time bases, so each input is
-    decoded and reset before the concat filter sees it.
-    """
-    input_info = await _probe_concat_inputs(clip_paths)
-    if not input_info or not all(item["has_video"] for item in input_info):
-        raise RuntimeError("concat inputs must all contain a video stream")
-
-    has_any_audio = any(item["has_audio"] for item in input_info)
+def _concat_filter_args(clip_paths: list[Path], input_info: list[dict], *, cuda_decoding: bool = False,
+                        force_audio: bool = False) -> tuple[list[str], bool, int | None]:
+    has_any_audio = force_audio or any(item["has_audio"] for item in input_info)
     args: list[str] = [_ffmpeg_cmd(), "-y", "-hide_banner", "-loglevel", "warning"]
     # FFmpeg allocates decode buffers for every input, even though concat consumes
     # the episodes in order. Default per-input thread pools can exhaust memory
     # while NVENC is encoding a large batch.
     decoder_threads = 1 if len(clip_paths) >= 16 else 2 if len(clip_paths) >= 8 else None
+    if cuda_decoding:
+        args.extend(["-xerror", "-init_hw_device", "cuda=lhs:0"])
+        decoder_threads = 1
     if decoder_threads is not None:
         args.extend(["-filter_complex_threads", "2"])
     for clip_path in clip_paths:
         if decoder_threads is not None:
             args.extend(["-threads:v", str(decoder_threads)])
+        if cuda_decoding:
+            args.extend(["-hwaccel", "cuda", "-hwaccel_device", "lhs", "-hwaccel_output_format", "cuda",
+                         "-extra_hw_frames", "4"])
         args.extend(["-i", str(clip_path)])
 
     filter_parts: list[str] = []
@@ -1346,9 +1353,10 @@ async def _concat_filter_reencode(
     audio_labels: list[str] = []
     for index, info in enumerate(input_info):
         video_label = f"v{index}"
-        filter_parts.append(
-            f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[{video_label}]"
-        )
+        video_filter = f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS"
+        if not cuda_decoding:
+            video_filter += ",format=yuv420p"
+        filter_parts.append(f"{video_filter}[{video_label}]")
         video_labels.append(f"[{video_label}]")
 
         if not has_any_audio:
@@ -1387,65 +1395,200 @@ async def _concat_filter_reencode(
     if has_any_audio:
         args.extend(["-map", "[aout]"])
 
-    from app.media.gpu_accel import encoder_attempts, encoder_name
+    return args, has_any_audio, decoder_threads
+
+
+async def _run_concat_with_progress(
+    command: list[str], duration: float, timeout: int, encoder: str, *, offset: float = 0.0, total: float | None = None,
+) -> Tuple[int, str, str]:
+    callback = concat_progress_callback.get()
+    if callback is None:
+        return await run_cmd(command, timeout=timeout)
+    total = duration if total is None else total
+    with TemporaryDirectory(prefix="lhs-concat-progress-") as progress_dir:
+        progress_path = Path(progress_dir) / "ffmpeg.txt"
+        worker = asyncio.create_task(run_cmd(
+            [command[0], "-progress", str(progress_path), *command[1:]], timeout=timeout,
+        ))
+        last = 0.0
+        started = time.monotonic()
+        try:
+            while not worker.done():
+                await asyncio.wait({worker}, timeout=3)
+                if progress_path.is_file():
+                    try:
+                        with progress_path.open("rb") as stream:
+                            stream.seek(max(0, progress_path.stat().st_size - 4096))
+                            lines = stream.read().splitlines()
+                    except OSError:
+                        lines = []
+                    values = [int(line[12:]) for line in lines
+                              if line.startswith(b"out_time_us=") and line[12:].isdigit()]
+                    if values:
+                        last = max(last, max(values) / 1_000_000)
+                done = min(total, offset + last)
+                percent = 72 + min(27, 27 * done / max(1, total))
+                await callback(percent, f"合并 {encoder} · {done:.0f}/{total:.0f} 秒 · 当前段已耗时 {time.monotonic()-started:.0f}s")
+            return await worker
+        finally:
+            if not worker.done():
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+
+def _concat_encode_output(codec: str, has_audio: bool, output_path: Path, *, decoder_threads: int | None,
+                          cuda_decoding: bool = False) -> list[str]:
     from app.media.video_commands import _video_encode_args
 
+    args = _video_encode_args(codec)
+    if decoder_threads is not None and codec == "cpu":
+        args.extend(["-threads:v", "4"])
+    if cuda_decoding:
+        # Avoid reordered DTS across independently encoded batches.
+        args.extend(["-bf", "0"])
+    args.extend(["-fps_mode:v", "vfr", "-enc_time_base:v", "1:90000"])
+    if has_audio:
+        args.extend(["-c:a", "aac", "-ar", "48000", "-ac", "2"])
+    else:
+        args.append("-an")
+    return [*args, "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(output_path)]
+
+
+def _concat_list(list_path: Path, paths: list[Path]) -> None:
+    quoted = [p.absolute().as_posix().replace("'", "'\\''") for p in paths]
+    list_path.write_text("".join(f"file '{path}'\n" for path in quoted), encoding="utf-8")
+
+
+def _check_nvdec_timestamps(stderr: str) -> None:
+    lowered = stderr.lower()
+    if any(marker in lowered for marker in (
+        "invalid dts", "non-monoton", "failed setup for format cuda", "error while decoding",
+        "error submitting a packet", "timestamp discontinuity", "queue input is backward",
+    )):
+        raise RuntimeError("FFmpeg reported an unsafe media timeline or failed GPU decode: " + stderr[-2000:])
+
+
+def _concat_stream_identity(info: dict) -> tuple:
+    video, audio = info["video"], info["audio"]
+    return (
+        tuple(video.get(key) for key in ("codec_name", "width", "height", "pix_fmt", "time_base", "extradata_hash")),
+        tuple(audio.get(key) for key in ("codec_name", "sample_rate", "channels", "time_base", "extradata_hash")),
+    )
+
+
+async def _try_nvdec_concat_batches(clip_paths: list[Path], input_info: list[dict], output_path: Path) -> bool:
+    from app.media.gpu_accel import video_accel_capabilities
+
+    video_specs = {(v.get("codec_name"), v.get("width"), v.get("height"), v.get("pix_fmt"))
+                   for item in input_info for v in [item.get("video", {})]}
+    if len(video_specs) != 1:
+        return False
+    codec, width, height, pixel_format = video_specs.pop()
+    if codec != "h264" or pixel_format != "yuv420p" or not width or not height or width * height > 2_100_000:
+        return False
+    caps = video_accel_capabilities()
+    if not (caps.nvdec_h264 and caps.nvenc_h264):
+        return False
+
+    total = sum(item["duration"] for item in input_info)
+    if total <= 0.0 or any(item["duration"] <= 0.0 for item in input_info):
+        return False
+    has_audio = any(item["has_audio"] for item in input_info)
+    started = time.monotonic()
+    batch_size = 8
+    logger.info("concat_nvdec_batches_start", inputs=len(clip_paths), batch_size=batch_size, expected_duration_sec=round(total, 3))
+    try:
+        with TemporaryDirectory(dir=output_path.parent, prefix=".concat-nvdec-") as work_dir:
+            work = Path(work_dir)
+            batches: list[Path] = []
+            stream_identity = None
+            expected_elapsed = actual_elapsed = 0.0
+            total_frames = 0
+            for index in range(0, len(clip_paths), batch_size):
+                batch_paths = clip_paths[index:index + batch_size]
+                batch_inputs = input_info[index:index + batch_size]
+                batch_file = work / f"batch-{index // batch_size:03d}.mp4"
+                duration = sum(item["duration"] for item in batch_inputs)
+                args, _, threads = _concat_filter_args(batch_paths, batch_inputs, cuda_decoding=True, force_audio=has_audio)
+                args.extend(_concat_encode_output("nvenc", has_audio, batch_file,
+                                                  decoder_threads=threads, cuda_decoding=True))
+                code, _, stderr = await _run_concat_with_progress(
+                    args, duration, max(120, int(duration * 2)), "NVDEC + NVENC", offset=expected_elapsed, total=total,
+                )
+                if code != 0 or not batch_file.is_file():
+                    raise RuntimeError("GPU batch failed: " + stderr[-2500:])
+                _check_nvdec_timestamps(stderr)
+                info = (await _probe_concat_inputs([batch_file]))[0]
+                signature = _concat_stream_identity(info)
+                if not info["video"].get("extradata_hash") or (has_audio and not info["audio"].get("extradata_hash")):
+                    raise RuntimeError("GPU batch has no codec headers for safe stream-copy")
+                if stream_identity is not None and signature != stream_identity:
+                    raise RuntimeError("GPU batches have different stream configurations")
+                stream_identity = signature
+                input_frames = [int(item["video"].get("nb_frames") or 0) for item in batch_inputs]
+                output_frames = int(info["video"].get("nb_frames") or 0)
+                if not output_frames or (all(input_frames) and output_frames != sum(input_frames)):
+                    raise RuntimeError(f"GPU batch frame count differs: {sum(input_frames)} -> {output_frames}")
+                total_frames += output_frames
+                expected_elapsed += duration
+                actual_elapsed += info["format_duration"]
+                if (abs(actual_elapsed - expected_elapsed) > 0.25
+                        or abs(info["video_duration"] - duration) > 0.25
+                        or (has_audio and abs(info["audio_duration"] - duration) > 0.25)):
+                    raise RuntimeError(f"GPU batch duration differs: {expected_elapsed:.3f}s vs {actual_elapsed:.3f}s")
+                batches.append(batch_file)
+                logger.info("concat_nvdec_batch_done", batch=len(batches), episodes=index + len(batch_paths),
+                            frames=output_frames, expected_duration_sec=round(duration, 3))
+
+            list_path = work / "batches.ffconcat"
+            _concat_list(list_path, batches)
+            combined = work / "joined.mp4"
+            code, _, stderr = await run_cmd([
+                _ffmpeg_cmd(), "-y", "-hide_banner", "-loglevel", "warning", "-xerror", "-f", "concat", "-safe", "0",
+                "-i", str(list_path), "-c", "copy", "-movflags", "+faststart", str(combined),
+            ], timeout=max(120, int(total / 4)))
+            if code != 0 or not combined.is_file():
+                raise RuntimeError("GPU batch join failed: " + stderr[-2500:])
+            _check_nvdec_timestamps(stderr)
+            joined = (await _probe_concat_inputs([combined]))[0]
+            if (int(joined["video"].get("nb_frames") or 0) != total_frames
+                    or abs(joined["video_duration"] - total) > 0.25
+                    or (has_audio and abs(joined["audio_duration"] - total) > 0.25)):
+                raise RuntimeError("Combined GPU batches have an inconsistent frame count or duration")
+            combined.replace(output_path)
+            logger.info("concat_nvdec_batches_done", inputs=len(clip_paths), batches=len(batches), frames=total_frames,
+                        elapsed_sec=round(time.monotonic() - started, 2), encoder="h264_nvenc", decoder="nvdec")
+            return True
+    except (OSError, RuntimeError, ValueError, TimeoutExpired) as exc:
+        logger.warning("concat_nvdec_batches_fallback", inputs=len(clip_paths), reason=str(exc)[:2500])
+        return False
+
+
+async def _concat_filter_reencode(clip_paths: list[Path], output_path: Path) -> None:
+    """Rebuild independent audio/video timelines before joining mixed inputs."""
+    from app.media.gpu_accel import encoder_attempts, encoder_name
+
+    input_info = await _probe_concat_inputs(clip_paths)
+    if not input_info or not all(item["has_video"] for item in input_info):
+        raise RuntimeError("concat inputs must all contain a video stream")
+    codecs = encoder_attempts()
+    if len(clip_paths) >= 8 and "nvenc" in codecs and await _try_nvdec_concat_batches(clip_paths, input_info, output_path):
+        return
+
+    args, has_audio, decoder_threads = _concat_filter_args(clip_paths, input_info)
     duration = sum(item["duration"] for item in input_info)
     timeout = max(180, min(3600, int(duration * 2)))
-    codecs = encoder_attempts()
     last_error = ""
     for attempt, codec in enumerate(codecs, 1):
         output_path.unlink(missing_ok=True)
-        cmd = list(args)
-        cmd.extend(_video_encode_args(codec))
-        if decoder_threads is not None and codec == "cpu":
-            cmd.extend(["-threads:v", "4"])
-        # The concat filter can emit VFR with a 1 MHz time base. Preserve
-        # its timestamps instead of letting MP4/FFmpeg duplicate to CFR.
-        cmd.extend(["-fps_mode:v", "vfr", "-enc_time_base:v", "1:90000"])
-        if has_any_audio:
-            cmd.extend(["-c:a", "aac", "-ar", "48000", "-ac", "2"])
-        else:
-            cmd.append("-an")
-        cmd.extend([
-            "-avoid_negative_ts", "make_zero",
-            "-movflags", "+faststart",
-            str(output_path),
-        ])
+        command = [*args, *_concat_encode_output(codec, has_audio, output_path, decoder_threads=decoder_threads)]
         started = time.monotonic()
         fields = dict(output=str(output_path), encoder=encoder_name(codec), inputs=len(clip_paths),
                       attempt=attempt, expected_duration_sec=round(duration, 3), fps_mode="vfr",
                       decoder_threads_per_input=decoder_threads)
         logger.info("concat_filter_reencode_start", **fields, timeout_sec=timeout)
         try:
-            callback = concat_progress_callback.get()
-            if callback is None:
-                code, _, stderr = await run_cmd(cmd, timeout=timeout)
-            else:
-                with TemporaryDirectory(prefix="lhs-concat-progress-") as progress_dir:
-                    progress_path = Path(progress_dir) / "ffmpeg.txt"
-                    worker = asyncio.create_task(run_cmd(
-                        [cmd[0], "-progress", str(progress_path), *cmd[1:]], timeout=timeout,
-                    ))
-                    last = 0.0
-                    try:
-                        while not worker.done():
-                            await asyncio.wait({worker}, timeout=3)
-                            if progress_path.is_file():
-                                with progress_path.open("rb") as stream:
-                                    stream.seek(max(0, progress_path.stat().st_size - 4096))
-                                    lines = stream.read().splitlines()
-                                values = [int(line[12:]) for line in lines
-                                          if line.startswith(b"out_time_us=") and line[12:].isdigit()]
-                                if values:
-                                    last = max(last, max(values) / 1_000_000)
-                            percent = 72 + min(27, 27 * last / max(1, duration))
-                            await callback(percent, f"合并 {fields['encoder']} · {last:.0f}/{duration:.0f} 秒 · 已耗时 {time.monotonic()-started:.0f}s")
-                        code, _, stderr = await worker
-                    finally:
-                        if not worker.done():
-                            worker.cancel()
-                            await asyncio.gather(worker, return_exceptions=True)
+            code, _, stderr = await _run_concat_with_progress(command, duration, timeout, fields["encoder"])
         except TimeoutExpired as exc:
             output_path.unlink(missing_ok=True)
             code = None
@@ -1455,11 +1598,8 @@ async def _concat_filter_reencode(
             logger.info("concat_filter_reencode_done", **fields, elapsed_sec=elapsed)
             return
         last_error = (stderr or "ffmpeg concat filter produced no usable output")[-4000:]
-        logger.warning(
-            "concat_filter_reencode_failed", **fields, elapsed_sec=elapsed,
-            returncode=code, next_encoder=encoder_name(codecs[attempt]) if attempt < len(codecs) else None,
-            error=last_error,
-        )
+        logger.warning("concat_filter_reencode_failed", **fields, elapsed_sec=elapsed, returncode=code,
+                       next_encoder=encoder_name(codecs[attempt]) if attempt < len(codecs) else None, error=last_error)
 
     output_path.unlink(missing_ok=True)
     raise RuntimeError(f"ffmpeg concat filter failed: {last_error}")
@@ -1472,43 +1612,23 @@ async def _concat_demuxer(
     force_reencode: bool = False,
 ) -> None:
     """使用 FFmpeg concat demuxer 拼接（要求片段编码一致）。"""
-    list_path = output_path.parent / "_concat_list.txt"
-    try:
-        lines = []
-        for p in clip_paths:
-            safe_path = str(p).replace("\\", "/")
-            lines.append(f"file '{safe_path}'")
-        list_path.write_text("\n".join(lines), encoding="utf-8")
+    rebuild_timestamps = force_reencode or await _concat_requires_timestamp_rebuild(clip_paths)
+    if not rebuild_timestamps:
+        rebuild_timestamps = await _concat_requires_audio_rebuild(clip_paths)
+    if rebuild_timestamps:
+        await _concat_filter_reencode(clip_paths, output_path)
+        return
 
-        rebuild_timestamps = force_reencode or await _concat_requires_timestamp_rebuild(clip_paths)
-        if not rebuild_timestamps:
-            rebuild_timestamps = await _concat_requires_audio_rebuild(clip_paths)
-        if rebuild_timestamps:
-            await _concat_filter_reencode(clip_paths, output_path)
-            return
-
-        code = 1
-        stderr = ""
-        if not rebuild_timestamps:
-            # 先尝试流拷贝（快速）
-            code, _, stderr = await run_cmd([
-                _ffmpeg_cmd(),
-                "-y",
-                "-f", "concat",
-                "-safe", "0",
-                "-i", str(list_path),
-                "-c", "copy",
-                "-movflags", "+faststart",
-                str(output_path),
-            ])
-        if code != 0 or not output_path.exists():
-            # A demuxer copy can fail even when the inputs look compatible.
-            # Rebuild each input timeline independently instead of filtering
-            # the already-corrupted demuxer output.
-            await _concat_filter_reencode(clip_paths, output_path)
-    finally:
-        if list_path.exists():
-            list_path.unlink()
+    with TemporaryDirectory(dir=output_path.parent, prefix=".concat-list-") as work:
+        list_path = Path(work) / "sources.ffconcat"
+        _concat_list(list_path, clip_paths)
+        code, _, _ = await run_cmd([
+            _ffmpeg_cmd(), "-y", "-f", "concat", "-safe", "0", "-i", str(list_path),
+            "-c", "copy", "-movflags", "+faststart", str(output_path),
+        ])
+    if code != 0 or not output_path.exists() or output_path.stat().st_size == 0:
+        # Rebuild each input timeline if stream-copy did not produce a usable file.
+        await _concat_filter_reencode(clip_paths, output_path)
 
 
 async def _repair_concat_timeline(
@@ -1684,21 +1804,26 @@ async def _extract_pcm_audio(video_path: Path, start_sec: float, duration_sec: f
         raise RuntimeError(f"ffmpeg PCM extract failed: {stderr[:300]}")
 
 
-async def _detect_audio_overlap(ep_prev: Path, ep_next: Path, buffer_sec: float = 10.0) -> float:
+async def _detect_audio_overlap(
+    ep_prev: Path, ep_next: Path, buffer_sec: float = 10.0, prev_duration: float | None = None,
+) -> float:
     """
     检测相邻两集之间的音频重叠（片尾重复）。
     返回重叠的秒数（即 ep_next 开头需要裁剪的量）。0.0 表示无重叠。
     """
     import tempfile
 
+    if buffer_sec <= 0:
+        return 0.0
     tmp_dir = Path(tempfile.mkdtemp(prefix="ai_clipper_overlap_"))
     try:
         prev_pcm = tmp_dir / "prev_tail.pcm"
         next_pcm = tmp_dir / "next_head.pcm"
 
         # 提取前集末尾 buffer_sec 秒
-        prev_meta = await probe_video(ep_prev)
-        prev_start = max(0.0, prev_meta.duration_sec - buffer_sec)
+        if prev_duration is None:
+            prev_duration = (await probe_video(ep_prev)).duration_sec
+        prev_start = max(0.0, prev_duration - buffer_sec)
         await _extract_pcm_audio(ep_prev, prev_start, buffer_sec, prev_pcm)
 
         # 提取后集开头 buffer_sec 秒
@@ -1726,20 +1851,27 @@ async def _detect_audio_overlap(ep_prev: Path, ep_next: Path, buffer_sec: float 
             corr_len = min(int(buffer_sec * 16000), len(next_data))
             search_region = next_data[:corr_len]
 
-            correlation = np.correlate(search_region, template, mode="valid")
-            if len(correlation) == 0:
+            if len(search_region) < template_len:
                 return 0.0
-
-            max_corr = np.max(np.abs(correlation))
-            # 自相关归一化：模板与自身的能量
             template_energy = np.sum(template ** 2)
             if template_energy < 1e-8:
                 return 0.0
-            normalized_corr = max_corr / np.sqrt(template_energy * np.sum(search_region[:len(template)] ** 2) + 1e-8)
+            denominator = np.sqrt(template_energy * np.sum(search_region[:template_len] ** 2) + 1e-8)
+            fft_size = 1 << (len(search_region) + template_len - 2).bit_length()
+            correlation = np.fft.irfft(
+                np.fft.rfft(search_region, fft_size) * np.conj(np.fft.rfft(template, fft_size)), fft_size,
+            )[: len(search_region) - template_len + 1]
+            peaks = np.abs(correlation)
+            max_corr = peaks.max()
+            normalized_corr = max_corr / denominator
+            # Borderline thresholds and tied peaks keep the direct calculation's result.
+            if abs(normalized_corr - 0.7) < 1e-4 or (normalized_corr > 0.7
+                    and np.count_nonzero(peaks >= max_corr * (1 - 1e-6)) > 1):
+                peaks = np.abs(np.correlate(search_region, template, mode="valid"))
+                normalized_corr = peaks.max() / denominator
 
             if normalized_corr > 0.7:
-                # 找到峰值位置
-                peak_idx = np.argmax(np.abs(correlation))
+                peak_idx = peaks.argmax()
                 # peak_idx 对应后集中模板开始的位置
                 # 重叠时间 = (template_len - peak_idx) / sample_rate
                 # 但更合理的理解：后集从 peak_idx 开始与前集末尾 template_len 匹配
@@ -1761,7 +1893,9 @@ async def _detect_audio_overlap(ep_prev: Path, ep_next: Path, buffer_sec: float 
     return 0.0
 
 
-async def _detect_freeze_at_end(ep_path: Path, tail_sec: float = 5.0) -> float:
+async def _detect_freeze_at_end(
+    ep_path: Path, tail_sec: float = 5.0, *, duration_sec: float | None = None,
+) -> float:
     """
     检测视频末尾的定格画面（慢放/静止）。
     返回定格的秒数。0.0 表示无定格。
@@ -1770,12 +1904,13 @@ async def _detect_freeze_at_end(ep_path: Path, tail_sec: float = 5.0) -> float:
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="ai_clipper_freeze_"))
     try:
-        meta = await probe_video(ep_path)
-        if meta.duration_sec < tail_sec + 1.0:
+        if duration_sec is None:
+            duration_sec = (await probe_video(ep_path)).duration_sec
+        if duration_sec < tail_sec + 1.0:
             return 0.0
 
         # 提取末尾 tail_sec 秒的帧（1fps）
-        start_sec = meta.duration_sec - tail_sec
+        start_sec = duration_sec - tail_sec
         code, _, stderr = await run_cmd([
             _ffmpeg_cmd(),
             "-y",
@@ -1783,6 +1918,7 @@ async def _detect_freeze_at_end(ep_path: Path, tail_sec: float = 5.0) -> float:
             "-i", str(ep_path),
             "-vframes", str(int(tail_sec) + 1),
             "-vf", "fps=1",
+            "-compression_level", "1",
             str(tmp_dir / "frame_%03d.png"),
         ])
         if code != 0:
@@ -1853,10 +1989,8 @@ async def smart_concat(
         return [(0.0, meta.duration_sec, 1)]
 
     # Step 1: 探测每集时长
-    durations = []
-    for p in episode_paths:
-        meta = await probe_video(p)
-        durations.append(meta.duration_sec)
+    metadata = [await probe_video(path) for path in episode_paths]
+    durations = [item.duration_sec for item in metadata]
     logger.info(
         "smart_concat_source_durations",
         episodes=len(episode_paths),
@@ -1869,16 +2003,31 @@ async def smart_concat(
     trim_starts = [0.0] * len(episode_paths)   # 每集开头裁剪秒数
     trim_ends = [0.0] * len(episode_paths)      # 每集末尾裁剪秒数
 
-    for i in range(len(episode_paths) - 1):
-        overlap = await _detect_audio_overlap(episode_paths[i], episode_paths[i + 1], overlap_buffer_sec)
-        if overlap > 0:
-            trim_starts[i + 1] = overlap
-            logger.info("smart_concat_overlap", ep=i + 1, ep_next=i + 2, overlap_sec=overlap)
+    async def inspect_join(index: int) -> tuple[float, float]:
+        overlap = 0.0
+        if metadata[index].audio_codec and metadata[index + 1].audio_codec:
+            overlap = await _detect_audio_overlap(episode_paths[index], episode_paths[index + 1],
+                                                  overlap_buffer_sec, durations[index])
+        freeze = await _detect_freeze_at_end(episode_paths[index], tail_sec=5.0, duration_sec=durations[index])
+        return overlap, freeze
 
-        freeze = await _detect_freeze_at_end(episode_paths[i], tail_sec=5.0)
-        if freeze > 0:
-            trim_ends[i] = freeze
-            logger.info("smart_concat_freeze", ep=i + 1, freeze_sec=freeze)
+    for first in range(0, len(episode_paths) - 1, 2):
+        tasks = [asyncio.create_task(inspect_join(index))
+                 for index in range(first, min(first + 2, len(episode_paths) - 1))]
+        try:
+            joins = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for index, (overlap, freeze) in enumerate(joins, first):
+            if overlap > 0:
+                trim_starts[index + 1] = overlap
+                logger.info("smart_concat_overlap", ep=index + 1, ep_next=index + 2, overlap_sec=overlap)
+            if freeze > 0:
+                trim_ends[index] = freeze
+                logger.info("smart_concat_freeze", ep=index + 1, freeze_sec=freeze)
 
     # Fast path: when the smart probes did not request any trimming, concat
     # the original episodes directly.  The previous implementation first
@@ -1955,9 +2104,8 @@ async def smart_concat(
                     "-avoid_negative_ts", "make_zero",
                     str(trimmed),
                 ])
-            if code != 0 or not trimmed.exists():
-                logger.warning("smart_concat_trim_failed", ep=i + 1, error=stderr[:200])
-                continue
+            if code != 0 or not trimmed.is_file() or trimmed.stat().st_size == 0:
+                raise RuntimeError(f"episode {i + 1} could not be trimmed: {stderr[-1200:]}")
 
             trimmed_paths.append(trimmed)
             trimmed_expected_duration += effective_duration
