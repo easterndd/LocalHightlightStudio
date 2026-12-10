@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .frame_sampling import FrameSampler, open_sampling_capture
+from .frame_sampling import open_sampling_capture
 
 
 def detect_visual_tail(video_path: str | Path, sample_seconds: float = 0.25) -> dict:
@@ -28,10 +28,10 @@ def detect_visual_tail(video_path: str | Path, sample_seconds: float = 0.25) -> 
             return result
         step = max(1, int(fps * sample_seconds))
         frames = []
-        sampler = FrameSampler(cap, fps)
         try:
             for index in range(0, total, step):
-                ok, frame = sampler.read(index)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, index)
+                ok, frame = cap.read()
                 if ok:
                     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                     frames.append((index / fps, cv2.resize(gray, (64, 36))))

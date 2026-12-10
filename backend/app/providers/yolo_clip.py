@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from app.core.logging import get_logger
-from app.media.frame_sampling import FrameSampler, open_sampling_capture
+from app.media.frame_sampling import open_sampling_capture
 from app.core.model_paths import clip_available, clip_weights_path, yolo_available, yolo_weights_path
 from app.core.settings import settings
 from app.media.scene_detect import SceneSegment
@@ -147,7 +147,6 @@ def analyze_scenes(
         return events, embeddings
 
     fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
-    sampler = FrameSampler(capture, fps)
 
     # 模型加载（带耗时日志）——这是诊断卡死的关键环节之一
     t0 = time.perf_counter()
@@ -205,7 +204,8 @@ def analyze_scenes(
         )
         for sample_index, ts in enumerate(sample_points):
             t0 = time.perf_counter()
-            ok, frame = sampler.read(int(ts * fps))
+            capture.set(cv2.CAP_PROP_POS_FRAMES, int(ts * fps))
+            ok, frame = capture.read()
             t_decode_total += time.perf_counter() - t0
             if not ok:
                 logger.warning("vision_frame_read_failed", ts=round(ts, 2))
