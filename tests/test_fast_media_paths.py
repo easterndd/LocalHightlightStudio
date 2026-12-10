@@ -153,6 +153,40 @@ def test_concat_filter_reencode_falls_back_to_cpu(monkeypatch, tmp_path):
     assert "concat=n=2:v=1:a=1" in filter_graph
 
 
+def test_long_mixed_concat_limits_each_decoder_and_preserves_vfr(monkeypatch, tmp_path):
+    from app.media import gpu_accel
+
+    clips = [tmp_path / f"episode-{index}.mp4" for index in range(36)]
+    output = tmp_path / "merged.mp4"
+    calls = []
+
+    async def fake_probe(paths):
+        return [{"has_video": True, "has_audio": True, "duration": 1.0} for _ in paths]
+
+    async def fake_run(args, *, timeout=None):
+        calls.append(args)
+        if args[args.index("-c:v") + 1] == "h264_nvenc":
+            return 1, "", "Failed to allocate packet"
+        output.write_bytes(b"test media")
+        return 0, "", ""
+
+    monkeypatch.setattr(gpu_accel, "encoder_attempts", lambda: ["nvenc", "cpu"])
+    monkeypatch.setattr(ffmpeg_utils, "_probe_concat_inputs", fake_probe)
+    monkeypatch.setattr(ffmpeg_utils, "run_cmd", fake_run)
+    asyncio.run(ffmpeg_utils._concat_filter_reencode(clips, output))
+
+    assert [args[args.index("-c:v") + 1] for args in calls] == ["h264_nvenc", "libx264"]
+    for args in calls:
+        assert args[args.index("-filter_complex_threads") + 1] == "2"
+        for index, argument in enumerate(args):
+            if argument == "-i":
+                assert args[index - 2 : index] == ["-threads:v", "1"]
+        assert args[args.index("-fps_mode:v") + 1] == "vfr"
+        assert "-shortest" not in args
+    cpu_options = calls[-1][calls[-1].index("libx264") + 1 :]
+    assert cpu_options[cpu_options.index("-threads:v") + 1] == "4"
+
+
 def test_smart_concat_uses_original_episodes_when_no_trim_is_required(monkeypatch, tmp_path):
     episodes = [tmp_path / "01.mp4", tmp_path / "02.mp4"]
     output = tmp_path / "joined.mp4"

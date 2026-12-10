@@ -1330,7 +1330,15 @@ async def _concat_filter_reencode(
 
     has_any_audio = any(item["has_audio"] for item in input_info)
     args: list[str] = [_ffmpeg_cmd(), "-y", "-hide_banner", "-loglevel", "warning"]
+    # FFmpeg allocates decode buffers for every input, even though concat consumes
+    # the episodes in order. Default per-input thread pools can exhaust memory
+    # while NVENC is encoding a large batch.
+    decoder_threads = 1 if len(clip_paths) >= 16 else 2 if len(clip_paths) >= 8 else None
+    if decoder_threads is not None:
+        args.extend(["-filter_complex_threads", "2"])
     for clip_path in clip_paths:
+        if decoder_threads is not None:
+            args.extend(["-threads:v", str(decoder_threads)])
         args.extend(["-i", str(clip_path)])
 
     filter_parts: list[str] = []
@@ -1390,6 +1398,8 @@ async def _concat_filter_reencode(
         output_path.unlink(missing_ok=True)
         cmd = list(args)
         cmd.extend(_video_encode_args(codec))
+        if decoder_threads is not None and codec == "cpu":
+            cmd.extend(["-threads:v", "4"])
         # The concat filter can emit VFR with a 1 MHz time base. Preserve
         # its timestamps instead of letting MP4/FFmpeg duplicate to CFR.
         cmd.extend(["-fps_mode:v", "vfr", "-enc_time_base:v", "1:90000"])
@@ -1404,7 +1414,8 @@ async def _concat_filter_reencode(
         ])
         started = time.monotonic()
         fields = dict(output=str(output_path), encoder=encoder_name(codec), inputs=len(clip_paths),
-                      attempt=attempt, expected_duration_sec=round(duration, 3), fps_mode="vfr")
+                      attempt=attempt, expected_duration_sec=round(duration, 3), fps_mode="vfr",
+                      decoder_threads_per_input=decoder_threads)
         logger.info("concat_filter_reencode_start", **fields, timeout_sec=timeout)
         try:
             callback = concat_progress_callback.get()
