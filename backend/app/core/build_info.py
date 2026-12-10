@@ -11,4 +11,4 @@ BUILD_FLAVOR = "development"
 PRODUCT_ID = "local-highlight-studio"
 LICENSE_FORMAT_VERSION = 1
 LICENSE_KEY_ID = "ed25519-2026-01"
-APP_VERSION = "1.1.8"
+APP_VERSION = "1.1.9"
