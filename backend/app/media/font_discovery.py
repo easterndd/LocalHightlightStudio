@@ -5,6 +5,7 @@
 import json
 import os
 import struct
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -35,6 +36,8 @@ FALLBACK_FONTS = (
     "SimSun",
     "宋体",
     "Arial",
+    "Tahoma",
+    "Leelawadee UI",
 )
 
 CJK_COMPATIBILITY_SAMPLE = "剧情纯属虚构 请勿模仿致命考场"
@@ -102,7 +105,7 @@ def _table_offset(handle, font_offset: int, table_tag: bytes) -> Optional[int]:
             break
         if row[:4] == table_tag:
             try:
-                return font_offset + struct.unpack(">I", row[8:12])[0]
+                return struct.unpack(">I", row[8:12])[0]
             except struct.error:
                 return None
     return None
@@ -193,7 +196,7 @@ def _font_codepoints(filepath: str) -> Set[int]:
     codepoints: Set[int] = set()
     try:
         with open(filepath, "rb") as handle:
-            for font_offset in _font_offsets(handle):
+            for font_offset in _font_offsets(handle)[:1]:
                 cmap_offset = _table_offset(handle, font_offset, b"cmap")
                 if cmap_offset is None:
                     continue
@@ -324,10 +327,14 @@ def get_font_path(font_family: str) -> str:
 
 
 def font_supports_text(font_family: str, text: str) -> bool:
-    path = get_font_path(font_family)
+    return font_path_supports_text(get_font_path(font_family), text)
+
+
+def font_path_supports_text(path: str, text: str) -> bool:
     if not path or not os.path.isfile(path):
         return False
-    required = {ord(char) for char in str(text or "") if not char.isspace()}
+    required = {ord(char) for char in unicodedata.normalize("NFC", str(text or ""))
+                if not char.isspace() and unicodedata.category(char) != "Cf"}
     if not required:
         return True
     codepoints = _get_codepoints(path)
@@ -342,6 +349,40 @@ def resolve_font_for_text(font_family: str, text: str) -> Tuple[str, str]:
         if font_supports_text(candidate, text):
             return candidate, get_font_path(candidate)
     return requested, get_font_path(requested)
+
+
+def title_font_runs(text: str, preferred: str) -> list[tuple[str, str]]:
+    """Keep punctuation and script-specific letters in fonts that contain them."""
+    if not text or font_path_supports_text(preferred, text):
+        return [(text, preferred)]
+    system = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    candidates = tuple(dict.fromkeys((preferred, *map(str, (
+        system / "tahomabd.ttf", system / "tahoma.ttf", system / "LeelawUI.ttf",
+        system / "arial.ttf", system / "msyh.ttc", system / "simhei.ttf",
+        system / "simsun.ttc",
+    )))))
+    candidates = tuple(path for path in candidates if os.path.isfile(path))
+    full = next((path for path in candidates if font_path_supports_text(path, text)), None)
+    if full:
+        return [(text, full)]
+    body = text.strip("《》")
+    body_font = next((path for path in candidates if font_path_supports_text(path, body)), preferred)
+    candidates = (body_font, *candidates)
+    clusters: list[str] = []
+    for char in text:
+        if clusters and unicodedata.category(char)[0] in {"M", "C"}:
+            clusters[-1] += char
+        else:
+            clusters.append(char)
+    runs: list[tuple[str, str]] = []
+    for cluster in clusters:
+        choices = (runs[-1][1], *candidates) if runs and cluster.isspace() else candidates
+        path = next((path for path in choices if font_path_supports_text(path, cluster)), preferred)
+        if runs and runs[-1][1] == path:
+            runs[-1] = (runs[-1][0] + cluster, path)
+        else:
+            runs.append((cluster, path))
+    return runs
 
 
 def get_font_list(compatible_text: str = "") -> List[str]:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import sys
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -15,6 +16,27 @@ from app.media import ffmpeg_utils
 def test_media_subprocess_obeys_explicit_timeout():
     with pytest.raises(TimeoutExpired):
         asyncio.run(ffmpeg_utils.run_cmd([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.2))
+
+
+def test_concat_reencode_keeps_final_picture_when_last_audio_ends_early(tmp_path):
+    if not ffmpeg_utils.ffmpeg_available():
+        pytest.skip("FFmpeg is required")
+    inputs = [tmp_path / "first.mp4", tmp_path / "last.mp4"]
+    for path, video_seconds, audio_seconds, colour in (
+        (inputs[0], 2, 2, "red"), (inputs[1], 5, 0.5, "blue"),
+    ):
+        subprocess.run([
+            ffmpeg_utils._ffmpeg_cmd(), "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"color={colour}:s=160x90:r=25:d={video_seconds}",
+            "-f", "lavfi", "-i", f"sine=frequency=600:duration={audio_seconds}",
+            "-c:v", "libx264", "-c:a", "aac", str(path),
+        ], check=True, timeout=30)
+
+    output = tmp_path / "concat.mp4"
+    asyncio.run(ffmpeg_utils._concat_filter_reencode(inputs, output))
+    _, video, audio = asyncio.run(ffmpeg_utils._probe_duration_candidates(output))
+    assert video == pytest.approx(7, abs=0.15)
+    assert audio == pytest.approx(7, abs=0.15)
 
 
 @pytest.mark.parametrize("gpu_times_out,cpu_succeeds", [(False, True), (True, True), (False, False)])

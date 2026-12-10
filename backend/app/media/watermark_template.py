@@ -4,6 +4,7 @@
 
 import json
 import math
+import unicodedata
 import os
 import copy
 from dataclasses import dataclass
@@ -12,9 +13,11 @@ from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 try:
+    from .font_discovery import title_font_runs
     from .media_probe import get_video_resolution
     from .utils import _esc
 except ImportError:
+    from font_discovery import title_font_runs
     from media_probe import get_video_resolution
     from utils import _esc
 
@@ -237,7 +240,7 @@ def render_layer_text(layer: Dict, drama_name: Optional[str]) -> str:
     max_length = int(layer.get("max_length") or 0)
     if max_length > 0 and not _is_horizontal_title(layer):
         text = text[:max_length]
-    return text
+    return unicodedata.normalize("NFC", text)
 
 
 def _is_horizontal_title(layer: Dict) -> bool:
@@ -280,6 +283,10 @@ def _wrap_title(text, width, measure, max_lines=3):
             return []
         cut = remaining.rfind(" ", 0, low + 1)
         stop = cut if cut > 0 else low
+        while stop > 0 and unicodedata.category(remaining[stop]).startswith("M"):
+            stop -= 1
+        if not stop:
+            return []
         lines.append(remaining[:stop].rstrip())
         remaining = remaining[stop:].lstrip()
     return lines if not remaining else []
@@ -291,14 +298,20 @@ def title_drawtext_filters(
     *, font_name: str = "",
 ) -> list[str]:
     """Fit a full horizontal title to the frame using the chosen font's glyph widths."""
+    text = " ".join(unicodedata.normalize("NFC", text).split())
+    if not text:
+        return []
+    runs_for = lru_cache(maxsize=256)(lambda line: title_font_runs(line, font_path))
     edge = max(2, round(min(video_width, video_height) * 0.04))
     outline_margin = edge + border_width + 1
     width = max(1, int((video_width - 2 * outline_margin) * 0.97))
     height = max(1, min(video_height - 2 * edge, video_height // 4))
     # Keep the configured size whenever the title fits within three lines.
     for size in range(min(font_size, height), 0, -1):
-        measure = _title_measure(font_path, size)
-        lines = [text] if measure(text.replace("\n", " ")) <= width else _wrap_title(text, width, measure)
+        def measure(line: str) -> float:
+            return sum(_title_measure(path, size)(run) for run, path in runs_for(line))
+
+        lines = [text] if measure(text) <= width else _wrap_title(text, width, measure)
         line_height = math.ceil(size * 1.25) + 2 * border_width
         block_height = line_height * len(lines)
         if lines and block_height <= height:
@@ -311,13 +324,21 @@ def title_drawtext_filters(
     top = max(edge, min(center_y - block_height / 2, video_height - edge - block_height))
     filters = []
     for index, line in enumerate(lines):
-        half_width = math.ceil(measure(line.replace("\n", " ")) / 2) + outline_margin
+        half_width = math.ceil(measure(line) / 2) + outline_margin
         x = max(half_width, min(center_x, video_width - half_width))
         y = round(top + (index + 0.5) * line_height)
-        filters.append(
-            _drawtext_filter(layer, line, x, y, size, border_width, font_path, font_name=font_name)
-            + ":fix_bounds=1"
-        )
+        runs = runs_for(line)
+        if len(runs) == 1:
+            run, path = runs[0]
+            filters.append(_drawtext_filter(layer, run, x, y, size, border_width, path,
+                                            font_name=font_name) + ":fix_bounds=1")
+        else:
+            left = x - measure(line) / 2
+            baseline = y + round(size * 0.32)
+            for run, path in runs:
+                filters.append(_drawtext_filter(layer, run, round(left), baseline, size, border_width,
+                                                path, baseline=True) + ":fix_bounds=1")
+                left += _title_measure(path, size)(run)
     return filters
 
 
@@ -369,13 +390,13 @@ def layer_to_drawtext(
 
 def _drawtext_filter(
     layer: Dict, text: str, center_x: int, center_y: int, font_size: int, border_width: int, font_path: str,
-    *, font_name: str = "",
+    *, font_name: str = "", baseline: bool = False,
 ) -> str:
     color = to_ffmpeg_color(layer.get("color", "#FFFFFF"))
     border_color = to_ffmpeg_color(layer.get("border_color", "#000000"))
     opacity = clamp_float(layer.get("opacity", 1.0), 0.0, 1.0)
-    x_expr = f"{center_x}-text_w/2"
-    y_expr = f"{center_y}-text_h/2"
+    x_expr = str(center_x) if baseline else f"{center_x}-text_w/2"
+    y_expr = f"{center_y}-ascent" if baseline else f"{center_y}-text_h/2"
     font_arg = f"fontfile='{_esc(font_path)}'" if font_path or not font_name else f"font='{_esc(font_name)}'"
     return (
         f"drawtext={font_arg}"

@@ -681,6 +681,7 @@ def _build_drama_overlay_filters(
     stem: str,
     drama_name: str,
     font_path: Path | str | None = None,
+    *, canvas_size: tuple[int, int] = (720, 1280),
 ) -> tuple[str, list[Path]]:
     """
     构造 drawtext 滤镜链，烧入底部 《剧名》+"热播短剧 纯属虚构 请勿模仿"。
@@ -696,12 +697,11 @@ def _build_drama_overlay_filters(
     title_text = f"《{drama_name}》"
     warn_text = _OVERLAY_WARNING_TEXT
 
-    # 用 textfile 而不是 text，避免中文/特殊字符（《》）转义问题
+    from app.media.watermark_template import title_drawtext_filters
+
     output_dir.mkdir(parents=True, exist_ok=True)
     warn_file = output_dir / f"_overlay_warn_{stem}.txt"
-    title_file = output_dir / f"_overlay_title_{stem}.txt"
     warn_file.write_text(warn_text, encoding="utf-8")
-    title_file.write_text(title_text, encoding="utf-8")
 
     # 字体选择
     font = Path(font_path) if font_path else _pick_drama_font(drama_name=drama_name)
@@ -710,23 +710,19 @@ def _build_drama_overlay_filters(
     # 提示语统一用雅黑粗体（识别度高），剧名用 font 选定值
     warn_font = _FONT_YAHEI_BOLD if _FONT_YAHEI_BOLD.exists() else font
 
-    font_e = _ffmpeg_escape_path(font)
     warn_font_e = _ffmpeg_escape_path(warn_font)
     warn_file_e = _ffmpeg_escape_path(warn_file)
-    title_file_e = _ffmpeg_escape_path(title_file)
-
-    # drawtext 滤镜：先画剧名（中等字号，上方），再画提示语（小字号，下方）
-    # 两行均位于视频底部约 84% / 90% 高度
-    vf = (
-        f"drawtext=fontfile='{font_e}':textfile='{title_file_e}':"
-        f"fontsize=h/26:fontcolor=white:bordercolor=black@0.9:borderw=3:"
-        f"shadowcolor=black@0.6:shadowx=2:shadowy=2:"
-        f"x=(w-text_w)/2:y=h*0.84,"
+    width, height = canvas_size
+    size = max(8, height // 26)
+    title_filters = title_drawtext_filters(
+        {}, title_text, width // 2, round(height * 0.84 + size / 2), size, 3, str(font), width, height,
+    )
+    warning_filter = (
         f"drawtext=fontfile='{warn_font_e}':textfile='{warn_file_e}':"
         f"fontsize=h/44:fontcolor=white:bordercolor=black@0.85:borderw=2:"
         f"x=(w-text_w)/2:y=h*0.90"
     )
-    return vf, [warn_file, title_file]
+    return ",".join([*title_filters, warning_filter]), [warn_file]
 
 
 async def render_clip(
@@ -774,6 +770,7 @@ async def render_clip(
         src_h = src_meta.height if src_meta else 0
     except Exception:
         src_w, src_h = 0, 0
+    canvas_size = (src_w, src_h) if src_w > 0 and src_h > 0 else (720, 1280)
     if src_w > 0 and src_h > 0:
         is_portrait_src = src_h > src_w
         if convert_to_portrait:
@@ -791,6 +788,7 @@ async def render_clip(
             # 竖屏：宽<720 则放大到 720×1280
             if src_w < 720:
                 target_w, target_h = 720, 1280
+                canvas_size = (target_w, target_h)
                 from app.media.output_canvas import OutputCanvas, build_output_canvas_filter
 
                 vf_parts.append(
@@ -809,6 +807,7 @@ async def render_clip(
             # 横屏：宽<1280 则放大到 1280×720
             if src_w < 1280:
                 target_w, target_h = 1280, 720
+                canvas_size = (target_w, target_h)
                 from app.media.output_canvas import OutputCanvas, build_output_canvas_filter
 
                 vf_parts.append(
@@ -827,6 +826,7 @@ async def render_clip(
     # 0b. 横屏转竖屏（虚化背景）：split → bg放大模糊 + fg等比缩小 → overlay 居中
     #    输出固定 720×1280 竖屏，后续 drawtext/overlay 都基于此分辨率
     if convert_to_portrait:
+        canvas_size = (720, 1280)
         blur_r = max(0, min(int(blur_strength), 30))
         # 横屏转竖屏滤镜（作为滤镜链第一步，后续 drawtext 接在其后）
         portrait_vf = (
@@ -847,6 +847,7 @@ async def render_clip(
                 stem=output_path.stem,
                 drama_name=overlay_drama_name,
                 font_path=overlay_font_path,
+                canvas_size=canvas_size,
             )
             if vf:
                 vf_parts.append(vf)
@@ -1346,9 +1347,11 @@ async def _concat_filter_reencode(
             continue
         audio_label = f"a{index}"
         if info["has_audio"]:
+            duration = info["duration"]
+            fit_audio = f",apad,atrim=duration={duration:.6f}" if duration > 0 else ""
             filter_parts.append(
                 f"[{index}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
-                f"aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS[{audio_label}]"
+                f"aresample=48000:async=1:first_pts=0{fit_audio},asetpts=PTS-STARTPTS[{audio_label}]"
             )
         else:
             filter_parts.append(
@@ -1395,7 +1398,6 @@ async def _concat_filter_reencode(
         else:
             cmd.append("-an")
         cmd.extend([
-            "-shortest",
             "-avoid_negative_ts", "make_zero",
             "-movflags", "+faststart",
             str(output_path),

@@ -20,6 +20,7 @@ for path in (BACKEND_ROOT, DESKTOP_ROOT):
         sys.path.insert(0, str(path))
 
 from app.media import ffmpeg_utils, watermark_template
+from app.media import font_discovery
 from core.watermark_template_store import WatermarkTemplateStore
 from ui.dialogs import watermark_template_dialog
 
@@ -128,6 +129,35 @@ def test_ffmpeg_drawtext_uses_adjusted_outline_width(monkeypatch):
 
     assert ":borderw=0" in no_outline
     assert ":borderw=1" in thin_outline
+
+
+@pytest.mark.parametrize("title", ["Bị Đuổi Khỏi Nhà, Trở Thành Vua Ngư Biển Sâu",
+                                   "ถูกไล่ออกจากบ้าน กลายเป็นราชาแห่งท้องทะเลลึก"])
+def test_vietnamese_and_thai_title_keep_brackets_and_all_glyphs(tmp_path, title):
+    from PIL import Image
+
+    windows_fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    font = str(windows_fonts / "msyh.ttc")
+    if not ffmpeg_utils.ffmpeg_available() or not Path(font).is_file() or not (windows_fonts / "tahoma.ttf").is_file():
+        pytest.skip("FFmpeg, Microsoft YaHei and Tahoma are required")
+    full_title = f"《{title}》"
+    runs = font_discovery.title_font_runs(full_title, font)
+    assert "".join(text for text, _ in runs) == full_title
+    assert all(font_discovery.font_path_supports_text(path, text) for text, path in runs)
+    assert len(runs) > 1
+
+    graph = ",".join(watermark_template.title_drawtext_filters(
+        _text_layer(color="#FFFFFF"), full_title, 360, 120, 48, 1, font, 720, 1280,
+    ))
+    frame = tmp_path / "title.png"
+    subprocess.run([
+        ffmpeg_utils._ffmpeg_cmd(), "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=black:s=720x1280:r=1", "-vf", graph,
+        "-frames:v", "1", str(frame),
+    ], check=True, timeout=30)
+    with Image.open(frame) as output:
+        left, top, right, bottom = output.convert("RGB").getbbox()
+    assert 0 < left < right < 720 and 0 < top < bottom < 1280
 
 
 @pytest.mark.parametrize("title", ["Don't Save Me, Bad Boy", "  A: 50%; [B] 'C'  "])

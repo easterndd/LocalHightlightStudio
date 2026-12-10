@@ -5,6 +5,7 @@
 import json
 import os
 import struct
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -35,6 +36,8 @@ FALLBACK_FONTS = (
     "SimSun",
     "宋体",
     "Arial",
+    "Tahoma",
+    "Leelawadee UI",
 )
 
 FAST_FALLBACK_FONTS = ["Microsoft YaHei", "SimHei", "SimSun", "Arial"]
@@ -112,7 +115,7 @@ def _table_offset(handle, font_offset: int, table_tag: bytes) -> Optional[int]:
             break
         if row[:4] == table_tag:
             try:
-                return font_offset + struct.unpack(">I", row[8:12])[0]
+                return struct.unpack(">I", row[8:12])[0]
             except struct.error:
                 return None
     return None
@@ -203,7 +206,7 @@ def _font_codepoints(filepath: str) -> Set[int]:
     codepoints: Set[int] = set()
     try:
         with open(filepath, "rb") as handle:
-            for font_offset in _font_offsets(handle):
+            for font_offset in _font_offsets(handle)[:1]:
                 cmap_offset = _table_offset(handle, font_offset, b"cmap")
                 if cmap_offset is None:
                     continue
@@ -359,8 +362,8 @@ def font_supports_text(font_family: str, text: str) -> bool:
     path = get_font_path(font_family)
     if not path or not os.path.isfile(path):
         return False
-    text_value = str(text or "")
-    required = {ord(char) for char in text_value if not char.isspace()}
+    text_value = unicodedata.normalize("NFC", str(text or ""))
+    required = {ord(char) for char in text_value if not char.isspace() and unicodedata.category(char) != "Cf"}
     if not required:
         return True
     try:
