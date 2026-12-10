@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import json
 import base64
+import http.client
 import os
+import ssl
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -49,6 +53,19 @@ def read_local_manifest(install_dir: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _retry_network_read(action):
+    for attempt in range(3):
+        try:
+            return action()
+        except urllib.error.HTTPError as exc:
+            if attempt == 2 or exc.code not in {429, 500, 502, 503, 504}:
+                raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError, ssl.SSLError, http.client.IncompleteRead):
+            if attempt == 2:
+                raise
+        time.sleep(0.5 * (attempt + 1))
+
+
 def fetch_update_feed(url: str, timeout: float = 15.0) -> dict:
     if urllib.parse.urlparse(url).scheme != "https":
         raise ValueError("更新服务必须使用 HTTPS")
@@ -56,10 +73,13 @@ def fetch_update_feed(url: str, timeout: float = 15.0) -> dict:
     if not public_key:
         raise ValueError("此版本尚未配置更新签名公钥")
     request = urllib.request.Request(url, headers={"User-Agent": "LocalHighlightStudio-Updater/1"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        if urllib.parse.urlparse(response.geturl()).scheme != "https":
-            raise ValueError("更新服务重定向到了非 HTTPS 地址")
-        payload = response.read(2 * 1024 * 1024 + 1)
+    def read_feed() -> bytes:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if urllib.parse.urlparse(response.geturl()).scheme != "https":
+                raise ValueError("更新服务重定向到了非 HTTPS 地址")
+            return response.read(2 * 1024 * 1024 + 1)
+
+    payload = _retry_network_read(read_feed)
     if len(payload) > 2 * 1024 * 1024:
         raise ValueError("update feed is unexpectedly large")
     envelope = json.loads(payload.decode("utf-8"))
@@ -157,7 +177,7 @@ def download_update(feed_url: str, update: ComponentUpdate, timeout: float = 120
 
     if matches(target):
         return target
-    try:
+    def transfer() -> None:
         with urllib.request.urlopen(request, timeout=timeout) as response, temporary.open("wb") as output:
             if urllib.parse.urlparse(response.geturl()).scheme != "https":
                 raise ValueError("更新文件重定向到了非 HTTPS 地址")
@@ -167,6 +187,9 @@ def download_update(feed_url: str, update: ComponentUpdate, timeout: float = 120
                 if remaining < 0:
                     raise ValueError("download exceeds declared update size")
                 output.write(chunk)
+
+    try:
+        _retry_network_read(transfer)
         if not matches(temporary):
             raise ValueError("downloaded update size or SHA256 does not match feed")
         os.replace(temporary, target)

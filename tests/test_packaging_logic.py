@@ -336,6 +336,7 @@ def test_signed_delta_rejects_tampering_and_only_replaces_changed_files(monkeypa
             return "https://github.com/example/releases/releases/latest/download/release-feed.json"
 
     monkeypatch.setattr(update_manager, "_update_trust", lambda: {"public_key": public_key})
+    monkeypatch.setattr(update_manager.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(update_manager.urllib.request, "urlopen", lambda *args, **kwargs: Response(envelope))
     feed = update_manager.fetch_update_feed("https://github.com/example/releases/feed")
     [change] = update_manager.available_updates(baseline, feed)
@@ -355,7 +356,15 @@ def test_signed_delta_rejects_tampering_and_only_replaces_changed_files(monkeypa
     with pytest.raises(ValueError, match="SHA256"):
         update_manager.download_update("https://github.com/example/releases/feed", change)
     assert not destination.exists() and not destination.with_suffix(".zip.part").exists()
-    monkeypatch.setattr(update_manager.urllib.request, "urlopen", lambda *a, **k: Response(package_data))
+    attempts = iter((URLError("transient TLS interruption"), Response(package_data)))
+
+    def interrupted_once(*_args, **_kwargs):
+        response = next(attempts)
+        if isinstance(response, URLError):
+            raise response
+        return response
+
+    monkeypatch.setattr(update_manager.urllib.request, "urlopen", interrupted_once)
     assert update_manager.download_update("https://github.com/example/releases/feed", change) == destination
     monkeypatch.setattr(update_manager.urllib.request, "urlopen", offline)
     assert update_manager.download_update("https://github.com/example/releases/feed", change) == destination
