@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -17,7 +19,7 @@ for path in (BACKEND_ROOT, DESKTOP_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from app.media import watermark_template
+from app.media import ffmpeg_utils, watermark_template
 from core.watermark_template_store import WatermarkTemplateStore
 from ui.dialogs import watermark_template_dialog
 
@@ -126,6 +128,76 @@ def test_ffmpeg_drawtext_uses_adjusted_outline_width(monkeypatch):
 
     assert ":borderw=0" in no_outline
     assert ":borderw=1" in thin_outline
+
+
+@pytest.mark.parametrize("title", ["Don't Save Me, Bad Boy", "  A: 50%; [B] 'C'  "])
+def test_ffmpeg_watermark_preserves_literal_title(tmp_path, title):
+    font = watermark_template.get_font_path("Microsoft YaHei")
+    if not ffmpeg_utils.ffmpeg_available() or not font:
+        pytest.skip("FFmpeg and a local font are required")
+
+    title_path = tmp_path / "title.txt"
+    title_path.write_text(title, encoding="utf-8")
+    filter_graph = watermark_template._drawtext_filter(_text_layer(), title, 320, 64, 22, 0, font)
+    inline_option = f"text={watermark_template.escape_drawtext_text(title)}:"
+    file_option = f"textfile='{watermark_template._esc(str(title_path))}':"
+    reference_filter = filter_graph.replace(inline_option, file_option, 1)
+    assert reference_filter != filter_graph
+
+    def render_checksum(graph):
+        return subprocess.check_output([
+            ffmpeg_utils._ffmpeg_cmd(), "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=black:s=640x128:r=1",
+            "-vf", graph, "-frames:v", "1", "-f", "md5", "-",
+        ])
+
+    assert render_checksum(filter_graph) == render_checksum(reference_filter)
+
+
+@pytest.mark.parametrize(("width", "height", "line_count"), [(720, 1280, 2), (1280, 720, 1)])
+def test_long_drama_title_keeps_every_word_inside_video(tmp_path, width, height, line_count):
+    from PIL import Image
+
+    if not ffmpeg_utils.ffmpeg_available():
+        pytest.skip("FFmpeg is required")
+    title = "MY SIREN ENEMY HEARD MY TRUE VOICE AFTER ONE KISS"
+    template = watermark_template.select_template(
+        watermark_template.default_template(), video_width=width, video_height=height,
+    )
+    layer = template["layers"][0]
+    text = watermark_template.render_layer_text(layer, title)
+    assert text == f"《{title}》"
+    filters = watermark_template.layer_to_drawtext_filters(
+        layer, text, width, height, template["design_width"], template["design_height"],
+    )
+    assert len(filters) == line_count
+    assert "AFTER ONE KISS" in filters[-1]
+    frame = tmp_path / "title.png"
+    subprocess.run([
+        ffmpeg_utils._ffmpeg_cmd(), "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", f"color=black:s={width}x{height}:r=1",
+        "-vf", ",".join(filters), "-frames:v", "1", "-threads", "1", str(frame),
+    ], check=True)
+    with Image.open(frame) as image:
+        left, top, right, bottom = image.convert("L").point(lambda level: 255 if level > 64 else 0).getbbox()
+    assert left >= 20 and right <= width - 20
+    assert top >= 15 and bottom < height // 4
+
+
+def test_short_title_preserves_size_and_long_custom_title_reduces_font():
+    template = watermark_template.default_template()["templates"][0]
+    layer = template["layers"][0]
+    short = "《Don't Save Me, Bad Boy》"
+    assert watermark_template.render_layer_text(layer, "Don't Save Me, Bad Boy") == short
+    one = watermark_template.layer_to_drawtext_filters(layer, short, 720, 1280, 1080, 1920)
+    assert len(one) == 1 and ":fontsize=32:" in one[0] and ":y=52-text_h/2" in one[0]
+    assert watermark_template.escape_drawtext_text(short) in one[0]
+
+    long = "THE FATE OF OUR LOST KINGDOM " * 8 + "THE END"
+    fitted = watermark_template.layer_to_drawtext_filters(layer, long, 720, 1280, 1080, 1920)
+    assert 1 < len(fitted) <= 3
+    assert ":fontsize=32:" not in fitted[0]
+    assert "THE END" in fitted[-1]
 
 
 def test_canvas_preview_visibly_distinguishes_outline_widths():

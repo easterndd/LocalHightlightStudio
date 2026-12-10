@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.routes import config, jobs, license, models, preview
 from app.api.ws import jobs as ws_jobs
+from app.core.build_info import APP_VERSION
 from app.core.database import init_db, get_db_path
 from app.core.license_middleware import LicenseMiddleware
 from app.core.logging import get_logger, setup_logging
@@ -28,7 +29,8 @@ async def lifespan(app: FastAPI):
     """应用生命周期管理：启动时初始化数据库和队列，关闭时清理资源。"""
     import time as _time
     _t0 = _time.perf_counter()
-    logger.info("backend_starting", version=API_VERSION, license_dev_skip=settings.license_dev_skip)
+    logger.info("backend_starting", version=API_VERSION, app_version=APP_VERSION,
+                license_dev_skip=settings.license_dev_skip)
     if not runtime_build_consistent():
         raise RuntimeError("release sidecar build-mode consistency check failed")
     await init_db()

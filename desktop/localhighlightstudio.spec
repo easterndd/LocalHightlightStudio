@@ -16,6 +16,9 @@ datas = [
 ]
 if ICON.is_file():
     datas.append((str(ICON), "assets"))
+UPDATE_TRUST = PROJECT_ROOT / "build" / "generated" / "update_trust.json"
+if UPDATE_TRUST.is_file():
+    datas.append((str(UPDATE_TRUST), "."))
 hiddenimports = ["pkgutil"]
 for package in ("core", "ui"):
     hiddenimports += collect_submodules(package)

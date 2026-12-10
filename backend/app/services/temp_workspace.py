@@ -6,6 +6,7 @@ is removed as one tree when the task reaches a terminal state.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -92,8 +93,10 @@ def safe_remove_empty_temp_root(path: Path) -> tuple[bool, str]:
     try:
         path.rmdir()
         return True, ""
+    except FileNotFoundError:
+        return True, ""
     except OSError as exc:
         # A non-empty root is expected when another job is still running.
-        if any(path.iterdir()):
+        if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
             return False, "temp root is not empty"
         return False, str(exc)

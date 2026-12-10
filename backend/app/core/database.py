@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     user_name TEXT NOT NULL DEFAULT 'name',
     final_video_bitrate_kbps INTEGER NOT NULL DEFAULT 4000,
+    asr_language TEXT NOT NULL DEFAULT 'auto',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -116,6 +117,10 @@ async def init_db() -> None:
         await _migrate_v3(db)
         await _migrate_v4(db)
         await _migrate_v5(db)
+        async with db.execute("PRAGMA table_info(jobs)") as cursor:
+            job_columns = {row[1] for row in await cursor.fetchall()}
+        if "asr_language" not in job_columns:
+            await db.execute("ALTER TABLE jobs ADD COLUMN asr_language TEXT NOT NULL DEFAULT 'auto'")
         await db.commit()
 
 

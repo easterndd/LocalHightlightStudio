@@ -34,7 +34,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
 OutputBaseFilename=LocalHighlightStudio-{#ReleaseChannel}-Setup-{#MyAppVersion}-windows-x64
-Compression=lzma2/fast
+Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
@@ -46,6 +46,9 @@ SetupIconFile={#AppIcon}
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#ifdef AmdAsrDir
+Source: "{#AmdAsrDir}\*"; DestDir: "{localappdata}\LocalHighlightStudio\amd-asr"; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"

@@ -31,8 +31,7 @@ Desktop、Sidecar 和 Updater，组装离线资源，执行发布校验后再生
 
 默认输出：`dist\LocalHighlightStudio\`
 
-该目录包含主程序、Sidecar、Updater、FFmpeg、完整模型、组件 manifest，以及
-当前兼容阶段要求携带的 `.env`。
+该目录包含主程序、Sidecar、Updater、FFmpeg、完整模型和组件 manifest。
 
 ### 便携版 ZIP
 
@@ -58,6 +57,35 @@ ZIP 会先生成到临时文件，完成完整性检查后再替换正式产物�
 安装器先生成到 `build\installer\offline\`，成功后再发布到 `dist\`，并自动
 更新 `dist\SHA256SUMS.txt`。该模式需要安装 Inno Setup 6，或通过
 `INNO_SETUP_COMPILER` 指定 `ISCC.exe`。
+
+离线包使用 `release.json` 固定的 Whisper Turbo INT8 权重。首次构建从指定的
+Hugging Face 修订下载，并逐文件验证字节数和 SHA256。预下载的文件可通过
+`LHS_WHISPER_TURBO_INT8_DIR` 提供，其他模型继续使用现有来源。
+
+离线安装包从 `release.json` 固定的 NVIDIA cuBLAS wheel 取两个 CUDA 12 DLL 和
+许可证，放在 `sidecar\cuda` 内。离线构建可通过 `LHS_NVIDIA_CUBLAS_WHEEL`
+提供已经下载的原 wheel。程序优先用随包 cuBLAS 和系统 NVIDIA 驱动转写，GPU
+不可用时使用 CPU。同样支持显式 `LHS_CUDA_RUNTIME_DIR`、系统 `PATH`、`CUDA_PATH`
+和已注册 CPython 环境里的 NVIDIA 动态库。FFmpeg 的 NVENC 独立于转写运行库。
+
+AMD 视频编码使用随包 FFmpeg 的 AMF。程序按显卡选择 NVENC 或 AMF，硬件编码失败时重试 x264。混合显卡机器先尝试 NVIDIA，再尝试 AMD。
+AMD Whisper 复用主包的 Turbo INT8 权重，ROCm 和独立的 CTranslate2 HIP 构建放在用户目录。精简离线安装器维持 1.1.4 的字节上限。
+
+全离线合一安装器内置 NVIDIA 和 AMD 转写组件，Windows 安装完成后自动选择可用显卡。使用与 `release.json` 中 `amd_asr_archive` 字节数及 SHA-256 一致的组件 ZIP 生成合一安装器。
+
+```powershell
+python tools/build_release.py installer --channel offline --amd-asr-archive "dist/LocalHighlightStudio-1.1.5-AMD-ASR-ROCm-7.2-windows-x64.zip"
+```
+
+输出为 `dist\LocalHighlightStudio-offline-universal-Setup-<version>-windows-x64.exe`。安装器将 AMD 组件放入 `%LOCALAPPDATA%\LocalHighlightStudio\amd-asr`。
+
+在兼容 ROCm 7.2 的 AMD 验收机上，可运行以下命令准备当前用户的 AMD 运行库。该命令校验上游固定文件并提取运行时组件，首次下载约 1.23 GiB。程序启动时自动发现这个组件，无需修改系统 PATH。
+
+```powershell
+python tools/prepare_amd_asr.py
+```
+
+准备到验收目录时使用 `--output`，并用 `LHS_ASR_ROCM_DIR` 指向该目录以隔离测试。音频转写日志的 `gpu_backend=rocm` 和成片日志的 `encoder=h264_amf` 分别表示 AMD 推理和编码已实际完成。准备正式发布前，应在 Radeon 实机复验这两项以及 CPU 回退。
 
 ## 通用参数
 
@@ -111,28 +139,37 @@ powershell -ExecutionPolicy Bypass -File .\tools\package_offline_installer.ps1
 ## 版本与安全
 
 发布前先修改 `packaging\release.json` 中的产品版本和组件版本。当前
-`bundle_env_file` 为 `true`，因此 `.env` 会作为 `runtime_env` 组件打包；完成
-用户级 DeepSeek 密钥存储后，应关闭该开关并轮换曾经发布过的真实密钥。
+`bundle_env_file` 为 `false`。离线安装包使用本地模型运行。需要启用可选的
+DeepSeek 重排时，可在运行环境设置 `DEEPSEEK_API_KEY`，也可沿用本机的配置。
 
 正式对外发布仍应配置 Windows 代码签名。未签名安装器和 EXE 可能触发
 SmartScreen 提示。
 
-## 组件差异更新
+## 文件级增量更新
 
-当前产品版本为 `1.0.1`。组件更新按照正常版本序列执行，例如
-`1.0.0 → 1.0.1`。生成更新包时必须使用对应旧版本安装目录里的
-`manifest.json` 作为 `--base-manifest`，来源组件版本必须精确匹配。
+使用旧版发布目录原始的 `manifest.json` 作为基线。构建器逐文件比较 SHA-256，差异 ZIP 只包含新增或修改的文件，并列出需要删除的文件。本地更新器核对组件版本和复用文件，校验 ZIP 后，备份并替换受影响的文件。更新失败时恢复备份。模型、FFmpeg 和运行库的文件只在内容变化时进入增量包。
 
-只实现或测试更新逻辑时不要执行以下命令；正式发布时再运行：
+已安装的 1.1.6 需要先应用一次启动更新包。用户退出软件，解压 ZIP 并双击 `LocalHighlightStudio-Update.exe`。启动包同样使用文件级增量，可替换旧版更新器。
 
 ```powershell
-python tools\build_release.py build-update-launcher --clean-build
-python tools\build_release.py update-bundle --channel standard --component all `
-  --base-manifest D:\path\to\installed-1.0.0-manifest.json
+python tools\build_release.py build-update-launcher
+python tools\build_release.py update-bundle --channel offline `
+  --base-manifest D:\releases\1.1.6\manifest.json
 ```
 
-`update-bundle` 会在被明确调用时生成一个面向用户的 ZIP，内部包含一键更新
-程序、bundle 描述文件及 Desktop/Sidecar/updater 组件包。用户只需退出软件、解压 ZIP
-并双击 `LocalHighlightStudio-Update.exe`；不需要卸载、选择安装目录或手动复制
-组件。新版桌面端同时提供“帮助 → 检查更新”，远程地址来自发布 manifest 的
-`update_feed_url` 或环境变量 `LOCALHIGHLIGHTSTUDIO_UPDATE_FEED_URL`。
+### GitHub 发布与应用内更新
+
+用 Windows x64 自托管 runner 运行 `Publish incremental Windows update`。将 `lhs-release` 标签加到已准备好 Python、GitHub CLI、项目测试依赖、`.build_envs` 和离线构建素材的 runner。保留每次正式发布的干净 `manifest.json`，并用 runner 环境变量 `LHS_RELEASE_BASE_MANIFEST` 指向本次支持的基线。常规发布复用启动版本中已发布的 `updater.exe`，组件有变化时更新 `packaging/release.json` 的相应版本。
+
+在工作流的 `windows-release` 环境配置以下值。
+
+| 类型 | 名称 | 值 |
+| --- | --- | --- |
+| Variable | `LHS_PUBLIC_RELEASE_REPO` | 可选的公开分发仓库，默认使用当前仓库 |
+| Variable | `LHS_RELEASE_UPDATE_PUBLIC_KEY` | 可选的 Ed25519 公钥覆盖值，默认读取 `packaging/release.json` |
+| Secret | `LHS_PUBLIC_RELEASE_TOKEN` | 使用独立分发仓库时配置，可向该仓库发布 Release |
+| Secret | `LHS_RELEASE_UPDATE_PRIVATE_KEY` | 与公钥对应的 Ed25519 原始私钥，64 位十六进制 |
+
+第一次发布时勾选 `bootstrap`。它发布启动增量和签名清单，同时构建带公钥与更新地址的 Desktop。后续发布保持 `bootstrap` 关闭，只上传差异包和签名清单。当前已安装最新版本时，“帮助 → 检查更新”会显示已是最新版本。新版本发布后，客户端会校验签名、下载适用的差异包并校验 SHA-256，待当前剪辑任务结束后可应用更新并重启。设置 runner 的 `LHS_RELEASE_BASE_MANIFEST_DIR` 可同时支持多个旧版本，将各旧版的发布 manifest 以不同文件名存入该目录。只有装过支持应用内更新的启动版的基线才应加入这个目录。
+
+发布后保留 Release 文件名、基线及构建记录。更新公钥或运行中的 `updater.exe` 需要另外发布启动包。GitHub Actions 不上传全量安装器，单个增量附件必须小于 2 GiB。

@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 from app.pipeline.nodes import _build_output_shortfall_reason, _derive_start_variants
 from app.pipeline.types import HighlightCandidate
 from app.providers.deepseek import _pad_ranked_clips
+from app.services import pipeline_service
 from app.services.pipeline_service import _collect_output_documents, _summarize_output_documents
+from shared.protocol.schemas import JobStatus
 
 
 def _candidate(start: float, rank: int) -> HighlightCandidate:
@@ -105,3 +112,43 @@ def test_output_summary_treats_count_shortfall_as_warning_not_failure(tmp_path):
         "failed_clips": 0,
         "shortfall_clips": 18,
     }
+
+
+def test_output_summary_keeps_explicit_zero_with_older_videos_in_same_directory(tmp_path):
+    current = tmp_path / "Drama_current"
+    current.mkdir()
+    (current / "previous-run.mp4").touch()
+    (current / "manifest.json").write_text(
+        json.dumps({"planned_clip_count": 2, "rendered_clip_count": 0, "output_shortfall_count": 2}),
+        encoding="utf-8",
+    )
+
+    outputs = _collect_output_documents(tmp_path, output_dirs=[current])
+    assert outputs[0]["clip_count"] == 0
+    assert outputs[0]["video_files"] == []
+    assert _summarize_output_documents(outputs)["rendered_clips"] == 0
+
+
+@pytest.mark.parametrize("cancelled, expected", [(False, JobStatus.FAILED), (True, JobStatus.CANCELLED)])
+def test_job_finalization_requires_output_and_preserves_cancelled_status(tmp_path, monkeypatch, cancelled, expected):
+    output = tmp_path / "Drama"
+    output.mkdir()
+    job = SimpleNamespace(video_tasks=[SimpleNamespace(status=JobStatus.DONE, output_dir=str(output))],
+                          user_name="tester", final_video_bitrate_kbps=4000)
+    update = AsyncMock()
+    broadcast = AsyncMock()
+    monkeypatch.setattr(pipeline_service, "get_job", AsyncMock(return_value=job))
+    monkeypatch.setattr(pipeline_service, "get_job_counters", AsyncMock(return_value=(1, 0, 0, 1)))
+    monkeypatch.setattr(pipeline_service, "is_cancel_requested", AsyncMock(return_value=cancelled))
+    monkeypatch.setattr(pipeline_service, "get_app_config", AsyncMock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(pipeline_service, "update_job_status", update)
+    monkeypatch.setattr(pipeline_service.ws_hub, "broadcast", broadcast)
+    monkeypatch.setattr(pipeline_service, "_remove_job_temp_roots", lambda *_args: None)
+
+    asyncio.run(pipeline_service._finalize_job("test-job", tmp_path))
+
+    summary = json.loads((tmp_path / "job_summary_test-job.json").read_text(encoding="utf-8"))
+    assert summary["final_status"] == expected.value
+    assert summary["rendered_clips"] == 0
+    assert update.await_args.kwargs["status"] == expected
+    assert broadcast.await_args.args[1].final_status == expected

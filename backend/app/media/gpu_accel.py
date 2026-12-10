@@ -1,6 +1,6 @@
 """GPU 视频编解码能力检测与 FFmpeg 参数选择。
 
-运行时只依赖 NVIDIA 驱动和项目自带 FFmpeg，不依赖 CUDA Toolkit。
+编码使用项目自带 FFmpeg 和 NVIDIA 或 AMD 驱动。
 检测结果使用进程级缓存；实际输入仍允许在调用处按文件降级。
 """
 from __future__ import annotations
@@ -66,8 +66,8 @@ def video_accel_mode(mode: str | None = None) -> str:
     return value
 
 
-def nvenc_requested(*, use_gpu: bool = True, mode: str | None = None) -> bool:
-    """Whether a production render should try NVENC.
+def gpu_encode_requested(*, use_gpu: bool = True, mode: str | None = None) -> bool:
+    """Whether a production render should try hardware encoding.
 
     Do not gate this on the cached probe. The old pipeline successfully used
     NVENC even when a startup probe was transiently unavailable; only the real
@@ -88,23 +88,35 @@ def cpu_fallback_allowed(*, use_gpu: bool = True, mode: str | None = None) -> bo
 
 
 def encoder_attempts(*, use_gpu: bool = True, mode: str | None = None) -> tuple[str, ...]:
-    """Return ordered encoder attempts for a single output.
-
-    The first attempt is always NVENC when GPU encoding is requested. This
-    intentionally avoids turning a false-negative probe into a task-wide CPU
-    performance regression.
-    """
-    if not nvenc_requested(use_gpu=use_gpu, mode=mode):
+    """Try the installed GPU encoders before x264, even after a failed probe."""
+    if not gpu_encode_requested(use_gpu=use_gpu, mode=mode):
         return ("cpu",)
-    if video_accel_mode(mode) == VIDEO_ACCEL_MODE_REQUIRE_GPU:
-        return ("nvenc", "nvenc", "cpu")
-    return ("nvenc", "cpu")
+    retries = 2 if video_accel_mode(mode) == VIDEO_ACCEL_MODE_REQUIRE_GPU else 1
+    return (*(_gpu_encoders() * retries), "cpu")
+
+
+def encoder_name(codec: str) -> str:
+    return {"nvenc": "h264_nvenc", "amf": "h264_amf", "cpu": "libx264"}[codec]
+
+
+def render_encode_attempts(codecs: tuple[str, ...], nvdec_args: list[str]):
+    """Use NVDEC only with NVENC, then retry encoding with software frames."""
+    codecs = list(codecs)
+    if nvdec_args and "nvenc" in codecs:
+        yield nvdec_args, "nvenc", False
+        if codecs.count("nvenc") > 1:
+            codecs.remove("nvenc")
+    seen = set()
+    for codec in codecs:
+        yield [], codec, codec in seen
+        seen.add(codec)
 
 
 # ─────────────────────────────────────────────────────────────
 #  显卡名称检测
 # ─────────────────────────────────────────────────────────────
 
+@lru_cache(maxsize=1)
 def _list_video_controllers() -> list[str]:
     """返回显卡名称列表。Windows 用 PowerShell Get-CimInstance。"""
     if sys.platform != "win32":
@@ -156,6 +168,14 @@ def _pick_gpu(names: list[str]) -> tuple[str, str]:
         if v:
             return (v, name)
     return ("none", names[0])
+
+
+def _gpu_encoders() -> tuple[str, ...]:
+    vendors = {_classify(name) for name in _list_video_controllers()}
+    # A missing inventory can occur in remote sessions. Retain real probes
+    # and let FFmpeg determine whether an encoder can open the hardware.
+    candidates = tuple(codec for vendor, codec in (("nvidia", "nvenc"), ("amd", "amf")) if vendor in vendors)
+    return candidates or ("nvenc", "amf")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -273,19 +293,17 @@ def _detect() -> GpuInfo:
         return GpuInfo(encoder="h264_nvenc", available=False)
 
     encoders = _ffmpeg_encoders()
-    vendor, label = _pick_gpu(_list_video_controllers())
-
-    available = "h264_nvenc" in encoders and _test_encoder("h264_nvenc")
-    if available:
-        logger.info("gpu_accel_enabled", vendor=vendor, label=label, encoder="h264_nvenc")
-    else:
-        logger.warning(
-            "gpu_accel_forced_unavailable",
-            reason="h264_nvenc_unusable",
-            vendor=vendor,
-            label=label,
-        )
-    return GpuInfo(vendor=vendor, label=label, encoder="h264_nvenc", available=available)
+    names = _list_video_controllers()
+    for candidate in _gpu_encoders():
+        encoder = encoder_name(candidate)
+        if encoder in encoders and _test_encoder(encoder):
+            vendor = "nvidia" if candidate == "nvenc" else "amd"
+            label = next((name for name in names if _classify(name) == vendor), "")
+            logger.info("gpu_accel_enabled", vendor=vendor, label=label, encoder=encoder)
+            return GpuInfo(vendor=vendor, label=label, encoder=encoder, available=True)
+    vendor, label = _pick_gpu(names)
+    logger.warning("gpu_accel_forced_unavailable", reason="hardware_encoder_unusable", vendor=vendor, label=label)
+    return GpuInfo(vendor=vendor, label=label, encoder="libx264", available=False)
 
 
 def nvenc_encode_args(
@@ -297,15 +315,8 @@ def nvenc_encode_args(
     NVENC uses target/max VBR. Do not use ``-b:v 0`` or CQ-only mode here:
     those settings ignore the user's bitrate ceiling.
     """
-    from app.media.bitrate_policy import get_active_bitrate_profile
-    active = get_active_bitrate_profile()
-    target = max(800, int(active.target_kbps if active else (bitrate_kbps or 4000)))
-    maximum = max(target, int(active.max_kbps if active else (max_bitrate_kbps or 5400)))
-    return [
-        "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
-        "-rc", "vbr", "-b:v", f"{target}k", "-maxrate", f"{maximum}k",
-        "-bufsize", f"{max(maximum * 2, target * 2)}k",
-    ]
+    from app.media.video_commands import _video_encode_args
+    return _video_encode_args("nvenc", bitrate_kbps, max_bitrate_kbps=max_bitrate_kbps)
 
 
 def cpu_encode_args(
@@ -335,9 +346,10 @@ def encode_args(
     prevents; call sites run the real NVENC command first and decide any
     fallback from its result.
     """
-    if nvenc_requested(use_gpu=use_gpu):
-        return nvenc_encode_args(bitrate_kbps, max_bitrate_kbps)
-    return cpu_encode_args(bitrate_kbps, max_bitrate_kbps)
+    from app.media.video_commands import _video_encode_args
+    return _video_encode_args(
+        encoder_attempts(use_gpu=use_gpu)[0], bitrate_kbps, max_bitrate_kbps=max_bitrate_kbps,
+    )
 
 
 def gpu_info() -> dict:

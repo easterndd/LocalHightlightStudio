@@ -5,9 +5,11 @@ v3.0: 移除 hook_copy，重写 clip_render 为扁平输出+慢放定格。
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import random
+import threading
 import time
 import uuid
 from dataclasses import replace
@@ -22,13 +24,20 @@ from app.media.analysis_proxy import (
     default_analysis_cache_dir,
     ensure_analysis_proxy,
 )
-from app.media.delivery_renderer import render_portrait_delivery, supports_unified_delivery_mode
-from app.media.gpu_accel import gpu_info, nvenc_requested, video_accel_mode
+from app.media.delivery_renderer import render_portrait_delivery
+from app.media.delivery_strategy import (
+    DeliveryStrategy,
+    SINGLE_PASS_DELIVERY,
+    STAGED_LEGACY,
+    choose_delivery_strategy,
+)
+from app.media.gpu_accel import gpu_info, gpu_encode_requested, video_accel_mode
 from app.media.ffmpeg_utils import (
     ffmpeg_available, ffmpeg_missing_message, probe_video, render_clip,
     render_clip_with_slowmo_freeze, _pick_drama_font, _scale_to_resolution,
 )
 from app.media.output_resolution import parse_output_resolution
+from app.media.output_quality import validate_final_output
 from app.media.media_probe import validate_target_video_bitrate
 from app.media.source_tail_assets import extract_tail_segment
 from app.media.tail_service import (
@@ -38,36 +47,69 @@ from app.media.tail_service import (
     TRIM_SOURCE_TAIL_APPEND_ENDING,
     add_ending_with_plan,
 )
-from app.media.watermark_renderer import add_watermark_to_video
+from app.media.watermark_renderer import add_watermark_to_video, prepare_watermark_for_delivery
 from app.media.narrative_naming import (
     build_delivery_filename,
     dedupe_output_path,
     sanitize_title,
 )
-from app.media.scene_detect import SceneSegment, detect_scenes
+from app.media.scene_detect import SceneSegment, detect_scenes, fallback_uniform_scenes
+from app.pipeline.clip_selection import DeliveryWindow, DialogueBoundaries, overlap_with_rendered
 from app.pipeline.emitter import PipelineEmitter
 from app.pipeline.logging_util import stage_timer
 from app.pipeline.performance import (
     STAGE_TIMEOUT_SEC,
     SamplingProfile,
+    analysis_proxy_timeout_seconds,
     assert_duration_supported,
     get_sampling_profile,
+    scene_detect_timeout_seconds,
 )
 from app.pipeline.types import HighlightCandidate, PipelineRuntime
 from app.providers.deepseek import rank_highlights_with_deepseek
-from app.providers.sensevoice import transcribe_video
+from app.providers.sensevoice import asr_timeout_seconds, transcribe_video
 from app.providers.yolo_clip import analyze_scenes
 from app.services.chroma_store import get_chroma_store
 from app.services.config_service import get_app_config
 from app.services.job_repository import is_cancel_requested
 from app.services.highlight_scoring import (
-    build_candidates, expand_candidate_pool,
+    build_candidates, expand_candidate_pool, supplement_story_candidates,
     classify_hook_type, compute_3s_hook_strength, check_suspense_ending,
     SIGNAL_WEIGHTS, SUSPENSE_END_KEYWORDS,
 )
 from shared.protocol.schemas import NarrativeRole, PipelineStage
 
 logger = get_logger(__name__)
+
+
+# ``asyncio.wait_for`` cannot stop a blocking decoder running in ``to_thread``.
+# Keep a timed-out scan from overlapping with a user retry and saturating the
+# machine; later jobs can still use the timeout fallback instead of failing.
+_SCENE_DETECT_LOCK = threading.Lock()
+
+
+def _episode_map_duration(episode_time_map: list[tuple[float, float, int]] | list[list]) -> float:
+    duration = 0.0
+    for item in episode_time_map or []:
+        try:
+            duration = max(duration, float(item[1]))
+        except (IndexError, TypeError, ValueError):
+            continue
+    return duration
+
+
+def _detect_scenes_serialized(
+    video_path: Path,
+    duration_sec: float,
+    *,
+    enable_transnet: bool,
+) -> list[SceneSegment]:
+    with _SCENE_DETECT_LOCK:
+        return detect_scenes(
+            video_path,
+            duration_sec,
+            enable_transnet=enable_transnet,
+        )
 
 
 class JobCancelledError(RuntimeError):
@@ -99,6 +141,18 @@ def _configured_output_resolution(config) -> tuple[int, int] | None:
     return parse_output_resolution(preset)
 
 
+def _resolve_portrait_conversion(config, source_width: int, source_height: int) -> tuple[bool, str]:
+    """Resolve conversion once, with a hard safeguard for landscape delivery."""
+    if source_width <= 0 or source_height <= 0 or source_height > source_width:
+        return False, "source_is_portrait_or_unknown"
+    if not bool(getattr(config, "convert_to_portrait", False)):
+        return False, "disabled"
+    target = _configured_output_resolution(config)
+    if target and target[0] >= target[1]:
+        return False, "landscape_target_conflict"
+    return True, "enabled"
+
+
 def _scan_video_folder(folder: str | None, video_exts: set[str]) -> list[Path]:
     if not folder:
         return []
@@ -126,12 +180,78 @@ def _external_ending_candidates(config, overlay_config, video_exts: set[str]) ->
     return []
 
 
+def _delivery_asset_cache_path(
+    asset_path: Path,
+    output_dir: Path,
+    drama_name: str,
+    config,
+    bitrate_kbps: int,
+) -> Path:
+    """Return a stable cache location for a watermarked ending asset."""
+    stat = asset_path.stat()
+    identity = "|".join((
+        str(asset_path.resolve()), str(stat.st_size), str(stat.st_mtime_ns),
+        drama_name, str(getattr(config, "watermark_template_id", "") or ""),
+        str(getattr(config, "watermark_template_path", "") or ""), str(bitrate_kbps),
+    ))
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+    return output_dir / "_delivery_cache" / f"ending_{digest}.mp4"
+
+
+async def _prepare_cached_watermarked_ending(
+    asset_path: Path,
+    output_dir: Path,
+    drama_name: str,
+    config,
+    bitrate_kbps: int,
+) -> tuple[Path, dict]:
+    """Watermark a short ending once, then reuse it for compatible final muxes."""
+    started = time.perf_counter()
+    cache_path = _delivery_asset_cache_path(
+        asset_path, output_dir, drama_name, config, bitrate_kbps
+    )
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    if cache_path.is_file() and cache_path.stat().st_size > 0:
+        try:
+            meta = await probe_video(cache_path)
+            if meta.width > 0 and meta.height > 0 and meta.audio_codec:
+                return cache_path, {
+                    "cache_hit": True,
+                    "encoder": "cached",
+                    "elapsed_sec": round(time.perf_counter() - started, 3),
+                }
+        except Exception:
+            cache_path.unlink(missing_ok=True)
+
+    part_path = cache_path.with_name(f"{cache_path.stem}.part.mp4")
+    part_path.unlink(missing_ok=True)
+    ok, watermark_mode = await asyncio.to_thread(
+        add_watermark_to_video,
+        str(asset_path), str(part_path), drama_name or "",
+        None, None,
+        getattr(config, "watermark_template_path", "") or None,
+        getattr(config, "watermark_template_id", "") or None,
+        drama_name or "", bitrate_kbps,
+    )
+    if not ok:
+        part_path.unlink(missing_ok=True)
+        raise RuntimeError(f"ending watermark preparation failed: {watermark_mode}")
+    part_path.replace(cache_path)
+    return cache_path, {
+        "cache_hit": False,
+        "encoder": "h264_nvenc_or_cpu_fallback",
+        "watermark_mode": watermark_mode,
+        "elapsed_sec": round(time.perf_counter() - started, 3),
+    }
+
+
 async def _ensure_source_tail_manifest(
     runtime: PipelineRuntime,
     output_dir: Path,
     tail_seconds: float = 5.5,
     *,
     require_source_tail: bool = False,
+    use_gpu: bool = True,
 ) -> list[dict]:
     manifest = list(runtime.source_tail_manifest or [])
     if not require_source_tail or not runtime.episode_time_map:
@@ -195,7 +315,7 @@ async def _ensure_source_tail_manifest(
                 str(tail_path),
                 global_start,
                 global_end,
-                False,
+                use_gpu,
             )
             if not ok:
                 logger.warning(
@@ -301,6 +421,7 @@ async def _append_source_tail_if_needed(
 
     plan_id = output_path.stem
     ending_dir = output_path.parent / "_tail_outputs"
+    concat_started = time.perf_counter()
     results = await asyncio.to_thread(
         add_ending_with_plan,
         {plan_id: {"path": str(output_path), "status": "success"}},
@@ -316,13 +437,18 @@ async def _append_source_tail_if_needed(
         source_tail_manifest,
         str(external_ending_path) if external_ending_path else "",
         str(ending_dir),
-        False,
+        bool(getattr(config, "use_gpu", True)),
     )
     result = results[0] if results else {}
     if result.get("status") != "success" or not result.get("path"):
         raise RuntimeError(f"source tail append failed: {result.get('error_detail') or result.get('error_code')}")
     Path(result["path"]).replace(output_path)
     logger.info("source_tail_appended", episode=episode_number, out=output_path.name, mode=mode)
+    status["tail_concat_elapsed_sec"] = round(time.perf_counter() - concat_started, 3)
+    status["tail_concat_steps"] = list(result.get("concat_steps") or [])
+    status["tail_concat_encoder_policy"] = (
+        "gpu_preferred" if bool(getattr(config, "use_gpu", True)) else "cpu"
+    )
     if needs_source_tail:
         status["source_tail_status"] = "applied"
         status["source_tail_fallback_used"] = (
@@ -343,6 +469,9 @@ async def _postprocess_rendered_clip(
     episode_numbers: list[int],
     source_tail_manifest: list[dict],
     external_ending_path: Path | None = None,
+    *,
+    watermark_already_applied: bool = False,
+    watermark_mode: str = "",
 ) -> dict:
     result = {
         "status": "validated",
@@ -374,7 +503,12 @@ async def _postprocess_rendered_clip(
         result["resolution_status"] = "applied"
         result["resolution"] = f"{resolution[0]}x{resolution[1]}"
 
-    if bool(getattr(config, "watermark_enabled", False)):
+    watermark_started = time.perf_counter()
+    if bool(getattr(config, "watermark_enabled", False)) and watermark_already_applied:
+        result["watermark_status"] = "applied"
+        result["watermark_mode"] = watermark_mode or "pre_rendered"
+        result["watermark_elapsed_sec"] = 0.0
+    elif bool(getattr(config, "watermark_enabled", False)):
         tmp_watermark = output_path.with_name(f"{output_path.stem}.__watermark__.mp4")
         logger.info(
             "clip_watermark_start",
@@ -401,6 +535,11 @@ async def _postprocess_rendered_clip(
         logger.info("clip_watermark_applied", out=output_path.name, mode=mode)
         result["watermark_status"] = "applied"
         result["watermark_mode"] = mode
+        result["watermark_elapsed_sec"] = round(time.perf_counter() - watermark_started, 3)
+    else:
+        logger.info("clip_watermark_skipped_disabled", out=output_path.name)
+        result["watermark_elapsed_sec"] = 0.0
+    if bool(getattr(config, "watermark_enabled", False)):
         bitrate_result = await asyncio.to_thread(
             validate_target_video_bitrate,
             output_path,
@@ -416,8 +555,15 @@ async def _postprocess_rendered_clip(
             )
         result["bitrate"] = bitrate_result
         logger.info("final_bitrate_validated", out=output_path.name, **bitrate_result)
-    else:
-        logger.info("clip_watermark_skipped_disabled", out=output_path.name)
+    quality_report = await validate_final_output(
+        output_path,
+        expected_resolution=resolution,
+        source_resolution=(runtime.metadata.width, runtime.metadata.height)
+        if runtime.metadata and runtime.metadata.width and runtime.metadata.height
+        else None,
+    )
+    result["output_quality"] = quality_report.as_dict()
+    logger.info("final_output_quality_validated", out=output_path.name, **quality_report.as_dict())
     return result
 
 
@@ -427,12 +573,19 @@ class GraphState(TypedDict, total=False):
     emitter: PipelineEmitter
 
 
-async def _run_stage(emitter: PipelineEmitter, stage: PipelineStage, percent: float, fn):
+async def _run_stage(
+    emitter: PipelineEmitter,
+    stage: PipelineStage,
+    percent: float,
+    fn,
+    *,
+    timeout: float | None = None,
+):
     """
     通用阶段执行包装：发送开始事件、设置超时、发送完成事件。
     """
     await emitter.stage_start(stage)
-    timeout = STAGE_TIMEOUT_SEC.get(stage, 120)
+    timeout = timeout if timeout is not None else STAGE_TIMEOUT_SEC.get(stage, 120)
     try:
         result = await asyncio.wait_for(fn(), timeout=timeout)
         await emitter.stage_complete(stage, percent)
@@ -451,6 +604,19 @@ async def ingest_node(state: GraphState) -> GraphState:
         if not ffmpeg_available():
             raise RuntimeError(ffmpeg_missing_message())
         metadata = await probe_video(video_path)
+        expected_duration = _episode_map_duration(runtime.episode_time_map)
+        if (
+            expected_duration > 0.0
+            and metadata.duration_sec > expected_duration + 60.0
+            and metadata.duration_sec > expected_duration * 1.25
+        ):
+            logger.warning(
+                "ingest_duration_metadata_mismatch_using_episode_map",
+                video=str(video_path),
+                probed_duration=round(metadata.duration_sec, 3),
+                expected_duration=round(expected_duration, 3),
+            )
+            metadata.duration_sec = expected_duration
         assert_duration_supported(metadata.duration_sec)
         runtime.duration_sec = metadata.duration_sec
         runtime.metadata = metadata
@@ -466,18 +632,26 @@ async def scene_detect_node(state: GraphState) -> GraphState:
     """检测场景。"""
     runtime = state["runtime"]
     emitter = state["emitter"]
+    proxy_timeout = analysis_proxy_timeout_seconds(runtime.duration_sec)
+    detector_timeout = scene_detect_timeout_seconds(runtime.duration_sec)
 
     async def _work():
         source_path = Path(runtime.video_path)
         analysis_path = source_path
         runtime.analysis_video_path = str(source_path)
         config = await get_app_config()
+        proxy_started = time.perf_counter()
+        await emitter.progress(
+            PipelineStage.SCENE_DETECT,
+            8,
+            "正在生成分析代理视频",
+        )
         try:
             max_dimension = max(
                 320,
                 int(os.getenv("LHS_ANALYSIS_PROXY_MAX_DIMENSION", str(DEFAULT_MAX_DIMENSION))),
             )
-            use_gpu = nvenc_requested(use_gpu=bool(getattr(config, "use_gpu", True)))
+            use_gpu = gpu_encode_requested(use_gpu=bool(getattr(config, "use_gpu", True)))
             logger.info(
                 "video_accel_policy_selected",
                 stage="analysis_proxy",
@@ -485,11 +659,14 @@ async def scene_detect_node(state: GraphState) -> GraphState:
                 use_gpu=use_gpu,
                 gpu=gpu_info(),
             )
-            proxy = await ensure_analysis_proxy(
-                source_path,
-                default_analysis_cache_dir(source_path, Path(runtime.output_dir)),
-                max_dimension=max_dimension,
-                use_gpu=use_gpu,
+            proxy = await asyncio.wait_for(
+                ensure_analysis_proxy(
+                    source_path,
+                    default_analysis_cache_dir(source_path, Path(runtime.output_dir)),
+                    max_dimension=max_dimension,
+                    use_gpu=use_gpu,
+                ),
+                timeout=proxy_timeout,
             )
             analysis_path = proxy.path
             runtime.analysis_video_path = str(proxy.path)
@@ -497,23 +674,73 @@ async def scene_detect_node(state: GraphState) -> GraphState:
             runtime.analysis_proxy_width = proxy.width
             runtime.analysis_proxy_height = proxy.height
             runtime.analysis_proxy_mode = f"{proxy.decode_mode}+{proxy.encoder}"
+            logger.info(
+                "analysis_proxy_stage_done",
+                elapsed_sec=round(time.perf_counter() - proxy_started, 3),
+                timeout_sec=round(proxy_timeout, 3),
+                cache_hit=proxy.cache_hit,
+                proxy_used=proxy.used_proxy,
+                proxy_resolution=f"{proxy.width}x{proxy.height}",
+                proxy_mode=runtime.analysis_proxy_mode,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "analysis_proxy_timeout_fallback_source",
+                elapsed_sec=round(time.perf_counter() - proxy_started, 3),
+                timeout_sec=round(proxy_timeout, 3),
+                source=str(source_path),
+            )
+            runtime.analysis_video_path = str(source_path)
+            runtime.analysis_proxy_used = False
+            runtime.analysis_proxy_mode = "source_fallback_proxy_timeout"
         except Exception as exc:
-            logger.warning("analysis_proxy_fallback_source", error=str(exc)[:600])
+            logger.warning(
+                "analysis_proxy_fallback_source",
+                elapsed_sec=round(time.perf_counter() - proxy_started, 3),
+                timeout_sec=round(proxy_timeout, 3),
+                error=str(exc)[:600],
+            )
             runtime.analysis_video_path = str(source_path)
             runtime.analysis_proxy_used = False
             runtime.analysis_proxy_mode = "source_fallback"
 
-        runtime.scenes = await asyncio.to_thread(
-            detect_scenes,
-            analysis_path,
-            runtime.duration_sec,
-            enable_transnet=bool(getattr(config, "enable_transnet", False)),
+        analysis_path = Path(runtime.analysis_video_path)
+        detector_started = time.perf_counter()
+        await emitter.progress(
+            PipelineStage.SCENE_DETECT,
+            45,
+            "正在扫描场景切换",
         )
+        try:
+            runtime.scenes = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _detect_scenes_serialized,
+                    analysis_path,
+                    runtime.duration_sec,
+                    enable_transnet=bool(getattr(config, "enable_transnet", False)),
+                ),
+                timeout=detector_timeout,
+            )
+            fallback_reason = ""
+        except asyncio.TimeoutError:
+            runtime.scenes = fallback_uniform_scenes(runtime.duration_sec)
+            fallback_reason = "timeout"
+            logger.warning(
+                "scene_detect_timeout_fallback_uniform",
+                elapsed_sec=round(time.perf_counter() - detector_started, 3),
+                timeout_sec=round(detector_timeout, 3),
+                duration_sec=round(runtime.duration_sec, 3),
+                scenes=len(runtime.scenes),
+                analysis_video=str(analysis_path),
+            )
         logger.info(
             "scene_detect_done",
             scenes=len(runtime.scenes),
             duration=round(runtime.duration_sec, 2),
             analysis_video=str(analysis_path),
+            elapsed_sec=round(time.perf_counter() - detector_started, 3),
+            timeout_sec=round(detector_timeout, 3),
+            fallback_reason=fallback_reason,
             proxy_used=runtime.analysis_proxy_used,
             proxy_resolution=(
                 f"{runtime.analysis_proxy_width}x{runtime.analysis_proxy_height}"
@@ -523,7 +750,15 @@ async def scene_detect_node(state: GraphState) -> GraphState:
             proxy_mode=runtime.analysis_proxy_mode,
         )
 
-    await _run_stage(emitter, PipelineStage.SCENE_DETECT, 20, _work)
+    # Each sub-operation has its own timeout/fallback.  The outer guard only
+    # protects against unexpected hangs and no longer shares a 10-minute budget.
+    await _run_stage(
+        emitter,
+        PipelineStage.SCENE_DETECT,
+        20,
+        _work,
+        timeout=proxy_timeout + detector_timeout + 30,
+    )
     return state
 
 
@@ -547,30 +782,28 @@ async def parallel_extract_node(state: GraphState) -> GraphState:
         await emitter.stage_start(PipelineStage.ASR)
         asr_enabled = config.enable_sensevoice and profile.enable_sensevoice
         with stage_timer("asr", enabled=asr_enabled):
-            # 重试3次，全部失败则保留空 ASR，不能让伪对白污染高光评分。
-            last_err = None
-            for attempt in range(3):
-                try:
-                    runtime.asr_segments = await asyncio.wait_for(
-                        transcribe_video(
-                            Path(runtime.video_path),
-                            runtime.duration_sec,
-                            enabled=asr_enabled,
-                        ),
-                        timeout=600,
-                    )
-                    break
-                except asyncio.TimeoutError as exc:
-                    last_err = exc
-                    logger.warning("asr_timeout_retry", attempt=attempt+1, timeout=600)
-                except Exception as exc:
-                    last_err = exc
-                    logger.warning("asr_error_retry", attempt=attempt+1, error=str(exc)[:150])
-            else:
-                # 3次全部失败：音频和视觉信号仍可完成流水线。
-                logger.error("asr_fallback_after_retries", error=str(last_err)[:150] if last_err else "unknown")
+            try:
+                runtime.asr_segments = await transcribe_video(
+                    Path(runtime.video_path),
+                    runtime.duration_sec,
+                    enabled=asr_enabled,
+                )
+            except Exception as exc:
+                # ASR 是语义增强信号，不允许拖垮整条视频流水线。
+                logger.error(
+                    "asr_failed_skipped",
+                    timeout=asr_timeout_seconds(),
+                    error=str(exc)[:500],
+                )
                 runtime.asr_segments = []
         logger.info("asr_result", segments=len(runtime.asr_segments))
+        if runtime.asr_segments:
+            sample = runtime.asr_segments[0]
+            if sample.device:
+                detail = f"正文转写设备 {sample.device.upper()} · 语种 {sample.language or '未知'}"
+                if sample.fallback_reason:
+                    detail += f" · 回退原因 {sample.fallback_reason[-300:]}"
+                await emitter.notice(detail, code="asr.device")
         await emitter.stage_complete(PipelineStage.ASR, 35)
 
     async def vision_work():
@@ -658,6 +891,10 @@ async def embed_store_node(state: GraphState) -> GraphState:
                 float(getattr(config, "duration_max", 14.0) or 14.0) * 60.0,
             ),
             short_drama_mode=True,
+        )
+        runtime.candidates = supplement_story_candidates(
+            runtime.candidates, runtime.asr_segments, runtime.vision_events, runtime.audio_peaks,
+            runtime.episode_time_map, runtime.duration_sec,
         )
         logger.info("candidates_built", count=len(runtime.candidates))
 
@@ -996,6 +1233,12 @@ def _cross_episode_body_end_for_start(
     return min(final_end, source_duration) if source_duration > 0 else final_end
 
 
+def _highlight_priority(candidate: HighlightCandidate) -> tuple[bool, int, float]:
+    if candidate.rank > 0:
+        return False, candidate.rank, -candidate.score
+    return True, 0, -candidate.score
+
+
 def _derive_start_variants(
     candidates: list[HighlightCandidate],
     count: int,
@@ -1005,51 +1248,38 @@ def _derive_start_variants(
 ) -> list[HighlightCandidate]:
     """Return exactly ``count`` distinct openings when usable source exists.
 
-    Ranked candidates remain the preferred openings.  Timeline-distributed
-    openings are the deterministic fallback that makes the output-count
-    contract independent from the number returned by DeepSeek.
+    Try distinct original openings in rank order before deriving alternatives.
+    Timeline-distributed openings fill the requested count when needed.
     """
     if not candidates or count <= 0:
         return []
 
-    ordered = sorted(candidates, key=lambda item: item.score, reverse=True)
+    ordered = sorted(candidates, key=_highlight_priority)
     result: list[HighlightCandidate] = []
     used_starts: list[float] = []
-    offsets = [0.0, -3.0, 3.0, -6.0, 6.0, -9.0, 9.0, -12.0, 12.0]
-
-    def _variant_limit(score: float) -> int:
-        """Return the total number of openings for one weighted candidate.
-
-        The original implementation generated many nearby openings (up to
-        seven) and consequently reused one high-scoring start too often.
-        Keep the source opening plus at most two high-weight derivatives, one
-        middle-weight derivative, or no derivative for a low-weight item.
-        """
-        if score >= 85.0:  # high: original + 2 derivatives
-            return 3
-        if score >= 70.0:  # middle: original + 1 derivative
-            return 2
-        return 1  # low: original only
-
+    openings = [(cand, 0.0) for cand in ordered]
     for cand in ordered:
+        if cand.score >= 70.0:
+            openings.append((cand, -3.0))
+        if cand.score >= 85.0:
+            openings.append((cand, 3.0))
+
+    for cand, offset in openings:
         if len(result) >= count:
             break
-        ep_start, ep_end, _ep_num = _episode_range_for_start(cand.start, episode_time_map, duration_sec)
+        ep_start, _, _ = _episode_range_for_start(cand.start, episode_time_map, duration_sec)
         body_end = _source_body_end_for_start(cand.start, episode_time_map, source_tail_manifest, duration_sec)
         max_start = max(ep_start, body_end - 0.5)
-        for offset in offsets[:_variant_limit(float(cand.score or 0.0))]:
-            if len(result) >= count:
-                break
-            start = max(ep_start, min(max_start, cand.start + offset))
-            if any(abs(start - used) < 3.0 for used in used_starts):
-                continue
-            result.append(replace(
-                cand,
-                start=round(start, 3),
-                end=round(max(body_end, start + 0.5), 3),
-                duplicate_of=cand.rank or None,
-            ))
-            used_starts.append(start)
+        start = max(ep_start, min(max_start, cand.start + offset))
+        if any(abs(start - used) < 3.0 for used in used_starts):
+            continue
+        result.append(replace(
+            cand,
+            start=round(start, 3),
+            end=round(max(body_end, start + 0.5), 3),
+            duplicate_of=cand.rank or None,
+        ))
+        used_starts.append(start)
 
     if len(result) < count:
         for cand in ordered:
@@ -1124,7 +1354,7 @@ def _select_diverse_clips(
     """
     从候选列表中选择覆盖不同故事线的片段。
     策略：
-    1. 按分数排序选取
+    1. 优先采用精排顺序，未精排的候选按本地分数排序
     2. 确保时间间隔足够，避免多个视频讲述同一段剧情
     3. 检查 ASR 文本相似度，避免选取内容雷同的片段
     4. 尝试覆盖不同集数的不同故事线
@@ -1134,11 +1364,12 @@ def _select_diverse_clips(
         return []
     if len(candidates) <= count:
         return list(sorted(candidates, key=lambda x: x.start))
+    ordered = sorted(candidates, key=_highlight_priority)
 
     # 预计算每个候选的 ASR 文本
     cand_texts: dict[int, str] = {}
     if asr_segments:
-        for i, cand in enumerate(candidates):
+        for i, cand in enumerate(ordered):
             text = " ".join(
                 seg.text for seg in asr_segments
                 if seg.usable_for_highlight and not (seg.end <= cand.start or seg.start >= cand.end)
@@ -1163,7 +1394,7 @@ def _select_diverse_clips(
     selected_indices: list[int] = []
     used_ranges: list[tuple[float, float]] = []
 
-    for cand_idx, cand in enumerate(sorted(candidates, key=lambda x: x.score, reverse=True)):
+    for cand_idx, cand in enumerate(ordered):
         if len(selected) >= count:
             break
 
@@ -1198,7 +1429,7 @@ def _select_diverse_clips(
 
     # 如果分散选择不够，先回退到排名前N（不重复使用已选片段）
     if len(selected) < count:
-        for cand in sorted(candidates, key=lambda x: x.score, reverse=True):
+        for cand in ordered:
             if len(selected) >= count:
                 break
             if cand not in selected:
@@ -1349,6 +1580,59 @@ def _build_duration_bounded_window(
     else:
         status = "within_range"
     return round(start, 3), round(end, 3), round(final_duration, 3), status, reason
+
+
+def _plan_delivery_window(
+    candidate: HighlightCandidate,
+    runtime: PipelineRuntime,
+    tails: list[dict],
+    dialogue: DialogueBoundaries,
+    target_sec: float,
+    minimum_sec: float,
+    maximum_sec: float,
+    external_ending_sec: float,
+    append_original_tail: bool,
+) -> DeliveryWindow:
+    episode_map = runtime.episode_time_map
+    source_start, _, _ = _episode_range_for_start(candidate.start, episode_map, runtime.duration_sec)
+    source_end = min(runtime.duration_sec, _cross_episode_body_end_for_start(
+        candidate.start, episode_map, tails, runtime.duration_sec,
+    ))
+    start = dialogue.align_start(candidate.start, source_start)
+    tail_durations = {int(tail["episode_number"]): float(tail.get("tail_duration_seconds") or 0.0)
+                      for tail in tails if tail.get("episode_number") is not None} if append_original_tail else {}
+    _, _, ending_episode = _episode_range_for_start(
+        max(start, min(source_end, start + target_sec) - 0.01), episode_map, runtime.duration_sec,
+    )
+    for _ in range(3):
+        ending_sec = external_ending_sec + tail_durations.get(ending_episode, 0.0)
+        wanted_body = max(0.5, target_sec - ending_sec)
+        start_sec, end_sec, _, status, reason = _build_duration_bounded_window(
+            start, start + wanted_body, source_end, wanted_body, ending_sec, minimum_sec, maximum_sec, source_start,
+        )
+        aligned_start = dialogue.align_start(start_sec, source_start)
+        if end_sec - aligned_start + ending_sec <= maximum_sec:
+            start_sec = aligned_start
+        lower_end = max(start_sec + 0.3, start_sec + minimum_sec - ending_sec)
+        upper_end = min(source_end, start_sec + maximum_sec - ending_sec)
+        aligned_end = dialogue.align_end(end_sec, lower_end, upper_end)
+        if aligned_end != end_sec or start_sec != candidate.start:
+            reason = ",".join(filter(None, (reason, "dialogue_boundary")))
+        end_sec = aligned_end
+        _, _, actual_episode = _episode_range_for_start(
+            max(start_sec, end_sec - 0.01), episode_map, runtime.duration_sec,
+        )
+        if ending_episode == actual_episode or not tail_durations:
+            break
+        ending_episode = actual_episode
+    final_sec = max(0.0, end_sec - start_sec) + external_ending_sec + tail_durations.get(actual_episode, 0.0)
+    if final_sec < minimum_sec - 0.5:
+        status = "below_minimum_unavailable"
+    elif final_sec > maximum_sec + 0.5:
+        status = "above_maximum_unavailable"
+    else:
+        status = "within_range"
+    return DeliveryWindow(round(start_sec, 3), round(end_sec, 3), round(final_sec, 3), status, reason, actual_episode)
 
 
 def _tail_start_limit_for_range(
@@ -1540,12 +1824,25 @@ async def clip_render_node(state: GraphState) -> GraphState:
         # 横屏 + 用户勾选 convert_to_portrait → 转竖屏，用竖屏方案
         _meta = runtime.metadata
         _is_portrait = bool(_meta and _meta.height and _meta.width and _meta.height > _meta.width)
-        _convert_to_portrait = False
-        if not _is_portrait and getattr(config, "convert_to_portrait", False):
-            _convert_to_portrait = True
+        _source_width = int(getattr(_meta, "width", 0) or 0)
+        _source_height = int(getattr(_meta, "height", 0) or 0)
+        _convert_to_portrait, _portrait_conversion_reason = _resolve_portrait_conversion(
+            config, _source_width, _source_height
+        )
+        if _convert_to_portrait:
             _oc = config.portrait  # 转竖屏后用竖屏方案
         else:
             _oc = config.portrait if _is_portrait else config.landscape
+        if bool(getattr(config, "convert_to_portrait", False)) and not _convert_to_portrait:
+            logger.warning(
+                "portrait_conversion_suppressed",
+                source=f"{_source_width}x{_source_height}",
+                target=(
+                    f"{_configured_output_resolution(config)[0]}x{_configured_output_resolution(config)[1]}"
+                    if _configured_output_resolution(config) else "source"
+                ),
+                reason=_portrait_conversion_reason,
+            )
         # 片头/片尾文件列表（轮询使用）：扫描文件夹取视频文件
         _video_exts = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".m4v"}
         intro_files = _scan_video_folder(_oc.intro_folder, _video_exts)
@@ -1625,6 +1922,7 @@ async def clip_render_node(state: GraphState) -> GraphState:
                 KEEP_SOURCE_TAIL_APPEND_ENDING,
                 KEEP_SOURCE_TAIL_ONLY,
             },
+            use_gpu=bool(getattr(config, "use_gpu", True)),
         )
 
         # 准确数量模式：排名候选优先，原始候选用于扩大故事线覆盖；
@@ -1637,155 +1935,113 @@ async def clip_render_node(state: GraphState) -> GraphState:
                 continue
             candidate_seeds.append(candidate)
             seen_seed_ranges.add(key)
-        ranked_to_render = _select_diverse_clips(
-            candidate_seeds or ranked, max_clips, runtime.duration_sec,
-            min_gap_sec=96.0,
-            asr_segments=runtime.asr_segments,
-        )
-        attempt_count = max_clips + min(max_clips, 10)
-        ranked_to_render = _derive_start_variants(
-            ranked_to_render or candidate_seeds or ranked,
-            attempt_count,
-            runtime.duration_sec,
-            runtime.episode_time_map,
-            source_tail_manifest,
-        )
+        ranked_to_render = sorted(candidate_seeds, key=_highlight_priority)
+        if len(ranked_to_render) < max_clips * 2:
+            fallback_openings = _derive_start_variants(
+                ranked_to_render, max_clips * 2, runtime.duration_sec,
+                runtime.episode_time_map, source_tail_manifest,
+            )
+            known_starts = {round(candidate.start, 2) for candidate in ranked_to_render}
+            ranked_to_render.extend(item for item in fallback_openings if round(item.start, 2) not in known_starts)
 
-        # 全局兜底范围（实际时长由 bucket_plan + _bucket_bounds 提供）
-
-        # 找到第一集结束时间（用于识别第一集候选）
-        first_ep_end = 0.0
-        if runtime.episode_time_map:
-            for ep_start, ep_end, ep_num in runtime.episode_time_map:
-                if ep_num == 1:
-                    first_ep_end = ep_end
-                    break
-
-        # === H 个第一集片段：剧情去相似 + 均匀分到 A/B/C ===
+        first_episode = next(((start, end) for start, end, number in runtime.episode_time_map if number == 1), None)
         first_ep_target_slots: set[int] = set()
-        if first_episode_clips > 0 and first_ep_end > 0 and ranked_to_render:
-            # 第一集候选 = 在 ranked_to_render 中起点落在第一集区间的片段
-            first_ep_pool = [
-                (i, c) for i, c in enumerate(ranked_to_render)
-                if c.start < first_ep_end
-            ]
-            if first_ep_pool:
-                first_ep_picked_src_indices = _pick_first_episode_diverse(
-                    first_ep_pool,
-                    h=first_episode_clips,
-                    asr_segments=runtime.asr_segments,
-                    sim_threshold=0.4,
-                    min_gap_sec=180.0,
-                )
-                target_slot_indices = _distribute_indices_across_buckets(
-                    bucket_plan, len(first_ep_picked_src_indices)
-                )
-                # 抽出第一集候选 + 其他片段，按目标 slot 重排（避免连续 swap 互踩）
-                picked_set = set(first_ep_picked_src_indices)
-                first_ep_items = [ranked_to_render[i] for i in first_ep_picked_src_indices]
-                other_items = [
-                    ranked_to_render[i] for i in range(len(ranked_to_render))
-                    if i not in picked_set
-                ]
-                new_ranked: list = [None] * len(ranked_to_render)
-                for fe_item, slot in zip(first_ep_items, target_slot_indices):
-                    if 0 <= slot < len(new_ranked) and new_ranked[slot] is None:
-                        new_ranked[slot] = fe_item
-                        first_ep_target_slots.add(slot)
-                # 其余位置按原顺序填入非第一集候选
-                other_idx = 0
-                for slot in range(len(new_ranked)):
-                    if new_ranked[slot] is None and other_idx < len(other_items):
-                        new_ranked[slot] = other_items[other_idx]
-                        other_idx += 1
-                ranked_to_render = [r for r in new_ranked if r is not None]
+        if first_episode and first_episode_clips > 0 and ranked_to_render:
+            first_start, first_end = first_episode
+            if not any(first_start <= item.start < first_end for item in ranked_to_render):
+                ranked_to_render.append(HighlightCandidate(first_start, first_end, -50000))
+            first_ep_target_slots = set(_distribute_indices_across_buckets(bucket_plan, first_episode_clips))
+
+        needs_original_tail = highlight_mode in {KEEP_SOURCE_TAIL_APPEND_ENDING, KEEP_SOURCE_TAIL_ONLY}
+        dialogue = DialogueBoundaries(runtime.asr_segments)
+        rendered_ranges: list[tuple[float, float]] = []
+        story_beats: dict[int, HighlightCandidate] = {}
+        for candidate in ranked_to_render:
+            if not (candidate.signals.get("dialogue_anchor") or candidate.signals.get("action_anchor")):
+                continue
+            time_bin = int(candidate.start // 12)
+            previous = story_beats.get(time_bin)
+            if previous is None or candidate.score > previous.score:
+                story_beats[time_bin] = candidate
+        covered_beats: set[int] = set()
+        pending = list(ranked_to_render)
+        attempt_cap = max_clips + min(max_clips, 10)
 
         runtime.planned_clip_count = max_clips
         total = max(max_clips, 1)
         successful_items: list[HighlightCandidate] = []
         attempt_failures: list[dict] = []
 
-        for attempt_idx, item in enumerate(ranked_to_render):
-            if len(rendered_files) >= max_clips:
+        for attempt_idx in range(min(attempt_cap, len(ranked_to_render))):
+            if len(rendered_files) >= max_clips or not pending:
                 break
             slot_idx = len(rendered_files)
             output_path: Path | None = None
+            await _check_cancelled(runtime)
+            bucket, target_duration = bucket_plan[slot_idx]
+            bucket_min, _ = _bucket_bounds(bucket, duration_min_sec, duration_max_sec)
+            external_for_slot = (
+                external_ending_files[slot_idx % len(external_ending_files)]
+                if external_ending_files and highlight_mode in {KEEP_SOURCE_TAIL_APPEND_ENDING, TRIM_SOURCE_TAIL_APPEND_ENDING}
+                else None
+            )
+            external_duration = external_ending_durations.get(str(external_for_slot), 0.0)
+            first_options = [
+                (index, item) for index, item in enumerate(pending)
+                if first_episode and first_episode[0] <= item.start < first_episode[1]
+            ]
+            all_options = list(enumerate(pending))
+            options = first_options if slot_idx in first_ep_target_slots and first_options else all_options
+
+            def assess_window(candidate: HighlightCandidate, window: DeliveryWindow):
+                overlap, fresh = overlap_with_rendered(window.start, window.end, rendered_ranges)
+                body_duration = max(window.end - window.start, 0.001)
+                same_opening = any(abs(window.start - start) < 2.0 for start, _ in rendered_ranges)
+                cuts = int(dialogue.cut_speech(window.start) is not None) + int(dialogue.cut_speech(window.end) is not None)
+                rank_cost = min(candidate.rank, 16) / 16.0 if candidate.rank > 0 else 1.0
+                story_gain = sum(
+                    (0.6 + beat.score / 100.0) * (1.25 if beat.signals.get("dialogue_anchor") else 1.0)
+                    for time_bin, beat in story_beats.items()
+                    if time_bin not in covered_beats and window.start <= beat.start and beat.end <= window.end
+                )
+                cost = (
+                    overlap * 0.35 + (1.0 - fresh / body_duration) * 0.54 + rank_cost * 0.12
+                    + abs(target_duration - window.final_duration) / max(target_duration, 1.0) * 0.18
+                    - max(0.0, min(candidate.score / 100.0, 1.0)) * 0.16
+                    - min(fresh / 300.0, 1.0) * 0.22
+                    - min(story_gain / max(3.0, target_duration / 32.0), 1.0) * 0.34
+                )
+                return (window.status != "within_range", same_opening, overlap >= 0.79, cuts, cost)
+
+            evaluated = []
+            for index, candidate in options:
+                window = _plan_delivery_window(
+                    candidate, runtime, source_tail_manifest, dialogue, target_duration,
+                    duration_min_sec, duration_max_sec, external_duration, needs_original_tail,
+                )
+                key = assess_window(candidate, window)
+                evaluated.append((key, index, window))
+                if (key[1] or key[2] or key[3]) and target_duration - bucket_min > 8.0:
+                    shorter = _plan_delivery_window(
+                        candidate, runtime, source_tail_manifest, dialogue, bucket_min + 0.5,
+                        duration_min_sec, duration_max_sec, external_duration, needs_original_tail,
+                    )
+                    if shorter.final_duration >= bucket_min - 0.5:
+                        evaluated.append((assess_window(candidate, shorter), index, shorter))
+
+            _, item_index, chosen = min(evaluated, key=lambda option: option[0])
+            item = pending.pop(item_index)
+            actual_start, actual_end = chosen.start, chosen.end
+            expected_final_duration = chosen.final_duration
+            duration_status, duration_reason = chosen.status, chosen.reason
+            tail_item = next((tail for tail in source_tail_manifest
+                              if tail.get("episode_number") == chosen.ending_episode), None) if needs_original_tail else None
+            if any(abs(actual_start - start) < 0.05 and abs(actual_end - end) < 0.05
+                   for start, end in rendered_ranges):
+                continue
+
             try:
-                # 每个片段渲染前检查取消，避免取消后还产出视频
-                await _check_cancelled(runtime)
-                bucket, target_duration = bucket_plan[slot_idx] if slot_idx < len(bucket_plan) else ("B", 300.0)
-                actual_start = item.start
-                actual_end = _cross_episode_body_end_for_start(
-                    actual_start,
-                    runtime.episode_time_map,
-                    source_tail_manifest,
-                    runtime.duration_sec,
-                )
-                body_end_limit = actual_end
-
-                # 第一集兜底：如果已被识别为第一集插槽，但片段本身没落在第一集区段，
-                # 则把起点拉到 0，确保涉及第一集（向后兜底逻辑）
-                if slot_idx in first_ep_target_slots and first_ep_end > 0:
-                    if actual_start > first_ep_end:
-                        actual_start = 0.0
-
-                    # The fallback start changes episode context, so refresh
-                    # the body boundary before rendering. Otherwise the clip
-                    # could inherit the previous candidate's tail boundary.
-                    actual_end = _cross_episode_body_end_for_start(
-                        actual_start,
-                        runtime.episode_time_map,
-                        source_tail_manifest,
-                        runtime.duration_sec,
-                    )
-                    body_end_limit = actual_end
-
-                # 新高光策略：候选只负责识别爆款开头，结尾固定为该起点所在原集正文末端。
-                episode_start, _episode_end, _episode_number = _episode_range_for_start(
-                    actual_start, runtime.episode_time_map, runtime.duration_sec
-                )
-                actual_start = max(
-                    episode_start,
-                    min(actual_start, max(episode_start, body_end_limit - 0.5)),
-                )
-                ending_duration_sec = 0.0
-                tail_item = None
-                selected_ending = None
-                if highlight_mode in {KEEP_SOURCE_TAIL_APPEND_ENDING, KEEP_SOURCE_TAIL_ONLY}:
-                    available_episode_numbers = _get_episode_numbers(
-                        actual_start, body_end_limit, runtime.episode_time_map
-                    )
-                    ending_episode_number = max(available_episode_numbers) if available_episode_numbers else None
-                    tail_item = next(
-                        (
-                            item_tail for item_tail in source_tail_manifest
-                            if ending_episode_number is not None
-                            and int(item_tail.get("episode_number", -1)) == int(ending_episode_number)
-                        ),
-                        None,
-                    )
-                    ending_duration_sec += float((tail_item or {}).get("tail_duration_seconds") or 0.0)
-                if highlight_mode in {KEEP_SOURCE_TAIL_APPEND_ENDING, TRIM_SOURCE_TAIL_APPEND_ENDING}:
-                    selected_ending = external_ending_files[slot_idx % len(external_ending_files)] if external_ending_files else None
-                    ending_duration_sec += external_ending_durations.get(str(selected_ending), 0.0)
-
-                source_body_start = 0.0
-                for ep_start, ep_end, _ep_num in runtime.episode_time_map:
-                    if ep_start <= actual_start < ep_end:
-                        source_body_start = float(ep_start)
-                        break
-                actual_start, actual_end, expected_final_duration, duration_status, duration_reason = (
-                    _build_duration_bounded_window(
-                        actual_start,
-                        actual_start + max(float(target_duration or 0.0), 0.5),
-                        min(body_end_limit, runtime.duration_sec),
-                        float(target_duration or 0.0),
-                        ending_duration_sec,
-                        duration_min_sec,
-                        duration_max_sec,
-                        source_body_start,
-                    )
-                )
+                body_end_limit = runtime.duration_sec
                 if actual_end <= actual_start + 0.3:
                     logger.warning(
                         "clip_render_skip_no_body_before_tail",
@@ -1872,28 +2128,102 @@ async def clip_render_node(state: GraphState) -> GraphState:
                     if external_ending_path:
                         optimized_ending_paths.append(Path(external_ending_path))
 
-                required_ending_count = (
-                    2 if highlight_mode == KEEP_SOURCE_TAIL_APPEND_ENDING
-                    else 1 if highlight_mode in {
-                        TRIM_SOURCE_TAIL_APPEND_ENDING,
-                        KEEP_SOURCE_TAIL_ONLY,
-                    }
-                    else 0
+                delivery_strategy = choose_delivery_strategy(
+                    mode=highlight_mode,
+                    watermark_enabled=bool(getattr(config, "watermark_enabled", False)),
+                    ending_count=len(optimized_ending_paths),
+                    convert_to_portrait=_convert_to_portrait,
+                    has_drama_overlay=bool(overlay_name),
+                    has_text_overlays=bool(text_overlays),
+                    has_image_stickers=bool(image_stickers),
+                    has_intro=intro_path is not None,
+                    has_output_resolution=_configured_output_resolution(config) is not None,
                 )
-                use_single_pass = (
-                    supports_unified_delivery_mode(highlight_mode)
-                    and not _convert_to_portrait
-                    and bool(getattr(config, "watermark_enabled", False))
-                    and not overlay_name
-                    and not text_overlays
-                    and not image_stickers
-                    and intro_path is None
-                    and _configured_output_resolution(config) is None
-                    and len(optimized_ending_paths) == required_ending_count
+                use_single_pass = delivery_strategy.name == SINGLE_PASS_DELIVERY
+                logger.info(
+                    "delivery_strategy_selected",
+                    rank=item.rank,
+                    idx=slot_idx,
+                    strategy=delivery_strategy.name,
+                    reason=delivery_strategy.reason,
+                    ending_count=len(optimized_ending_paths),
+                    highlight_mode=highlight_mode,
                 )
 
                 _rendered_ok = False
                 single_pass_result = None
+                body_render_metrics: dict = {}
+                ending_prepare_metrics: list[dict] = []
+                prepared_source_tail_manifest = source_tail_manifest
+                prepared_external_ending_path = external_ending_path
+                watermark_in_body = False
+                body_watermark_mode = ""
+
+                # Fast delivery keeps the expensive, per-clip watermark encode
+                # inside the precise body render.  Endings are short assets and
+                # are watermarked once in a content-addressed cache, so all four
+                # delivery modes can finish with a stream-copy mux when signatures
+                # match.  Portrait/intro/resolution cases keep the conservative
+                # legacy path because they still require a whole-output transform.
+                can_pre_render_watermark = (
+                    bool(getattr(config, "watermark_enabled", False))
+                    and not use_single_pass
+                    and intro_path is None
+                    and outro_path is None
+                    and _configured_output_resolution(config) is None
+                )
+                if can_pre_render_watermark:
+                    try:
+                        prepared_watermark = await asyncio.to_thread(
+                            prepare_watermark_for_delivery,
+                            str(video_path), str(output_path), runtime.drama_name or "",
+                            getattr(config, "watermark_template_path", "") or None,
+                            getattr(config, "watermark_template_id", "") or None,
+                            runtime.drama_name or "",
+                        )
+                        if not prepared_watermark.canvas_path:
+                            raise RuntimeError("watermark canvas unavailable")
+
+                        if tail_item and tail_item.get("tail_asset_path"):
+                            prepared_tail, tail_metric = await _prepare_cached_watermarked_ending(
+                                Path(tail_item["tail_asset_path"]), output_dir,
+                                runtime.drama_name or "", config,
+                                runtime.final_video_bitrate_kbps,
+                            )
+                            tail_metric["asset_type"] = "source_tail"
+                            ending_prepare_metrics.append(tail_metric)
+                            prepared_source_tail_manifest = [dict(item_tail) for item_tail in source_tail_manifest]
+                            for item_tail in prepared_source_tail_manifest:
+                                if int(item_tail.get("episode_number", -1)) == int(tail_item.get("episode_number", -2)):
+                                    item_tail["tail_asset_path"] = str(prepared_tail)
+                                    break
+
+                        if external_ending_path:
+                            prepared_external, external_metric = await _prepare_cached_watermarked_ending(
+                                external_ending_path, output_dir,
+                                runtime.drama_name or "", config,
+                                runtime.final_video_bitrate_kbps,
+                            )
+                            external_metric["asset_type"] = "external_ending"
+                            ending_prepare_metrics.append(external_metric)
+                            prepared_external_ending_path = prepared_external
+
+                        watermark_in_body = True
+                        body_watermark_mode = prepared_watermark.mode or "canvas"
+                        body_watermark_canvas_path = prepared_watermark.canvas_path
+                    except Exception as exc:
+                        # Never trade a template/cache issue for a lost output;
+                        # the existing final-watermark path remains the safe fallback.
+                        logger.warning(
+                            "delivery_prewatermark_fallback_legacy",
+                            rank=item.rank, idx=slot_idx, error=str(exc)[:600],
+                        )
+                        watermark_in_body = False
+                        body_watermark_canvas_path = None
+                        prepared_source_tail_manifest = source_tail_manifest
+                        prepared_external_ending_path = external_ending_path
+                else:
+                    body_watermark_canvas_path = None
                 if use_single_pass:
                     try:
                         single_pass_result = await render_portrait_delivery(
@@ -1910,6 +2240,12 @@ async def clip_render_node(state: GraphState) -> GraphState:
                             delivery_mode=highlight_mode,
                         )
                         _rendered_ok = True
+                        body_render_metrics = {
+                            "encoder": single_pass_result.encoder,
+                            "decode_mode": single_pass_result.decode_mode,
+                            "watermark_in_body": True,
+                            "render_pass_count": single_pass_result.render_pass_count,
+                        }
                     except Exception as _rerr:
                         logger.warning(
                             "delivery_single_pass_fallback_legacy",
@@ -1918,10 +2254,14 @@ async def clip_render_node(state: GraphState) -> GraphState:
                             attempt_idx=attempt_idx,
                             error=str(_rerr)[:600],
                         )
+                        delivery_strategy = DeliveryStrategy(
+                            STAGED_LEGACY,
+                            "single_pass_failed_fallback_to_staged",
+                        )
 
                 if not _rendered_ok:
                     try:
-                        await render_clip_with_slowmo_freeze(
+                        body_render_metrics = await render_clip_with_slowmo_freeze(
                             video_path, output_path,
                             actual_start, actual_end,
                             slowmo_sec=1.5,
@@ -1933,6 +2273,8 @@ async def clip_render_node(state: GraphState) -> GraphState:
                             outro_path=outro_path,
                             convert_to_portrait=_convert_to_portrait,
                             blur_strength=int(getattr(config, "blur_strength", 10) or 10),
+                            watermark_canvas_path=body_watermark_canvas_path,
+                            final_video_bitrate_kbps=runtime.final_video_bitrate_kbps,
                         )
                         _rendered_ok = True
                     except Exception as _rerr:
@@ -1988,6 +2330,8 @@ async def clip_render_node(state: GraphState) -> GraphState:
                         "watermark_status": "applied",
                         "watermark_mode": single_pass_result.watermark_mode,
                         "delivery_mode": highlight_mode,
+                        "delivery_strategy": delivery_strategy.name,
+                        "delivery_strategy_reason": delivery_strategy.reason,
                         "render_mode": single_pass_result.mode,
                         "render_pass_count": single_pass_result.render_pass_count,
                         "encoder": single_pass_result.encoder,
@@ -2003,9 +2347,32 @@ async def clip_render_node(state: GraphState) -> GraphState:
                         actual_start,
                         actual_end,
                         episode_numbers,
-                        source_tail_manifest,
-                        external_ending_path,
+                        prepared_source_tail_manifest,
+                        prepared_external_ending_path,
+                        watermark_already_applied=watermark_in_body,
+                        watermark_mode=body_watermark_mode,
                     )
+                    postprocess_result["delivery_strategy"] = delivery_strategy.name
+                    postprocess_result["delivery_strategy_reason"] = delivery_strategy.reason
+                if single_pass_result is not None:
+                    quality_report = await validate_final_output(
+                        output_path,
+                        expected_resolution=_configured_output_resolution(config),
+                        source_resolution=(runtime.metadata.width, runtime.metadata.height)
+                        if runtime.metadata and runtime.metadata.width and runtime.metadata.height
+                        else None,
+                    )
+                    postprocess_result["output_quality"] = quality_report.as_dict()
+                    logger.info(
+                        "final_output_quality_validated",
+                        out=output_path.name,
+                        **quality_report.as_dict(),
+                    )
+                postprocess_result["body_render"] = body_render_metrics
+                postprocess_result["ending_prepare"] = ending_prepare_metrics
+                postprocess_result["final_encode_passes"] = (
+                    1 if watermark_in_body or single_pass_result is not None else 2
+                )
                 actual_output_duration = (await probe_video(output_path)).duration_sec
                 postprocess_result.update({
                     "planned_body_duration_sec": round(actual_end - actual_start, 3),
@@ -2020,11 +2387,29 @@ async def clip_render_node(state: GraphState) -> GraphState:
                     out_size_mb = round(output_path.stat().st_size / (1024 * 1024), 1)
                 except Exception:
                     out_size_mb = -1
-                logger.info("clip_render_done", rank=item.rank, idx=slot_idx, attempt_idx=attempt_idx,
-                            elapsed=round(render_elapsed, 1), size_mb=out_size_mb,
-                            out=output_path.name)
+                logger.info(
+                    "clip_render_done",
+                    rank=item.rank,
+                    idx=slot_idx,
+                    attempt_idx=attempt_idx,
+                    elapsed=round(render_elapsed, 1),
+                    size_mb=out_size_mb,
+                    final_encode_passes=postprocess_result["final_encode_passes"],
+                    body_encoder=body_render_metrics.get("encoder", ""),
+                    tail_strategies=[
+                        step.get("strategy", "")
+                        for step in postprocess_result.get("tail_concat_steps", [])
+                    ],
+                    out=output_path.name,
+                )
 
-                item.output_filename = output_path.name
+                if encoder := body_render_metrics.get("encoder"):
+                    await emitter.notice(f"本条正文编码 {encoder} · 成片渲染 {render_elapsed:.1f}s",
+                                         code="render.encoder")
+                rendered_ranges.append((actual_start, actual_end))
+                covered_beats.update(time_bin for time_bin, beat in story_beats.items()
+                                     if actual_start <= beat.start and beat.end <= actual_end)
+                item = replace(item, start=actual_start, end=actual_end, output_filename=output_path.name)
                 rendered_files.append(str(output_path))
                 successful_items.append(item)
                 all_clip_assets.append({
@@ -2048,7 +2433,7 @@ async def clip_render_node(state: GraphState) -> GraphState:
                     **postprocess_result,
                 })
 
-                percent = 92 + 8 * len(rendered_files) / total
+                percent = 100 * len(rendered_files) / total
                 await emitter.progress(PipelineStage.CLIP_RENDER, percent)
 
             except JobCancelledError:

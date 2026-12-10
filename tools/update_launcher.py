@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from release_common import sha256_file
-from updater import ProgressCallback, apply_updates, stop_sidecar
+from updater import ProgressCallback, apply_updates
 
 
 APP_NAME = "LocalHighlightStudio"
@@ -99,7 +99,7 @@ def _read_package_manifest(package: Path) -> dict:
         except KeyError as exc:
             raise ValueError(f"组件包缺少 update-manifest.json: {package.name}") from exc
     manifest = json.loads(payload.decode("utf-8"))
-    if manifest.get("format") != 1 or manifest.get("product") != APP_NAME:
+    if manifest.get("format") not in {1, 2} or manifest.get("product") != APP_NAME:
         raise ValueError(f"不支持的组件更新包: {package.name}")
     return manifest
 
@@ -194,9 +194,6 @@ def apply_bundle(
 ) -> None:
     # The bridge owns the update engine instead of invoking the installed
     # updater. This lets the first corrective update replace updater.exe too.
-    if progress_callback is not None:
-        progress_callback(0, "正在准备更新", "正在停止后台服务")
-    stop_sidecar()
     apply_updates(
         plan.packages,
         install_dir,
@@ -269,10 +266,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
         else:
             apply_bundle(install_dir, plan, restart=not args.no_restart)
-            _message(f"更新到 {plan.target_version} 成功。")
+            if not args.no_ui:
+                _message(f"更新到 {plan.target_version} 成功。")
         return 0
     except Exception as exc:
-        _message(str(exc), flags=0x10)
+        if args.no_ui:
+            print(str(exc), file=sys.stderr)
+        else:
+            _message(str(exc), flags=0x10)
         return 1
 
 

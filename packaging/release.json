@@ -1,26 +1,53 @@
 {
   "product": "LocalHighlightStudio",
-  "product_version": "1.1.1",
-  "build_number": 6,
+  "product_version": "1.1.7",
+  "build_number": 13,
+  "max_offline_installer_bytes": 2538955233,
+  "amd_asr_archive": {
+    "bytes": 431626421,
+    "sha256": "36f8479ce34d53a0d20bf2ef865b5bd4a57bcc1e8bd571f4b9f4abe0b81bf294"
+  },
   "protocol_version": 1,
   "minimum_upgrade_version": "1.0.0",
-  "update_feed_url": "",
-  "bundle_env_file": true,
+  "update_feed_url": "https://github.com/easterndd/LocalHightlightStudio/releases/latest/download/release-feed.json",
+  "update_public_key": "25a35caf8a61d7b4a6e5a9e9640dab60e8ffa093360f6231792741b9a8ace4d8",
+  "bundle_env_file": false,
   "license_enforcement": "required",
   "license_public_key_id": "ed25519-2026-01",
+  "whisper_turbo_artifact": {
+    "url": "https://huggingface.co/mydubber-org/whisper-large-v3-turbo-ct2-int8/resolve/f255422cd82f7154f27691cfb8de76bdefab2ea5/",
+    "files": {
+      "model.bin": [819450933, "b22022c903ac599f60e03740ed9d57972f449a3f393b55f0518d517a4382871d"],
+      "config.json": [2487, "27ec8ecb8ba05f3ac81522a7a035bd5ab19a5b567640bf68ccec90ded4fc1726"],
+      "preprocessor_config.json": [340, "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"],
+      "tokenizer.json": [2710337, "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd"],
+      "vocabulary.json": [1119981, "697ee5a65726e46b4d294d1a243d98e1878f5d81caba17891b1c5ebab7a912a9"],
+      "LICENSE": [1063, "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d"]
+    }
+  },
+  "nvidia_cublas_artifact": {
+    "url": "https://files.pythonhosted.org/packages/e2/2a/4f27ca96232e8b5269074a72e03b4e0d43aa68c9b965058b1684d07c6ff8/nvidia_cublas_cu12-12.4.5.8-py3-none-win_amd64.whl",
+    "bytes": 396895858,
+    "sha256": "5a796786da89203a0657eda402bcdcec6180254a8ac22d72213abc42069522dc",
+    "members": {
+      "nvidia/cublas/bin/cublas64_12.dll": "bin/cublas64_12.dll",
+      "nvidia/cublas/bin/cublasLt64_12.dll": "bin/cublasLt64_12.dll",
+      "nvidia_cublas_cu12-12.4.5.8.dist-info/License.txt": "License.txt"
+    }
+  },
   "size_limits_mb": {
     "desktop": 300,
-    "sidecar": 950,
+    "sidecar": 1700,
     "updater": 30,
     "ffmpeg": 300,
-    "models": 1600
+    "models": 3600
   },
   "components": {
-    "desktop": "1.1.1",
-    "sidecar": "1.1.1",
-    "updater": "1.0.2",
+    "desktop": "1.1.7",
+    "sidecar": "1.1.7",
+    "updater": "1.0.3",
     "ffmpeg": "8.1.0",
-    "models": "1.0.0",
+    "models": "1.2.0",
     "runtime_env": "1.0.1"
   }
 }

@@ -1,0 +1,88 @@
+name: Publish incremental Windows update
+
+on:
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Publish a one-time delta for installations that lack the online updater
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-incremental-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: [self-hosted, Windows, X64, lhs-release]
+    environment: windows-release
+    env:
+      LHS_RELEASE_UPDATE_PUBLIC_KEY: ${{ vars.LHS_RELEASE_UPDATE_PUBLIC_KEY }}
+      LHS_PUBLIC_RELEASE_REPO: ${{ vars.LHS_PUBLIC_RELEASE_REPO || github.repository }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and verify Windows components
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:LHS_PUBLIC_RELEASE_REPO -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'Set LHS_PUBLIC_RELEASE_REPO' }
+          if (-not (Test-Path -LiteralPath $env:LHS_RELEASE_BASE_MANIFEST)) { throw 'Provision LHS_RELEASE_BASE_MANIFEST on the runner' }
+          $env:LHS_RELEASE_UPDATE_FEED_URL = "https://github.com/$env:LHS_PUBLIC_RELEASE_REPO/releases/latest/download/release-feed.json"
+          if (-not $env:LHS_RELEASE_UPDATE_PUBLIC_KEY) { $env:LHS_RELEASE_UPDATE_PUBLIC_KEY = (Get-Content -LiteralPath 'packaging/release.json' -Raw | ConvertFrom-Json).update_public_key }
+          "LHS_RELEASE_UPDATE_PUBLIC_KEY=$env:LHS_RELEASE_UPDATE_PUBLIC_KEY" >> $env:GITHUB_ENV
+          if ($env:LHS_RELEASE_UPDATE_PUBLIC_KEY -notmatch '^[0-9a-fA-F]{64}$') { throw 'Set LHS_RELEASE_UPDATE_PUBLIC_KEY' }
+          $env:PYTHONPATH = 'backend'
+          python -m pytest tests -q
+          python tools/build_release.py build-desktop --clean-build
+          python tools/build_release.py build-sidecar --clean-build
+          if ('${{ inputs.bootstrap }}' -eq 'true') {
+            python tools/build_release.py build-updater
+            python tools/build_release.py build-update-launcher
+          }
+          python tools/build_release.py assemble --channel offline
+          python tools/build_release.py verify --channel offline
+      - name: Sign and publish delta assets
+        if: ${{ !inputs.bootstrap }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.LHS_PUBLIC_RELEASE_TOKEN || github.token }}
+          LHS_RELEASE_UPDATE_PRIVATE_KEY: ${{ secrets.LHS_RELEASE_UPDATE_PRIVATE_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = (Get-Content -LiteralPath 'packaging/release.json' -Raw | ConvertFrom-Json).product_version
+          $output = Join-Path $env:RUNNER_TEMP "lhs-update-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $baselines = @($env:LHS_RELEASE_BASE_MANIFEST)
+          if ($env:LHS_RELEASE_BASE_MANIFEST_DIR) {
+            $baselines += Get-ChildItem -LiteralPath $env:LHS_RELEASE_BASE_MANIFEST_DIR -File -Filter '*.json' | ForEach-Object FullName
+          }
+          $baseArgs = foreach ($baseline in ($baselines | Sort-Object -Unique)) { '--base-manifest'; $baseline }
+          python tools/prepare_github_update.py --release build/staging/offline/LocalHighlightStudio @baseArgs --repository $env:LHS_PUBLIC_RELEASE_REPO --output $output
+          $assets = @(Get-ChildItem -LiteralPath $output -File | ForEach-Object FullName)
+          gh release create "v$version" --repo $env:LHS_PUBLIC_RELEASE_REPO --draft --title "LocalHighlightStudio $version" --notes "Windows x64 incremental update" @assets
+          gh release edit "v$version" --repo $env:LHS_PUBLIC_RELEASE_REPO --draft=false --latest
+      - name: Publish the initial bootstrap delta
+        if: ${{ inputs.bootstrap }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.LHS_PUBLIC_RELEASE_TOKEN || github.token }}
+          LHS_RELEASE_UPDATE_PRIVATE_KEY: ${{ secrets.LHS_RELEASE_UPDATE_PRIVATE_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = (Get-Content -LiteralPath 'packaging/release.json' -Raw | ConvertFrom-Json).product_version
+          $source = (Get-Content -LiteralPath $env:LHS_RELEASE_BASE_MANIFEST -Raw | ConvertFrom-Json).product_version
+          python tools/build_release.py update-bundle --channel offline --base-manifest $env:LHS_RELEASE_BASE_MANIFEST
+          $asset = "dist/LocalHighlightStudio-Update-$source-to-$version-windows-x64.zip"
+          if ((Get-Item -LiteralPath $asset).Length -ge 2GB) { throw 'Bootstrap exceeds GitHub Releases asset limit' }
+          $output = Join-Path $env:RUNNER_TEMP "lhs-bootstrap-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          python tools/prepare_github_update.py --bootstrap --release build/staging/offline/LocalHighlightStudio --base-manifest $env:LHS_RELEASE_BASE_MANIFEST --repository $env:LHS_PUBLIC_RELEASE_REPO --output $output
+          $feed = Join-Path $output 'release-feed.json'
+          gh release create "v$version" --repo $env:LHS_PUBLIC_RELEASE_REPO --draft --title "LocalHighlightStudio $version" --notes "Extract the ZIP and run LocalHighlightStudio-Update.exe to enable in-app updates." $asset $feed
+          gh release edit "v$version" --repo $env:LHS_PUBLIC_RELEASE_REPO --draft=false --latest

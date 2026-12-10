@@ -12,6 +12,8 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import urllib.request
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +21,7 @@ from pathlib import Path
 from release_common import (
     COMPONENT_ROOTS,
     iter_files,
+    safe_extract_zip,
     sha256_file,
     verify_file_records,
     write_release_manifest,
@@ -192,6 +195,15 @@ def build_desktop(*, clean: bool) -> None:
         f"build_date={datetime.now(timezone.utc).isoformat(timespec='seconds')}\n",
         encoding="utf-8",
     )
+    trust = generated.with_name("update_trust.json")
+    update_url = os.getenv("LHS_RELEASE_UPDATE_FEED_URL", metadata.get("update_feed_url", "")).strip()
+    update_key = os.getenv("LHS_RELEASE_UPDATE_PUBLIC_KEY", metadata.get("update_public_key", "")).strip()
+    if update_url or update_key:
+        if not update_url.startswith("https://") or len(bytes.fromhex(update_key)) != 32:
+            raise ValueError("online updates require an HTTPS feed and a 32-byte Ed25519 public key in hex")
+        trust.write_text(json.dumps({"feed_url": update_url, "public_key": update_key}), encoding="utf-8")
+    else:
+        trust.unlink(missing_ok=True)
     run_pyinstaller(
         "desktop", ROOT / "desktop" / "localhighlightstudio.spec", DESKTOP_OUT,
         BUILD / "desktop_work", clean=clean,
@@ -245,6 +257,65 @@ def copy_ffmpeg_runtime(target: Path) -> None:
         shutil.copy2(item, target / name)
 
 
+def verified_release_asset(path: Path, size: int, digest: str, url: str | None) -> None:
+    if path.is_file() and path.stat().st_size == size and sha256_file(path) == digest:
+        return
+    if url is None:
+        raise ValueError(f"asset does not match release metadata: {path}")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    log(f"downloading pinned release asset: {path.name}")
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        with urllib.request.urlopen(url, timeout=90) as response, temporary.open("wb") as handle:
+            remaining = size + 1
+            while remaining > 0 and (chunk := response.read(min(1024 * 1024, remaining))):
+                handle.write(chunk)
+                remaining -= len(chunk)
+        if temporary.stat().st_size != size or sha256_file(temporary) != digest:
+            raise ValueError(f"downloaded release asset failed verification: {path.name}")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def copy_release_models(source: Path, target: Path, artifact: dict | None) -> None:
+    if not artifact:
+        copy_tree(source, target, ignore=ignore_model_cache)
+        return
+
+    configured = os.getenv("LHS_WHISPER_TURBO_INT8_DIR", "").strip()
+    cache = Path(configured).resolve() if configured else BUILD / "bundle_assets" / "whisper-turbo-int8"
+    for name, (size, digest) in artifact["files"].items():
+        verified_release_asset(cache / name, size, digest, None if configured else artifact["url"] + name)
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        ignored = ignore_model_cache(directory, names)
+        if Path(directory) == source:
+            ignored.add("faster-whisper-turbo")
+        return ignored
+
+    copy_tree(source, target, ignore=ignore)
+    whisper_target = target / "faster-whisper-turbo"
+    whisper_target.mkdir()
+    for name in artifact["files"]:
+        shutil.copy2(cache / name, whisper_target / name)
+
+
+def copy_nvidia_cublas(target: Path, artifact: dict) -> None:
+    configured = os.getenv("LHS_NVIDIA_CUBLAS_WHEEL", "").strip()
+    cache = BUILD / "bundle_assets" / artifact["url"].rsplit("/", 1)[-1]
+    wheel = Path(configured).resolve() if configured else cache
+    verified_release_asset(wheel, artifact["bytes"], artifact["sha256"], None if configured else artifact["url"])
+    with zipfile.ZipFile(wheel) as archive:
+        for member, relative in artifact["members"].items():
+            destination = target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(member) as source, destination.open("wb") as output:
+                shutil.copyfileobj(source, output, length=1024 * 1024)
+
+
 def staging_release(channel: str) -> Path:
     return STAGING / channel / "LocalHighlightStudio"
 
@@ -273,7 +344,9 @@ def assemble(channel: str) -> Path:
 
     if channel == "offline":
         models_source = Path(os.getenv("LOCALHIGHLIGHTSTUDIO_MODELS_DIR", str(ROOT / "models")))
-        copy_tree(models_source, release / "models", ignore=ignore_model_cache)
+        copy_release_models(models_source.resolve(), release / "models", metadata.get("whisper_turbo_artifact"))
+        if artifact := metadata.get("nvidia_cublas_artifact"):
+            copy_nvidia_cublas(release / "sidecar" / "cuda", artifact)
 
     write_release_manifest(release, metadata, channel=channel)
     log(f"assembled {channel} staging directory: {release}")
@@ -473,15 +546,22 @@ def create_update_package(
         raise ValueError(f"component is not present in release manifest: {component}")
     remove: list[str] = []
     from_version = ""
+    old_component = {}
+    files = component_manifest["files"]
     if base_manifest_path:
         base = json.loads(base_manifest_path.read_text(encoding="utf-8"))
+        if base.get("product") != manifest["product"]:
+            raise ValueError("base and target manifests belong to different products")
         old_component = base.get("components", {}).get(component, {})
         from_version = str(old_component.get("version", ""))
-        old_files = {str(item["path"]) for item in old_component.get("files", [])}
+        if not from_version:
+            raise ValueError(f"component is not present in base manifest: {component}")
+        old_files = {str(item["path"]): item for item in old_component.get("files", [])}
         new_files = {str(item["path"]) for item in component_manifest["files"]}
-        remove = sorted(old_files - new_files)
+        remove = sorted(old_files.keys() - new_files)
+        files = [record for record in files if old_files.get(record["path"]) != record]
     metadata = {
-        "format": 1,
+        "format": 2 if base_manifest_path else 1,
         "product": manifest["product"],
         "product_version": manifest["product_version"],
         "protocol_version": manifest["protocol_version"],
@@ -489,9 +569,14 @@ def create_update_package(
         "from_version": from_version,
         "component_version": component_manifest["version"],
         "component_sha256": component_manifest["sha256"],
-        "files": component_manifest["files"],
+        "files": files,
         "remove": remove,
     }
+    if base_manifest_path:
+        metadata.update(
+            base_files=old_component["files"],
+            target_files=component_manifest["files"],
+        )
     version_label = str(component_manifest["version"])
     transition = f"{from_version}-to-{version_label}" if from_version else version_label
     output = DIST / "updates" / f"{component}-{transition}-windows-x64.zip"
@@ -499,8 +584,9 @@ def create_update_package(
     output.unlink(missing_ok=True)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         archive.writestr("update-manifest.json", json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
-        for path in iter_files(release, COMPONENT_ROOTS[component]):
-            archive.write(path, (Path("payload") / path.relative_to(release)).as_posix())
+        for record in files:
+            relative = record["path"]
+            archive.write(release / relative, f"payload/{relative}")
     checksum = sha256_file(output)
     output.with_suffix(output.suffix + ".sha256").write_text(f"{checksum}  {output.name}\n", encoding="ascii")
     if publish_to_feed:
@@ -639,26 +725,38 @@ def find_iscc() -> Path:
     raise FileNotFoundError("Inno Setup 6 compiler not found; set INNO_SETUP_COMPILER")
 
 
-def build_installer(channel: str) -> Path:
+def build_installer(channel: str, *, amd_asr_archive: Path | None = None) -> Path:
     if not SETUP_ICON.is_file():
         raise FileNotFoundError(f"installer icon is missing: {SETUP_ICON}")
+    if amd_asr_archive and channel != "offline":
+        raise ValueError("bundled AMD ASR requires the offline release")
     release = staging_release(channel)
     verify_release(release, channel)
     metadata = load_metadata()
-    temporary_output_dir = BUILD / "installer" / channel
+    installer_variant = "offline-universal" if amd_asr_archive else channel
+    if amd_asr_archive:
+        artifact = metadata["amd_asr_archive"]
+        verified_release_asset(amd_asr_archive, artifact["bytes"], artifact["sha256"], None)
+    temporary_output_dir = BUILD / "installer" / installer_variant
     replace_dir(temporary_output_dir)
     temporary_output_dir.mkdir(parents=True, exist_ok=True)
+    amd_args = []
+    if amd_asr_archive:
+        with zipfile.ZipFile(amd_asr_archive) as archive:
+            safe_extract_zip(archive, temporary_output_dir)
+        amd_args.append(f"/DAmdAsrDir={temporary_output_dir / 'amd-asr'}")
     run([
         str(find_iscc()),
         f"/DMyAppVersion={metadata['product_version']}",
         f"/DMyBuildNumber={metadata.get('build_number', 1)}",
         f"/DSourceDir={release}",
-        f"/DReleaseChannel={channel}",
+        f"/DReleaseChannel={installer_variant}",
         f"/DOutputDir={temporary_output_dir}",
+        *amd_args,
         str(PACKAGING / "LocalHighlightStudio.iss"),
     ])
     output_name = (
-        f"LocalHighlightStudio-{channel}-Setup-"
+        f"LocalHighlightStudio-{installer_variant}-Setup-"
         f"{metadata['product_version']}-windows-x64.exe"
     )
     temporary_output = temporary_output_dir / output_name
@@ -666,6 +764,10 @@ def build_installer(channel: str) -> Path:
         raise FileNotFoundError(
             f"Inno Setup did not create the expected installer: {temporary_output}"
         )
+    if installer_variant == "offline" and (limit := metadata.get("max_offline_installer_bytes")):
+        size = temporary_output.stat().st_size
+        if size > limit:
+            raise ValueError(f"offline installer is {size:,} bytes, above the {limit:,}-byte limit")
     DIST.mkdir(parents=True, exist_ok=True)
     output = DIST / output_name
     temporary_output.replace(output)
@@ -715,9 +817,10 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--flavor", choices=["release"], default="release")
     parser.add_argument("--component", choices=["all", "desktop", "sidecar", "updater", "ffmpeg", "models"], default="all")
     parser.add_argument("--release-dir", type=Path)
-    parser.add_argument("--base-manifest", type=Path, help="older release manifest used to list removed files")
+    parser.add_argument("--base-manifest", type=Path, help="installed manifest used to calculate file-level changes")
     parser.add_argument("--clean-build", action="store_true", help="pass --clean to PyInstaller")
     parser.add_argument("--installer", action="store_true", help="also compile the Inno Setup installer")
+    parser.add_argument("--amd-asr-archive", type=Path, help="include the pinned AMD runtime in the offline installer")
     parser.add_argument("--archive", action="store_true", help="also create a portable ZIP")
     parser.add_argument("--full", action="store_true", help=argparse.SUPPRESS)
     return parser
@@ -727,6 +830,8 @@ def main(argv: list[str] | None = None) -> int:
     if sys.platform != "win32":
         raise SystemExit("Windows builds must be run on Windows.")
     args = make_parser().parse_args(argv)
+    if args.amd_asr_archive is not None and args.command != "installer":
+        raise SystemExit("--amd-asr-archive requires the installer command")
     if args.full:
         log("--full is deprecated; generating the offline channel and portable archive")
         args.channel = "offline"
@@ -773,7 +878,7 @@ def main(argv: list[str] | None = None) -> int:
             args.base_manifest,
         )
     elif args.command == "installer":
-        build_installer(args.channel)
+        build_installer(args.channel, amd_asr_archive=args.amd_asr_archive)
     else:
         build_all(args.channel, clean_build=args.clean_build, installer=args.installer, archive=args.archive)
     return 0

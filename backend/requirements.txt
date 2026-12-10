@@ -14,6 +14,8 @@ open-clip-torch==2.26.1
 torch==2.5.1
 torchaudio==2.5.1
 funasr==1.2.7
+faster-whisper==1.2.1
+ctranslate2==4.9.2
 modelscope==1.22.0
 scenedetect==0.6.4
 langgraph==0.2.60

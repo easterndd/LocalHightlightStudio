@@ -78,7 +78,17 @@ class ApiJobController(QThread):
 
             self._listen_for_progress(total)
         except Exception as exc:
-            self.processing_finished.emit(False, f"Backend job failed: {exc}")
+            detail = ""
+            response = getattr(exc, "response", None)
+            if response is not None:
+                try:
+                    body = response.json()
+                    detail = str(body.get("detail") or "").strip()
+                except (ValueError, AttributeError):
+                    detail = (getattr(response, "text", "") or "").strip()
+            message = f"Backend job failed: {detail or exc}"
+            self.log_message.emit("ERROR", message)
+            self.processing_finished.emit(False, message)
         finally:
             elapsed = time.time() - started
             self.log_message.emit("INFO", f"Job thread exited after {elapsed:.1f}s")
@@ -152,7 +162,10 @@ class ApiJobController(QThread):
             "watermark_template_id": getattr(self.config, "watermark_template_id", "") or "default_portrait",
             "watermark_template_path": getattr(self.config, "watermark_template_path", "") or "",
             "highlight_mode": getattr(self.config, "highlight_mode", "") or "keep_source_tail_only",
+            "asr_language": getattr(self.config, "asr_language", "auto"),
             "ending_folder": getattr(self.config, "ending_folder", "") or "",
+            "convert_to_portrait": bool(getattr(self.config, "convert_to_portrait", False)),
+            "blur_strength": max(0, min(int(getattr(self.config, "blur_strength", 10) or 10), 30)),
             "output_resolution_mode": getattr(self.config, "output_resolution_mode", "") or "source",
             "output_resolution_preset": getattr(self.config, "output_resolution_preset", "") or "portrait_720p",
             "output_width": int(getattr(self.config, "output_width", 0) or 0),
@@ -195,10 +208,7 @@ class ApiJobController(QThread):
                         if self.output_root:
                             self.output_root_updated.emit(self.output_root)
                         if job_status in {"done", "partial", "failed", "cancelled"}:
-                            self.progress_updated.emit(self.STAGE_TOTAL, 100, 100, "任务完成")
-                            self._publish_job_result_details(status)
-                            ok = job_status == "done" and failed == 0
-                            self.processing_finished.emit(ok, f"Job complete: status={job_status}, done={done}, failed={failed}")
+                            self._finish_job(done, failed, status, job_status)
                             break
                     now = time.time()
                     if now - last_wait_log >= 60:
@@ -254,7 +264,9 @@ class ApiJobController(QThread):
             or summary.get("shortfall_clips")
             or max(planned - rendered, 0)
         )
-        final_status = str(status.get("final_status") or summary.get("final_status") or status.get("status") or "")
+        final_status = str(status.get("final_status") or summary.get("final_status") or status.get("status") or "").lower()
+        if final_status in {"", "done"} and planned > 0 and rendered == 0:
+            final_status = "failed"
         details = self._fetch_job_clips() or {}
         clip_failures = details.get("clip_failures") or []
         output_warnings = details.get("output_warnings") or []
@@ -305,6 +317,35 @@ class ApiJobController(QThread):
                 f"Postprocess: watermark={watermark_applied}/{len(clips)}, source_tail={source_tail_applied}/{len(clips)}, external_ending={external_applied}/{len(clips)}",
             )
         return payload
+
+    def _finish_job(
+        self, done: int, failed: int, status: Dict[str, Any] | None = None, final_status: str = ""
+    ) -> None:
+        result = self._publish_job_result_details(status)
+        final_status = final_status or result["status"] or "done"
+        no_output = result["planned"] > 0 and result["rendered"] == 0 and final_status != "cancelled"
+        if no_output:
+            final_status = "failed"
+        ok = final_status == "done" and failed == 0
+
+        if no_output:
+            message = f"任务失败：设置 {result['planned']} 个，实际产出 0 个。"
+        elif ok and result["shortfall"]:
+            message = (
+                f"任务完成：设置 {result['planned']} 个，"
+                f"实际产出 {result['rendered']} 个，少 {result['shortfall']} 个。"
+            )
+        else:
+            message = f"Job complete: status={final_status}, done={done}, failed={failed}"
+        if no_output or (ok and result["shortfall"]):
+            warnings = result.get("output_warnings") or []
+            if warnings:
+                reason = str(warnings[0].get("reason") or warnings[0].get("message") or "").strip()
+                if reason:
+                    message += f"原因：{reason}"
+        progress_text = {"cancelled": "任务已取消"}.get(final_status, "任务完成" if ok else "任务失败")
+        self.progress_updated.emit(self.STAGE_TOTAL, 100, 100, progress_text)
+        self.processing_finished.emit(ok, message)
 
     def _stage_info(self, event: Dict[str, Any]) -> tuple[int, int, str]:
         stage = str(event.get("stage") or "")
@@ -438,25 +479,7 @@ class ApiJobController(QThread):
             final_status = str(event.get("final_status") or "").lower()
             if self.output_root:
                 self.output_root_updated.emit(self.output_root)
-            self.progress_updated.emit(self.STAGE_TOTAL, 100, 100, "任务完成")
-            status = self._fetch_job_status()
-            result_payload = self._publish_job_result_details(status)
-            ok = (final_status in {"", "done"}) and failed == 0
-            shortfall = int(result_payload.get("shortfall") or 0)
-            if ok and shortfall:
-                warnings = result_payload.get("output_warnings") or []
-                reason = ""
-                if warnings:
-                    reason = str(warnings[0].get("reason") or warnings[0].get("message") or "").strip()
-                message = (
-                    f"任务完成：设置 {result_payload.get('planned', 0)} 个，"
-                    f"实际产出 {result_payload.get('rendered', 0)} 个，少 {shortfall} 个。"
-                )
-                if reason:
-                    message += f"原因：{reason}"
-            else:
-                message = f"Job complete: status={final_status or 'done'}, done={done}, failed={failed}"
-            self.processing_finished.emit(ok, message)
+            self._finish_job(done, failed, final_status=final_status)
         elif event_type == "error":
             detail = event.get("detail") or ""
             if detail:

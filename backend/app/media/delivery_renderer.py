@@ -14,9 +14,10 @@ from pathlib import Path
 from app.core.logging import get_logger
 from app.media.ffmpeg_utils import _ffmpeg_cmd, probe_video, run_cmd
 from app.media.gpu_accel import (
-    cpu_fallback_allowed,
     decode_input_args,
-    nvenc_requested,
+    encoder_attempts,
+    encoder_name,
+    render_encode_attempts,
     video_accel_mode,
 )
 from app.media.watermark_renderer import (
@@ -136,21 +137,23 @@ async def render_delivery(plan: DeliveryPlan) -> DeliveryRenderResult:
     target_height = source_meta.height
     target_fps = 25
 
-    gpu_requested = nvenc_requested(use_gpu=plan.use_gpu)
+    codecs = encoder_attempts(use_gpu=plan.use_gpu)
     gpu_decode_args = decode_input_args(
         source_meta.codec,
-        use_gpu=gpu_requested,
+        use_gpu="nvenc" in codecs,
         keep_frames_on_gpu=False,
     )
-    attempts: list[tuple[str, list[str], str]] = []
-    if gpu_requested and gpu_decode_args:
-        attempts.append(("nvdec+software_filter+nvenc", gpu_decode_args, "nvenc"))
-    if gpu_requested:
-        attempts.append(("software_decode+software_filter+nvenc", [], "nvenc"))
-        if not gpu_decode_args and video_accel_mode() == "require_gpu":
-            attempts.append(("software_decode+software_filter+nvenc_retry", [], "nvenc"))
-    if cpu_fallback_allowed(use_gpu=plan.use_gpu):
-        attempts.append(("cpu_fallback", [], "cpu"))
+    attempts = []
+    for decode_args, codec, retry in render_encode_attempts(codecs, gpu_decode_args):
+        if decode_args:
+            mode = "nvdec+software_filter+nvenc"
+        elif codec == "cpu":
+            mode = "cpu_fallback"
+        else:
+            mode = f"software_decode+software_filter+{codec}"
+        if retry:
+            mode += "_retry"
+        attempts.append((mode, decode_args, codec))
 
     part_path = output_path.with_name(f"{output_path.stem}.part{output_path.suffix or '.mp4'}")
     last_error = ""
@@ -191,7 +194,7 @@ async def render_delivery(plan: DeliveryPlan) -> DeliveryRenderResult:
             logger.info(
                 "delivery_render_done",
                 mode=mode,
-                encoder="h264_nvenc" if codec == "nvenc" else "libx264",
+                encoder=encoder_name(codec),
                 accel_policy=video_accel_mode(),
                 delivery_mode=plan.mode,
                 ffmpeg=_ffmpeg_cmd(),
@@ -204,7 +207,7 @@ async def render_delivery(plan: DeliveryPlan) -> DeliveryRenderResult:
                 mode=mode,
                 watermark_mode=prepared.mode,
                 expected_duration_sec=expected_duration,
-                encoder="h264_nvenc" if codec == "nvenc" else "libx264",
+                encoder=encoder_name(codec),
                 decode_mode=("nvdec" if mode.startswith("nvdec+") else "software"),
             )
 

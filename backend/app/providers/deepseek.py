@@ -4,6 +4,7 @@ DeepSeek API 提供者：高光精排、叙事角色分配和标题生成。
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -99,19 +100,36 @@ async def rank_highlights_with_deepseek(
             target_count=requested_count,
         )
 
-    # 准备候选数据（最多 12 个）
+    # 给精排留出筛选空间，输出种子数量仍受原有上限控制。
+    shortlist_limit = max(8, requested_count * 2)
+    spacing = duration_sec / (shortlist_limit * 2) if duration_sec > 0 else 0.0
+    shortlist: list[HighlightCandidate] = []
+    deferred = []
+    for candidate in candidate_pool:
+        if any(abs(candidate.start - earlier.start) < spacing for earlier in shortlist):
+            deferred.append(candidate)
+            continue
+        shortlist.append(candidate)
+        if len(shortlist) == shortlist_limit:
+            break
+    shortlist.extend(deferred[:shortlist_limit - len(shortlist)])
     payload_candidates = []
-    for idx, cand in enumerate(candidate_pool[:requested_count]):
-        text = " ".join(
-            seg.text for seg in asr_segments
-            if seg.usable_for_highlight and not (seg.end < cand.start or seg.start > cand.end)
-        )
+    for idx, cand in enumerate(shortlist):
+        dialogue = [
+            seg for seg in asr_segments
+            if seg.usable_for_highlight and seg.end > cand.start and seg.start < cand.end
+        ]
+        text = " ".join(seg.text for seg in dialogue)
         payload_candidates.append({
             "id": idx,
             "start": round(cand.start, 2),
             "end": round(cand.end, 2),
             "score": cand.score,
             "subtitle": text[:200],
+            "opening_dialogue": " ".join(seg.text for seg in dialogue if seg.start < cand.start + 3.0)[:90],
+            "ending_dialogue": " ".join(seg.text for seg in dialogue if seg.end > cand.end - 4.0)[-90:],
+            "opening_hook_score": cand.hook_strength_3s,
+            "suspense_ending_hint": cand.is_suspense_end,
             "signals": cand.signals,
         })
 
@@ -126,7 +144,8 @@ async def rank_highlights_with_deepseek(
         f"hook_type(conflict/suspense/twist/emotion/action), narrative_title(5-15字中文钩子标题), "
         f"is_suspense_end(true/false), rationale。"
         f"候选数量={len(payload_candidates)}；必须输出 {min(requested_count, len(payload_candidates))} 个不同 id 的片段。"
-        "排序需符合 hook→过渡→高潮→收尾 的叙事逻辑。"
+        "每项都是独立成片的候选，rank=1 代表最优先交付。优先选择前三秒能交代冲突或提出悬念、正文有清楚的动作或因果、结尾有结果或悬念的片段。"
+        "参考开头和结尾的对白判断片段是否成立。低声对白中的反转或揭露也可优先，参考分数仅用于辅助判断。标题与理由必须依据已有证据。"
         "hook_type 必须准确分类：conflict(争吵对峙)、suspense(悬念揭秘)、twist(反转)、emotion(情感)、action(动作追逐)。"
         "narrative_title 要吸引眼球、制造悬念，如'他居然背叛了全家人！'。"
         "is_suspense_end 为 true 表示该片段结尾处于剧情关键悬念点，适合做切片结尾。"
@@ -170,7 +189,7 @@ async def rank_highlights_with_deepseek(
             response.raise_for_status()
             content = response.json()["choices"][0]["message"]["content"]
             ranked = _parse_rank_response(content)
-            result = _apply_ranking(candidate_pool, ranked, asr_segments)
+            result = _apply_ranking(shortlist, ranked, asr_segments)
             if result and not result[0].rationale.startswith("规则排序回退"):
                 return _pad_ranked_clips(
                     result,
@@ -289,12 +308,8 @@ def _pad_ranked_clips(
         role = ROLE_ORDER[min(len(ranked), len(ROLE_ORDER) - 1)]
         text = " ".join(seg.text for seg in asr_segments if seg.usable_for_highlight and not (seg.end < cand.start or seg.start > cand.end)).strip()
         title = text[:10] if text else ROLE_FALLBACK_TITLES[role]
-        ranked.append(HighlightCandidate(
-            start=cand.start,
-            end=cand.end,
-            scene_id=cand.scene_id,
-            signals=cand.signals,
-            score=cand.score,
+        ranked.append(replace(
+            cand,
             rank=next_rank,
             narrative_role=role,
             narrative_title=title,
@@ -350,11 +365,11 @@ def _apply_ranking(
     if not ranked_payload:
         return _fallback_rank(candidates, asr_segments, "DeepSeek 返回空列表")
 
-    by_index = {idx: cand for idx, cand in enumerate(candidates[:12])}
+    by_index = dict(enumerate(candidates))
     ranked = []
     for item in sorted(ranked_payload, key=lambda x: int(x.get("rank", 999))):
         cand_id = int(item.get("id", -1))
-        base = by_index.get(cand_id)
+        base = by_index.pop(cand_id, None)
         if not base:
             continue
         role_raw = str(item.get("role", "climax"))
@@ -366,18 +381,16 @@ def _apply_ranking(
         # v2.0 解析钩子类型
         hook_type_raw = str(item.get("hook_type", "")).lower()
         valid_hook_types = {"conflict", "suspense", "twist", "emotion", "action"}
-        hook_type = hook_type_raw if hook_type_raw in valid_hook_types else ""
+        hook_type = hook_type_raw if hook_type_raw in valid_hook_types else base.hook_type
 
         # v2.0 解析悬念结尾标记
-        is_suspense_end = bool(item.get("is_suspense_end", False))
+        is_suspense_end = item.get("is_suspense_end")
+        if not isinstance(is_suspense_end, bool):
+            is_suspense_end = base.is_suspense_end
 
-        ranked.append(HighlightCandidate(
-            start=base.start,
-            end=base.end,
-            scene_id=base.scene_id,
-            signals=base.signals,
-            score=base.score,
-            rank=int(item.get("rank", len(ranked) + 1)),
+        ranked.append(replace(
+            base,
+            rank=len(ranked) + 1,
             narrative_role=role,
             narrative_title=str(item.get("narrative_title") or ROLE_FALLBACK_TITLES[role]),
             rationale=str(item.get("rationale") or "DeepSeek 精排"),
@@ -421,12 +434,8 @@ def _fallback_rank(
         role = ROLE_ORDER[min(idx, len(ROLE_ORDER) - 1)]
         text = " ".join(seg.text for seg in asr_segments if seg.usable_for_highlight and not (seg.end < cand.start or seg.start > cand.end)).strip()
         title = text[:10] if text else ROLE_FALLBACK_TITLES[role]
-        ranked.append(HighlightCandidate(
-            start=cand.start,
-            end=cand.end,
-            scene_id=cand.scene_id,
-            signals=cand.signals,
-            score=cand.score,
+        ranked.append(replace(
+            cand,
             rank=idx + 1,
             narrative_role=role,
             narrative_title=title,
@@ -445,12 +454,8 @@ def _fallback_rank(
             role = ROLE_ORDER[min(idx, len(ROLE_ORDER) - 1)]
             text = " ".join(seg.text for seg in asr_segments if seg.usable_for_highlight and not (seg.end < cand.start or seg.start > cand.end)).strip()
             title = text[:10] if text else ROLE_FALLBACK_TITLES[role]
-            ranked.append(HighlightCandidate(
-                start=cand.start,
-                end=cand.end,
-                scene_id=cand.scene_id,
-                signals=cand.signals,
-                score=cand.score,
+            ranked.append(replace(
+                cand,
                 rank=idx + 1,
                 narrative_role=role,
                 narrative_title=title,

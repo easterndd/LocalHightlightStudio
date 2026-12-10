@@ -5,12 +5,15 @@ import json
 import asyncio
 import uuid
 import shutil
+import time
+from app.providers.sensevoice import asr_job_language
 from datetime import datetime, timezone
+from collections import Counter
 from pathlib import Path
 
 from app.core.database import execute, fetch_one
 from app.core.logging import get_logger
-from app.media.ffmpeg_utils import probe_video, smart_concat
+from app.media.ffmpeg_utils import concat_progress_callback, probe_video, smart_concat
 from app.media.media_probe import probe_media_info
 from app.media.source_tail_assets import (
     BOUNDARY_STATUS_FALLBACK_FIXED_DURATION,
@@ -19,11 +22,12 @@ from app.media.source_tail_assets import (
 from app.media.tail_boundary_fusion import detect_tail_boundary
 from app.media.bitrate_policy import set_active_bitrate_profile
 from app.media import config as media_config
-from app.media.gpu_accel import nvenc_requested
+from app.media.gpu_accel import gpu_encode_requested
 from app.pipeline.emitter import PipelineEmitter
 from app.pipeline.graph import build_video_graph
 from app.pipeline.messages import format_error, format_mode_notice, stage_index, stage_message
 from app.pipeline.nodes import JobCancelledError
+from app.pipeline.performance import get_sampling_profile
 from app.pipeline.types import PipelineRuntime
 from app.services.config_service import get_app_config
 from app.services.artifact_cleanup import ArtifactCleanupPolicy, cleanup_job_artifacts
@@ -33,7 +37,7 @@ from app.services.temp_workspace import (
     safe_remove_empty_temp_root,
     atomic_write_json,
 )
-from app.services.video_scan import ScanResult, build_output_root, scan_drama_folder
+from app.services.video_scan import ScanResult, build_output_root, probe_duration_sec, scan_drama_folder
 from app.services.job_repository import (
     get_job,
     get_job_counters,
@@ -57,6 +61,44 @@ from shared.protocol.schemas import (
 )
 
 logger = get_logger(__name__)
+
+
+def _episode_map_duration(time_map: list[tuple[float, float, int]] | list[list]) -> float:
+    """Return the trusted concat timeline duration derived from episode probes."""
+    duration = 0.0
+    for item in time_map or []:
+        try:
+            duration = max(duration, float(item[1]))
+        except (IndexError, TypeError, ValueError):
+            continue
+    return duration
+
+
+def _guard_concat_duration_metadata(
+    probed_duration: float,
+    time_map: list[tuple[float, float, int]] | list[list],
+    *,
+    drama: str,
+) -> float:
+    expected_duration = _episode_map_duration(time_map)
+    if expected_duration <= 0.0:
+        return max(float(probed_duration or 0.0), 0.0)
+    if probed_duration <= 0.0:
+        logger.warning(
+            "concat_duration_probe_empty_using_episode_map",
+            drama=drama,
+            expected_duration=round(expected_duration, 3),
+        )
+        return expected_duration
+    if probed_duration > expected_duration + 60.0 and probed_duration > expected_duration * 1.25:
+        logger.warning(
+            "concat_duration_metadata_mismatch_using_episode_map",
+            drama=drama,
+            probed_duration=round(probed_duration, 3),
+            expected_duration=round(expected_duration, 3),
+        )
+        return expected_duration
+    return probed_duration
 
 
 def _remove_jobs_workspace(output_root: Path, job_id: str) -> dict:
@@ -103,15 +145,18 @@ def _job_temp_roots(job) -> set[Path]:
     roots: set[Path] = set()
     for task in getattr(job, "video_tasks", []):
         video_stem = str(getattr(task, "video_stem", "") or "")
-        if not video_stem:
-            continue
-        root = (folder / video_stem / "_highlight_temp").resolve()
-        if root.name == "_highlight_temp" and root.parent.parent == folder:
-            roots.add(root)
+        if video_stem:
+            roots.add(folder / video_stem / "_highlight_temp")
+            if folder.name == video_stem:
+                roots.add(folder / "_highlight_temp")
         persisted_root = _safe_temp_root(getattr(task, "video_path", None))
         if persisted_root is not None:
             roots.add(persisted_root)
-    return roots
+    return {
+        root for root in (candidate.resolve() for candidate in roots)
+        if root.name == "_highlight_temp" and root.parent.is_dir()
+        and folder in (root.parent, root.parent.parent)
+    }
 
 
 def _remove_job_temp_roots(job, job_id: str | None = None) -> None:
@@ -122,20 +167,13 @@ def _remove_job_temp_roots(job, job_id: str | None = None) -> None:
     workspace is owned by the source drama folder and the job id, so derive
     that path from the job record as a recovery-safe fallback.
     """
-    temp_dirs: set[Path] = set()
-    if job and getattr(job, "folder_path", "") and job_id:
-        folder = Path(job.folder_path).resolve()
-        for task in getattr(job, "video_tasks", []):
-            video_stem = str(getattr(task, "video_stem", "") or "")
-            if video_stem:
-                temp_dirs.add((folder / video_stem / "_highlight_temp" / str(job_id)).resolve())
-
-    for temp_dir in temp_dirs:
-        removed, error = safe_remove_tree(temp_dir)
-        if not removed and error:
-            logger.warning("highlight_temp_cleanup_failed", path=str(temp_dir), error=error)
-
     for temp_root in _job_temp_roots(job):
+        if job_id:
+            temp_dir = temp_root / str(job_id)
+            if temp_dir.resolve().parent == temp_root:
+                removed, error = safe_remove_tree(temp_dir)
+                if not removed and error:
+                    logger.warning("highlight_temp_cleanup_failed", path=str(temp_dir), error=error)
         removed, error = safe_remove_empty_temp_root(temp_root)
         if not removed and error != "temp root is not empty":
             logger.warning("highlight_temp_root_cleanup_failed", path=str(temp_root), error=error)
@@ -181,36 +219,22 @@ def _cleanup_task_intermediates(task, config, temp_dir: Path | None = None) -> d
 async def _run_with_progress_heartbeat(job_id: str, video_stem: str, stage: PipelineStage, message: str, awaitable, interval: float = 5.0):
     """Docstring."""
     task = asyncio.create_task(awaitable)
-    tick = 0
-    status = stage_message(stage)
     try:
-        while not task.done():
-            percent = min(8.0, 1.0 + tick)
-            await ws_hub.broadcast(
-                job_id,
-                WsVideoProgressEvent(
-                    job_id=job_id,
-                    video_stem=video_stem,
-                    stage=stage,
-                    percent=percent,
-                    message=message or status.started,
-                    stage_index=stage_index(stage),
-                    stage_total=status.total,
-                    stage_name=status.name,
-                    overall_percent=status.overall_percent(percent),
-                ),
-            )
-            if tick == 0:
-                await ws_hub.broadcast(
-                    job_id,
-                    WsNoticeEvent(job_id=job_id, message=message or status.started, level="info", code=f"stage.{stage.value}.start"),
-                )
-            tick += 1
-            await asyncio.sleep(interval)
+        await ws_hub.broadcast(job_id, WsNoticeEvent(
+            job_id=job_id, message=message, level="info", code=f"stage.{stage.value}.start",
+        ))
         return await task
     finally:
         if not task.done():
             task.cancel()
+
+
+async def _with_asr_language(language: str, awaitable):
+    token = asr_job_language.set(language)
+    try:
+        return await awaitable
+    finally:
+        asr_job_language.reset(token)
 
 
 def _fallback_unresolved_tail_boundary(detection: dict, episode_path: Path) -> dict:
@@ -320,7 +344,12 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
                 time_map.append((offset, offset + body_duration, ep_start + index))
                 offset += body_duration
             if time_map and abs(offset - duration) > 1.0:
-                raise RuntimeError("temp concat manifest 与 concat 时长不一致，拒绝复用旧中间文件")
+                guarded_duration = _guard_concat_duration_metadata(duration, time_map, drama=task.video_stem)
+                if abs(offset - guarded_duration) > 1.0:
+                    raise RuntimeError("temp concat manifest 与 concat 时长不一致，拒绝复用旧中间文件")
+                duration = guarded_duration
+        else:
+            duration = _guard_concat_duration_metadata(duration, time_map, drama=task.video_stem)
         await _persist(duration, time_map)
         return duration, time_map, manifest
 
@@ -329,26 +358,54 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
         # body cut: the local detector returns the actual boundary or the
         # explicit confirmed_no_tail full-source fallback.
         probe_seconds = max(5.0, min(45.0, float(getattr(config, "tail_probe_seconds", 30.0) or 30.0)))
+        tail_vision = bool(getattr(config, "enable_yolo", True) and getattr(config, "enable_clip", True))
+        if tail_vision:
+            source_duration = 0.0
+            for episode in selected:
+                source_duration += episode.duration_sec or await probe_duration_sec(episode.path)
+                if not get_sampling_profile(source_duration).enable_clip:
+                    tail_vision = False
+                    break
+        logger.info("tail_detection_profile", episodes=actual_episode_count, use_yolo=tail_vision, use_clip=tail_vision)
         boundary_manifest = []
+        language = asr_job_language.get()
+        language_votes: Counter[str] = Counter()
+
+        async def concat_progress(percent: float, message: str):
+            stage = PipelineStage.CONCAT
+            status = stage_message(stage)
+            await ws_hub.broadcast(job.id, WsVideoProgressEvent(
+                job_id=job.id, video_stem=task.video_stem, stage=stage, percent=percent,
+                message=message, stage_index=stage_index(stage), stage_total=status.total,
+                stage_name=status.name, overall_percent=status.overall_percent(percent),
+            ))
+
         for index, episode in enumerate(selected):
-            detection = await asyncio.to_thread(
+            episode_started = time.monotonic()
+            context = dict(job_id=job.id, drama=task.video_stem, episode=ep_start + index,
+                           position=index + 1, episodes=actual_episode_count)
+            logger.info("concat_episode_tail_start", **context, source=str(episode.path), probe_sec=probe_seconds)
+            await concat_progress(2 + 58 * index / actual_episode_count,
+                                  f"片尾探测 {index + 1}/{actual_episode_count} · {Path(episode.path).name}")
+            detection = await _with_asr_language(language, asyncio.to_thread(
                 detect_tail_boundary,
                 str(episode.path), str(temp_dir), probe_seconds,
                 bool(getattr(config, "enable_sensevoice", True)),
-                bool(getattr(config, "enable_yolo", True)),
-                bool(getattr(config, "enable_clip", True)),
-            )
+                tail_vision,
+                tail_vision,
+            ))
             detection.update({"source_video_index": index, "episode_number": ep_start + index})
             if detection.get("boundary_status") == "unresolved":
+                logger.warning("concat_episode_tail_retry", **context)
                 # A technical failure is distinct from a normal no-tail result.
                 # Retry once, then fail clearly; this never expands the scan.
-                detection = await asyncio.to_thread(
+                detection = await _with_asr_language(language, asyncio.to_thread(
                     detect_tail_boundary,
                     str(episode.path), str(temp_dir), probe_seconds,
                     bool(getattr(config, "enable_sensevoice", True)),
-                    bool(getattr(config, "enable_yolo", True)),
-                    bool(getattr(config, "enable_clip", True)),
-                )
+                    tail_vision,
+                    tail_vision,
+                ))
                 detection.update({"source_video_index": index, "episode_number": ep_start + index})
             if detection.get("boundary_status") == "unresolved":
                 detection = await asyncio.to_thread(
@@ -363,7 +420,19 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
                     reason=detection["reason"],
                 )
             boundary_manifest.append(detection)
+            speech = detection.get("sensevoice") or {}
+            observed = speech.get("language")
+            if (language == "auto" and observed and speech.get("language_probability", 0.0) >= 0.85):
+                language_votes[observed] += 1
+                if language_votes[observed] >= 3 and len(language_votes) == 1:
+                    language = observed
+                    logger.info("concat_asr_language_selected", job_id=job.id, language=language,
+                                sample_count=language_votes[observed])
+            logger.info("concat_episode_tail_done", **context, status=detection.get("boundary_status"),
+                        elapsed_sec=round(time.monotonic() - episode_started, 2))
 
+        logger.info("concat_body_assets_start", job_id=job.id, drama=task.video_stem, episodes=actual_episode_count)
+        await concat_progress(60, "正在生成各集正文素材")
         body_paths, body_manifest, _tail_manifest = await asyncio.to_thread(
             generate_source_tail_assets,
             [str(ep.path) for ep in selected],
@@ -371,12 +440,13 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
             boundary_manifest,
             # Honour the explicit runtime acceleration mode for source-body and
             # source-tail extraction as well as final delivery rendering.
-            nvenc_requested(
+            gpu_encode_requested(
                 use_gpu=bool(getattr(config, "use_gpu", getattr(media_config, "USE_GPU", False)))
             ),
         )
         for index, record in enumerate(body_manifest):
             record["episode_number"] = ep_start + index
+            record["asr_language"] = language
         # Keep no-tail records too: they are the audit trail proving that the
         # complete original was intentionally used as body material.
         source_manifest = body_manifest
@@ -385,16 +455,24 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
             "sources": source_manifest,
             "tail_segments": _tail_manifest,
         })
-        time_map = await smart_concat([Path(path) for path in body_paths], concat_path)
+        logger.info("concat_join_start", job_id=job.id, drama=task.video_stem, inputs=len(body_paths),
+                    output=str(concat_path))
+        await concat_progress(72, "正在合并正文素材")
+        token = concat_progress_callback.set(concat_progress)
+        try:
+            time_map = await smart_concat([Path(path) for path in body_paths], concat_path)
+        finally:
+            concat_progress_callback.reset(token)
     except Exception as exc:
         concat_path.unlink(missing_ok=True)
+        logger.exception("concat_job_failed", job_id=job.id, drama=task.video_stem, output=str(concat_path))
         raise RuntimeError(f"concat failed for drama {task.video_stem}: {exc}") from exc
 
     if ep_start > 1:
         time_map = [(s, e, ep_start + i) for i, (s, e, _) in enumerate(time_map)]
 
     meta = await probe_video(concat_path)
-    duration = meta.duration_sec
+    duration = _guard_concat_duration_metadata(meta.duration_sec, time_map, drama=task.video_stem)
     await _persist(duration, time_map)
     logger.info(
         "concat_done_in_worker",
@@ -482,7 +560,7 @@ async def run_ai_job(job_id: str) -> None:
                 task.video_stem,
                 PipelineStage.CONCAT,
                 f"Concatenating drama episodes: {task.video_stem}",
-                ensure_concat(task, job, config),
+                _with_asr_language(job.asr_language, ensure_concat(task, job, config)),
             )
             await ws_hub.broadcast(
                 job_id,
@@ -490,11 +568,11 @@ async def run_ai_job(job_id: str) -> None:
                     job_id=job_id,
                     video_stem=task.video_stem,
                     stage=PipelineStage.CONCAT,
-                    percent=9,
+                    percent=100,
                     stage_index=stage_index(PipelineStage.CONCAT),
                     stage_total=stage_message(PipelineStage.CONCAT).total,
                     stage_name=stage_message(PipelineStage.CONCAT).name,
-                    overall_percent=stage_message(PipelineStage.CONCAT).overall_percent(9),
+                    overall_percent=stage_message(PipelineStage.CONCAT).overall_percent(100),
                 ),
             )
         except Exception as exc:
@@ -533,7 +611,10 @@ async def run_ai_job(job_id: str) -> None:
 
         try:
             # Run the LangGraph pipeline for this drama.
-            await _video_graph.ainvoke({"runtime": runtime, "emitter": emitter})
+            language = job.asr_language
+            if language == "auto" and source_tail_manifest:
+                language = source_tail_manifest[0].get("asr_language", "auto")
+            await _with_asr_language(language, _video_graph.ainvoke({"runtime": runtime, "emitter": emitter}))
 
             planned_clips = int(runtime.planned_clip_count or len(runtime.ranked_highlights) or 0)
             rendered_clips = len(runtime.rendered_files or [])
@@ -555,8 +636,10 @@ async def run_ai_job(job_id: str) -> None:
                     reason=runtime.output_shortfall_reason,
                 )
 
-            task_status = JobStatus.DONE
-            await update_video_task(task.id, status=task_status, progress=100)
+            if rendered_clips == 0:
+                raise RuntimeError(shortfall_warning or "实际产出 0 个，未生成可交付视频")
+
+            await update_video_task(task.id, status=JobStatus.DONE, progress=100)
             await increment_job_counters(job_id, done=1)
 
             # 闂傚倷娴囬褏鈧稈鏅濈划娆撳箳濡や焦娅旈梻鍌欒兌椤牓顢栭崨顖滅煋闁汇垺鎮堕埀顒€鍟村畷鍫曗€栭鍌氭灈鐎规洦鍋婂畷鐔碱敃閵壯咁€€闂傚倷娴囧畷鍨叏閹惰姤鍊块柨鏇楀亾妞ゎ厼鐏濊灒闁兼祴鏅濋ˇ顖炴倵楠炲灝鍔氭い锔诲灣缁牓宕卞☉娆戝幗濠德板€愰崑鎾绘煟濡も偓閿曘倝鍩㈤幘璇查唶闁哄洨鍠撻崢鐢告煟閻樺弶绀岄柍褜鍓濆▍鏇㈡倶閸垻纾?
@@ -739,7 +822,7 @@ async def _finalize_job(job_id: str, output_root: Path) -> None:
 
     if await is_cancel_requested(job_id):
         final_status = JobStatus.CANCELLED
-    elif failed > 0 or failed_clips > 0:
+    elif rendered_clips == 0 or failed > 0 or failed_clips > 0:
         final_status = JobStatus.FAILED
     else:
         final_status = JobStatus.DONE
@@ -864,6 +947,11 @@ def _collect_output_documents(
             if path.is_file() and not path.name.startswith("_concat_")
         ]
         assets = manifest.get("assets") or []
+        rendered_clips = manifest.get("rendered_clip_count")
+        if rendered_clips is None:
+            rendered_clips = len(assets) or len(mp4_files)
+        elif int(rendered_clips) == 0:
+            mp4_files = []
 
         result.append(
             {
@@ -873,11 +961,11 @@ def _collect_output_documents(
                 "description_files": description_files,
                 "video_files": mp4_files,
                 "planned_clip_count": int(manifest.get("planned_clip_count") or 0),
-                "rendered_clip_count": int(manifest.get("rendered_clip_count") or len(assets) or len(mp4_files)),
+                "rendered_clip_count": int(rendered_clips),
                 "failed_clip_count": int(manifest.get("failed_clip_count") or 0),
                 "output_shortfall_count": int(manifest.get("output_shortfall_count") or 0),
                 "output_shortfall_reason": str(manifest.get("output_shortfall_reason") or ""),
-                "clip_count": len(assets) or len(mp4_files),
+                "clip_count": int(rendered_clips),
                 "clip_failures": manifest.get("clip_failures") or [],
                 "output_warnings": manifest.get("output_warnings") or [],
                 "source_tail_count": len(manifest.get("source_tail_manifest") or []),
@@ -894,7 +982,8 @@ def _summarize_output_documents(outputs: list[dict]) -> dict[str, int]:
     shortfall = 0
     for item in outputs:
         item_planned = int(item.get("planned_clip_count") or 0)
-        item_rendered = int(item.get("rendered_clip_count") or item.get("clip_count") or 0)
+        rendered_count = item.get("rendered_clip_count")
+        item_rendered = int(item.get("clip_count") or 0) if rendered_count is None else int(rendered_count)
         item_failed = int(item.get("failed_clip_count") or 0)
         item_shortfall = int(
             item.get("output_shortfall_count")

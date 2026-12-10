@@ -64,6 +64,10 @@ def _cleanup_output_dir(output_dir: Path, policy: ArtifactCleanupPolicy, result:
     conditional_dirs = [
         ("_source_tail", policy.keep_source_tail_cache),
         ("watermark_cache", policy.keep_watermark_cache),
+        # Watermarked/normalized ending assets are reusable watermark work.
+        # They follow the existing cache-retention switch rather than leaving
+        # hidden output directories behind when cleanup is requested.
+        ("_delivery_cache", policy.keep_watermark_cache),
     ]
 
     for name in removable_dirs:

@@ -5,22 +5,138 @@ SenseVoice ASR 提供者（语音识别）。
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import subprocess
+import sys
+from contextvars import ContextVar
 from pathlib import Path
 
 from app.core.logging import get_logger
 from app.core.model_paths import modelscope_cache_dir, sensevoice_available, sensevoice_dir
-from app.media.ffmpeg_utils import _ffmpeg_cmd
+from app.media.ffmpeg_utils import _ffmpeg_cmd, ffmpeg_bin_dir
+from app.media.gpu_accel import _classify, _list_video_controllers
 from app.media.process_utils import hidden_process_kwargs
 from app.pipeline.types import AsrSegment, AsrWord
 
 logger = get_logger(__name__)
+asr_job_language: ContextVar[str] = ContextVar("asr_job_language", default="auto")
 
 _sensevoice_model = None
 
 # funasr 用 repo id 加载 SenseVoiceSmall（不能用本地目录路径，会因缺远程 model.py 失败）。
 # 模型需放在 <MODELSCOPE_CACHE>/models/iic/SenseVoiceSmall/ 下，funasr 离线找到。
 SENSEVOICE_REPO_ID = "iic/SenseVoiceSmall"
+
+
+def asr_timeout_seconds() -> int:
+    """Return a bounded timeout for the crash-isolated ASR subprocess."""
+    try:
+        return max(60, min(3600, int(os.getenv("LHS_ASR_TIMEOUT_SEC", "900"))))
+    except ValueError:
+        return 900
+
+
+def _asr_payload_from_stdout(stdout: str) -> dict | None:
+    """Read the last JSON object emitted by the worker despite library logs."""
+    for line in reversed(stdout.splitlines()):
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and int(payload.get("schema_version") or 0) >= 1:
+            return payload
+    return None
+
+
+def _asr_segment_from_dict(item: dict) -> AsrSegment | None:
+    text = str(item.get("text") or "").strip()
+    if not text:
+        return None
+    try:
+        start = max(0.0, float(item.get("start") or 0.0))
+        end = max(start, float(item.get("end") or start))
+        confidence = max(0.0, min(float(item.get("confidence", 0.85)), 1.0))
+    except (TypeError, ValueError):
+        return None
+    words = []
+    for entry in item.get("words") or []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            word_start = float(entry["start"])
+            word_end = float(entry["end"])
+            word_confidence = float(entry.get("confidence", 1.0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 <= word_start < word_end:
+            words.append(AsrWord(str(entry.get("text") or ""), word_start, word_end, word_confidence))
+    return AsrSegment(
+        start=start,
+        end=end,
+        text=text,
+        emotion=str(item.get("emotion") or ""),
+        event=str(item.get("event") or ""),
+        confidence=confidence,
+        timing_estimated=bool(item.get("timing_estimated", False)),
+        is_fallback=bool(item.get("is_fallback", False)),
+        source=str(item.get("source") or item.get("engine") or "faster_whisper"),
+        words=words,
+        language=str(item.get("language") or ""),
+        language_probability=float(item.get("language_probability") or 0.0),
+        device=str(item.get("device") or ""),
+        fallback_reason=str(item.get("fallback_reason") or ""),
+    )
+
+
+def _default_faster_whisper_model() -> str:
+    configured = os.getenv("LHS_FASTER_WHISPER_MODEL", "").strip()
+    if configured:
+        return configured
+    candidates: list[Path] = []
+    bundled = os.getenv("AICLIP_MODELS_DIR", "").strip()
+    if bundled:
+        candidates.append(Path(bundled) / "faster-whisper-turbo")
+    candidates.append(Path(__file__).resolve().parents[3] / "models" / "faster-whisper-turbo")
+    # On this workstation the requested ASR model already exists in the user's
+    # AI video project.  Keep it as a last local-development default; releases
+    # should provide LHS_FASTER_WHISPER_MODEL or AICLIP_MODELS_DIR instead.
+    candidates.append(Path("D:/my project/AI video/ai-prepend-editor/resources/models/faster-whisper-turbo"))
+    for candidate in candidates:
+        if (candidate / "model.bin").is_file() and (candidate / "config.json").is_file():
+            return str(candidate)
+    return ""
+
+
+def _worker_environment() -> dict[str, str]:
+    env = os.environ.copy()
+    if asr_job_language.get() != "auto":
+        env["LHS_ASR_LANGUAGE"] = asr_job_language.get()
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env.setdefault("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    model = _default_faster_whisper_model()
+    if model:
+        env.setdefault("LHS_FASTER_WHISPER_MODEL", model)
+    bin_dir = ffmpeg_bin_dir()
+    if bin_dir and bin_dir.lower() not in {p.lower() for p in env.get("PATH", "").split(os.pathsep) if p}:
+        env["PATH"] = os.pathsep.join([bin_dir, env.get("PATH", "")])
+    return env
+
+
+def _windows_whisper_backends(env: dict[str, str]) -> tuple[str, ...]:
+    device = env.get("LHS_ASR_DEVICE", "auto").strip().lower()
+    engine = env.get("LHS_ASR_ENGINE", "faster_whisper").strip().lower()
+    if sys.platform != "win32" or engine in {"sensevoice", "funasr"}:
+        return ()
+    if device in {"cpu", "0", "false", "off", "no"}:
+        return ()
+    if device in {"rocm", "hip"}:
+        return ("rocm",)
+    if device == "cuda":
+        return ("cuda",)
+    vendors = {_classify(name) for name in _list_video_controllers()}
+    return tuple(backend for vendor, backend in (("nvidia", "cuda"), ("amd", "rocm")) if vendor in vendors)
 
 
 def _ensure_modelscope_cache_env() -> None:
@@ -88,6 +204,13 @@ def _load_model():
             logger.error("sensevoice_files_missing", missing=missing, path=str(local_dir))
             raise RuntimeError(msg)
         from funasr import AutoModel
+        # The wheel discovers these registrations dynamically. Import the
+        # local model's components explicitly so the frozen sidecar has them.
+        import funasr.frontends.wav_frontend  # noqa: F401
+        import funasr.models.sense_voice.model  # noqa: F401
+        import funasr.models.specaug.specaug  # noqa: F401
+        import funasr.tokenizer.sentencepiece_tokenizer  # noqa: F401
+
         logger.info("sensevoice_loading", repo=SENSEVOICE_REPO_ID,
                     local_available=sensevoice_available(), local_path=str(local_dir))
         # A complete local repository must be loaded by path. Passing the
@@ -100,6 +223,7 @@ def _load_model():
             # 离线/受限网络友好：禁用 FunASR 启动时对 pypi 的版本检查
             # （check_for_update 内 requests.get 无超时，会阻塞模型加载）
             disable_update=True,
+            disable_pbar=True,
             # SenseVoice 自带分段，无需外部 VAD/标点模型，避免联网拉取额外模型
             vad_model=None,
             punc_model=None,
@@ -258,7 +382,7 @@ async def transcribe_video(video_path: Path, duration_sec: float, enabled: bool 
     return await asyncio.to_thread(transcribe_video_sync, video_path, duration_sec, enabled)
 
 
-def transcribe_video_sync(video_path: Path, duration_sec: float, enabled: bool = True) -> list[AsrSegment]:
+def _transcribe_video_sensevoice_sync(video_path: Path, duration_sec: float, enabled: bool = True) -> list[AsrSegment]:
     """同步语音识别（在线程池中执行）。
 
     enabled=False 时走模拟片段（合法关闭）；enabled=True 时模型加载/推理失败直接抛错。
@@ -318,6 +442,166 @@ def transcribe_video_sync(video_path: Path, duration_sec: float, enabled: bool =
     if not all_segments:
         logger.warning("asr_all_chunks_empty", duration=round(duration_sec, 2))
     return all_segments
+
+
+def _transcribe_faster_whisper_sync(video_path: Path, duration_sec: float) -> list[AsrSegment]:
+    """Run faster-whisper in a killable child process and convert its payload."""
+    import shutil
+    import tempfile
+    import time
+
+    started = time.perf_counter()
+    work_dir = Path(tempfile.mkdtemp(prefix="lhs_asr_"))
+    prepared_wav = video_path.suffix.lower() == ".wav"
+    audio_path = video_path.resolve() if prepared_wav else work_dir / "audio.wav"
+    result_path = work_dir / "asr_result.json"
+    try:
+        if not prepared_wav:
+            extract_cmd = [
+                _ffmpeg_cmd(), "-y", "-i", str(video_path), "-vn", "-ac", "1",
+                "-ar", "16000", "-c:a", "pcm_s16le", str(audio_path),
+            ]
+            extract = subprocess.run(
+                extract_cmd,
+                capture_output=True,
+                timeout=min(900, max(120, asr_timeout_seconds())),
+                **hidden_process_kwargs(),
+            )
+            if extract.returncode != 0:
+                detail = (extract.stderr or b"").decode("utf-8", "replace")[-400:]
+                raise RuntimeError(f"ASR 音频提取失败: {detail}")
+        if not audio_path.is_file() or audio_path.stat().st_size <= 44:
+            raise RuntimeError("ASR 输入音频为空或不存在")
+
+        backend_dir = Path(__file__).resolve().parents[2]
+        command = [
+            sys.executable,
+            *(["--asr-worker"] if getattr(sys, "frozen", False) else ["-m", "app.providers.asr_worker"]),
+            str(audio_path),
+            f"{float(duration_sec):.3f}",
+            str(result_path),
+        ]
+        env = _worker_environment()
+        env.pop("LHS_ASR_GPU_ATTEMPT", None)
+        if prepared_wav:
+            env.setdefault("LHS_ASR_WORD_TIMESTAMPS", "0")
+        timeout = asr_timeout_seconds()
+        deadline = time.monotonic() + timeout
+        gpu_marker = result_path.with_suffix(".gpu")
+        backends = _windows_whisper_backends(env)
+        attempts = (*backends, "cpu") if backends else ("auto", "cpu")
+        cpu_reserve = min(120.0, timeout / 3)
+        try_gpu_timeout = (timeout - cpu_reserve) / max(1, len(backends))
+        fallback_reason = ""
+        for attempt in attempts:
+            worker_env = env.copy()
+            if attempt in {"cuda", "rocm"}:
+                worker_env["LHS_ASR_GPU_ATTEMPT"] = attempt
+            if attempt == "cpu":
+                worker_env["LHS_ASR_DEVICE"] = "cpu"
+            remaining = max(0.1, deadline - time.monotonic())
+            attempt_timeout = min(remaining, try_gpu_timeout) if attempt in backends else remaining
+            attempt_started = time.monotonic()
+            returncode = None
+            worker_stderr = ""
+            try:
+                completed = subprocess.run(
+                    command,
+                    cwd=str(backend_dir),
+                    env=worker_env,
+                    capture_output=True,
+                    timeout=attempt_timeout,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    **hidden_process_kwargs(),
+                )
+            except subprocess.TimeoutExpired:
+                if attempt not in backends:
+                    raise
+                fallback_reason = f"{attempt} 转写超时"
+            else:
+                returncode = completed.returncode
+                worker_stderr = completed.stderr.strip()[-1200:]
+                payload = _asr_payload_from_stdout(
+                    result_path.read_text(encoding="utf-8") if result_path.is_file() else completed.stdout
+                )
+                if attempt in backends and (completed.returncode != 0 or not payload or payload.get("status") == "retry"):
+                    fallback_reason = str((payload or {}).get("error") or f"{attempt} worker 退出码 {completed.returncode}")
+                elif attempt == "auto" and completed.returncode != 0 and gpu_marker.is_file() and time.monotonic() < deadline:
+                    fallback_reason = f"CUDA worker 退出码 {completed.returncode}"
+                else:
+                    break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"本地 ASR 超时，最后一次 GPU 错误: {fallback_reason}")
+            logger.warning(
+                "asr_gpu_attempt_failed", gpu_backend=attempt, error=fallback_reason[-1000:],
+                returncode=returncode, stderr_tail=worker_stderr, timeout_sec=round(attempt_timeout, 1),
+                elapsed_sec=round(time.monotonic() - attempt_started, 2),
+            )
+            gpu_marker.unlink(missing_ok=True)
+            result_path.unlink(missing_ok=True)
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip().splitlines()
+            raise RuntimeError(
+                f"ASR worker 异常退出({completed.returncode})"
+                + (f": {detail[-1][-400:]}" if detail else "")
+            )
+        if not payload:
+            raise RuntimeError("ASR worker 未返回有效结果")
+        if payload.get("status") == "failed":
+            raise RuntimeError(str(payload.get("error") or "ASR worker failed"))
+
+        result: list[AsrSegment] = []
+        for item in payload.get("segments") or []:
+            if isinstance(item, dict):
+                segment = _asr_segment_from_dict({
+                    **item, "language": payload.get("language"),
+                    "language_probability": payload.get("language_probability"),
+                    "device": payload.get("gpu_backend") or payload.get("device"),
+                    "fallback_reason": payload.get("fallback_reason") or fallback_reason,
+                })
+                if segment is not None:
+                    result.append(segment)
+        logger.info(
+            "asr_worker_done",
+            engine=payload.get("engine", "faster_whisper"),
+            device=payload.get("device", "unknown"),
+            gpu_backend=payload.get("gpu_backend", ""),
+            compute_type=payload.get("compute_type", ""),
+            cuda_runtime_paths=(payload.get("diagnostics") or {}).get("cuda_runtime_paths", []),
+            fallback_reason=payload.get("fallback_reason") or fallback_reason,
+            language=payload.get("language", ""),
+            segments=len(result),
+            elapsed=round(time.perf_counter() - started, 2),
+        )
+        return result
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"本地 ASR worker 超时（{asr_timeout_seconds()} 秒，已终止子进程）") from exc
+    finally:
+        shutil.rmtree(str(work_dir), ignore_errors=True)
+
+
+def transcribe_video_sync(video_path: Path, duration_sec: float, enabled: bool = True) -> list[AsrSegment]:
+    """Synchronous ASR entry point with process isolation and local fallback."""
+    if not enabled:
+        logger.info("asr_disabled", duration=round(duration_sec, 2))
+        return []
+
+    engine = os.getenv("LHS_ASR_ENGINE", "faster_whisper").strip().lower()
+    if engine in {"sensevoice", "funasr"}:
+        return _transcribe_video_sensevoice_sync(video_path, duration_sec, enabled=True)
+
+    try:
+        return _transcribe_faster_whisper_sync(video_path, duration_sec)
+    except TimeoutError as exc:
+        logger.error("asr_timeout_skipped", timeout=asr_timeout_seconds(), error=str(exc)[:500])
+        return []
+    except Exception as exc:
+        if os.getenv("LHS_ASR_FALLBACK_SENSEVOICE_IN_PARENT", "").strip().lower() in {"1", "true", "yes", "on"}:
+            logger.warning("faster_whisper_failed_using_parent_sensevoice", error=str(exc)[:500])
+            return _transcribe_video_sensevoice_sync(video_path, duration_sec, enabled=True)
+        raise RuntimeError(f"isolated ASR failed: {exc}") from exc
 
 
 def _fallback_segments(duration_sec: float, time_offset: float = 0.0) -> list[AsrSegment]:

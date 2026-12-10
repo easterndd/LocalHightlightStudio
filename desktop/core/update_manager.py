@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import base64
 import os
 import subprocess
+import sys
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from hashlib import file_digest
 
 from core.runtime_paths import user_data_root
 
@@ -22,11 +25,19 @@ class ComponentUpdate:
     from_version: str = ""
 
 
+def _update_trust() -> dict:
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+    path = root / "update_trust.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
 def resolve_update_feed_url(install_dir: Path) -> str:
     """Return the configured HTTPS feed URL, if update delivery is enabled."""
     configured = os.getenv("LOCALHIGHLIGHTSTUDIO_UPDATE_FEED_URL", "").strip()
     if configured:
         return configured
+    if url := _update_trust().get("feed_url"):
+        return str(url)
     manifest = read_local_manifest(install_dir)
     return str(manifest.get("update_feed_url") or "").strip()
 
@@ -39,18 +50,45 @@ def read_local_manifest(install_dir: Path) -> dict:
 
 
 def fetch_update_feed(url: str, timeout: float = 15.0) -> dict:
+    if urllib.parse.urlparse(url).scheme != "https":
+        raise ValueError("更新服务必须使用 HTTPS")
+    public_key = _update_trust().get("public_key")
+    if not public_key:
+        raise ValueError("此版本尚未配置更新签名公钥")
     request = urllib.request.Request(url, headers={"User-Agent": "LocalHighlightStudio-Updater/1"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
+        if urllib.parse.urlparse(response.geturl()).scheme != "https":
+            raise ValueError("更新服务重定向到了非 HTTPS 地址")
         payload = response.read(2 * 1024 * 1024 + 1)
     if len(payload) > 2 * 1024 * 1024:
         raise ValueError("update feed is unexpectedly large")
-    feed = json.loads(payload.decode("utf-8"))
+    envelope = json.loads(payload.decode("utf-8"))
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    try:
+        signed = base64.b64decode(envelope["payload"], validate=True)
+        signature = base64.b64decode(envelope["signature"], validate=True)
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key)).verify(signature, signed)
+    except (KeyError, TypeError, ValueError, InvalidSignature) as exc:
+        raise ValueError("更新清单签名无效") from exc
+    feed = json.loads(signed)
     if feed.get("format") != 1 or feed.get("product") != "LocalHighlightStudio":
         raise ValueError("unsupported update feed")
     return feed
 
 
+def _version(value: str) -> tuple[int, int, int]:
+    parts = value.split(".")
+    if len(parts) != 3 or not all(part.isascii() and part.isdecimal() for part in parts):
+        raise ValueError(f"无效的更新版本：{value}")
+    return tuple(map(int, parts))
+
+
 def available_updates(local: dict, feed: dict) -> list[ComponentUpdate]:
+    source, target = local.get("product_version"), feed.get("product_version")
+    if source and target and _version(str(target)) <= _version(str(source)):
+        return []
     local_protocol = int(local.get("protocol_version", 1))
     remote_protocol = int(feed.get("protocol_version", local_protocol))
     if remote_protocol != local_protocol:
@@ -75,11 +113,14 @@ def available_updates(local: dict, feed: dict) -> list[ComponentUpdate]:
             or str(candidate.get("from_version", "")) == local_version
         ]
         if not matching:
+            advertised = str(remote.get("version") or "")
+            if advertised and local_version and _version(advertised) > _version(local_version):
+                raise ValueError(f"{name} 缺少从 {local_version} 升级的增量包")
             continue
         selected = matching[-1]
         target_version = str(selected.get("version", remote.get("version", "")))
         required_from = str(selected.get("from_version", ""))
-        if not target_version or target_version == local_version:
+        if not target_version or (local_version and _version(target_version) <= _version(local_version)):
             continue
         updates.append(ComponentUpdate(
             component=name,
@@ -89,6 +130,10 @@ def available_updates(local: dict, feed: dict) -> list[ComponentUpdate]:
             sha256=str(selected["sha256"]),
             from_version=required_from,
         ))
+    if remote_protocol != local_protocol and not {"desktop", "sidecar"}.issubset(
+        update.component for update in updates
+    ):
+        raise ValueError("当前安装缺少配套的桌面端和后端协议更新")
     return updates
 
 
@@ -101,25 +146,33 @@ def download_update(feed_url: str, update: ComponentUpdate, timeout: float = 120
     target = destination_dir / filename
     temporary = target.with_suffix(target.suffix + ".part")
     url = urllib.parse.urljoin(feed_url, update.url)
+    if urllib.parse.urlparse(url).scheme != "https":
+        raise ValueError("更新文件必须通过 HTTPS 下载")
     request = urllib.request.Request(url, headers={"User-Agent": "LocalHighlightStudio-Updater/1"})
-    with urllib.request.urlopen(request, timeout=timeout) as response, temporary.open("wb") as output:
-        remaining = update.bytes
-        while chunk := response.read(1024 * 1024):
-            output.write(chunk)
-            remaining -= len(chunk)
-            if remaining < 0:
-                raise ValueError("download exceeds declared update size")
-    if temporary.stat().st_size != update.bytes:
-        raise ValueError("downloaded update size does not match feed")
-    from hashlib import sha256
-    digest = sha256()
-    with temporary.open("rb") as handle:
-        while chunk := handle.read(4 * 1024 * 1024):
-            digest.update(chunk)
-    if digest.hexdigest().lower() != update.sha256.lower():
-        raise ValueError("downloaded update SHA256 does not match feed")
-    os.replace(temporary, target)
-    return target
+    def matches(path: Path) -> bool:
+        if not path.is_file() or path.stat().st_size != update.bytes:
+            return False
+        with path.open("rb") as handle:
+            return file_digest(handle, "sha256").hexdigest() == update.sha256.lower()
+
+    if matches(target):
+        return target
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response, temporary.open("wb") as output:
+            if urllib.parse.urlparse(response.geturl()).scheme != "https":
+                raise ValueError("更新文件重定向到了非 HTTPS 地址")
+            remaining = update.bytes
+            while chunk := response.read(1024 * 1024):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("download exceeds declared update size")
+                output.write(chunk)
+        if not matches(temporary):
+            raise ValueError("downloaded update size or SHA256 does not match feed")
+        os.replace(temporary, target)
+        return target
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def launch_updater(

@@ -57,6 +57,11 @@ def _video_encode_args(codec: str = "h264_nvenc", bitrate_kbps: int = 4000, qual
             "-rc", "vbr", "-b:v", f"{target}k", "-maxrate", f"{maximum}k",
             "-bufsize", f"{bufsize}k",
         ]
+    if codec in {"amf", "h264_amf"}:
+        return [
+            "-c:v", "h264_amf", "-quality", "quality", "-rc", "vbr_peak",
+            "-b:v", f"{target}k", "-maxrate", f"{maximum}k", "-bufsize", f"{bufsize}k",
+        ]
     return [
         "-c:v", "libx264", "-preset", "medium",
         "-b:v", f"{target}k", "-maxrate", f"{maximum}k", "-bufsize", f"{bufsize}k",

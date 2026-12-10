@@ -5,14 +5,14 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Optional, List
+from typing import Any, Optional, List, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
 # ===== 常量 =====
 API_VERSION = "0.1.0"
-MAX_VIDEO_DURATION_SEC = 36000  # 600 分钟（10 小时，支持多集拼接）
+MAX_VIDEO_DURATION_SEC = 72000  # 1200 分钟（20 小时，支持多集拼接）
 OUTPUT_FOLDER_NAME = "高光输出结果"  # 兼容旧逻辑
 
 
@@ -227,6 +227,7 @@ class AppConfig(BaseModel):
     # (LHS_VIDEO_ACCEL_MODE) decides whether a CPU fallback is permitted.
     use_gpu: bool = True
     enable_sensevoice: bool = True
+    asr_language: Literal["auto", "en", "pt", "es", "vi", "th", "zh"] = "auto"
     enable_yolo: bool = True
     enable_clip: bool = True
     enable_ocr: bool = False              # 可选 PaddleOCR：硬字幕/片尾卡信号
@@ -266,7 +267,9 @@ class AppConfig(BaseModel):
     # 视频加工增强：竖屏/横屏两套方案，加工时按视频方向自动选
     portrait: OverlayConfig = OverlayConfig()    # 竖屏方案（width<height）
     landscape: OverlayConfig = OverlayConfig()   # 横屏方案（width>=height）
-    convert_to_portrait: bool = True             # 横屏转竖屏（虚化背景），默认开启
+    # Turning a landscape body into a portrait canvas is an explicit creative
+    # choice.  It must never be the implicit default for a landscape delivery.
+    convert_to_portrait: bool = False
     blur_strength: int = 10                      # 虚化层度 0~30，默认10
 
 
@@ -335,6 +338,7 @@ class CreateJobRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     folder_path: str
+    asr_language: Literal["auto", "en", "pt", "es", "vi", "th", "zh"] | None = None
     episode_range: int = 20
     episode_start: int = 1
     episode_end: int = 0
@@ -350,6 +354,10 @@ class CreateJobRequest(BaseModel):
     final_video_bitrate_kbps: int = 4000
     highlight_mode: str = "keep_source_tail_only"
     ending_folder: str = ""
+    # Keep this explicit in the task contract.  The desktop client previously
+    # omitted it, which made the server fall back to its old ``True`` default.
+    convert_to_portrait: Optional[bool] = None
+    blur_strength: Optional[int] = None
     output_dir: Optional[str] = None  # 自定义输出目录；为空则在输入文件夹同级生成时间戳目录
     output_layout_mode: Optional[str] = None
 
@@ -374,6 +382,7 @@ class VideoTaskSummary(BaseModel):
 
 
 class JobSummary(BaseModel):
+    asr_language: Literal["auto", "en", "pt", "es", "vi", "th", "zh"] = "auto"
     id: str
     folder_path: str
     output_root: str

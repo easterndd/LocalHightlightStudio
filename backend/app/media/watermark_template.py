@@ -3,10 +3,12 @@
 """Watermark template loading and FFmpeg drawtext generation."""
 
 import json
+import math
 import os
 import copy
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 try:
@@ -233,9 +235,90 @@ def render_layer_text(layer: Dict, drama_name: Optional[str]) -> str:
     if "{drama_name}" in text:
         text = text.replace("{drama_name}", drama_name or "")
     max_length = int(layer.get("max_length") or 0)
-    if max_length > 0:
+    if max_length > 0 and not _is_horizontal_title(layer):
         text = text[:max_length]
     return text
+
+
+def _is_horizontal_title(layer: Dict) -> bool:
+    return layer.get("direction") != "vertical" and (
+        layer.get("role") == "drama_title" or "{drama_name}" in str(layer.get("text") or "")
+    )
+
+
+@lru_cache(maxsize=64)
+def _title_measure(font_path: str, size: int):
+    from PIL import ImageFont
+
+    try:
+        font = ImageFont.truetype(font_path, size, layout_engine=ImageFont.Layout.BASIC)
+    except OSError:
+        return lambda text: len(text) * size * 1.25
+
+    def width(text: str) -> float:
+        left, _, right, _ = font.getbbox(text)
+        return max(right - left, font.getlength(text))
+
+    return width
+
+
+def _wrap_title(text, width, measure, max_lines=3):
+    """Prefer word boundaries, with character breaks for oversized unspaced text."""
+    lines = []
+    remaining = " ".join(text.split())
+    while remaining and len(lines) < max_lines:
+        if measure(remaining) <= width:
+            return [*lines, remaining]
+        low, high = 0, len(remaining)
+        while low + 1 < high:
+            middle = (low + high) // 2
+            if measure(remaining[:middle]) <= width:
+                low = middle
+            else:
+                high = middle
+        if not low:
+            return []
+        cut = remaining.rfind(" ", 0, low + 1)
+        stop = cut if cut > 0 else low
+        lines.append(remaining[:stop].rstrip())
+        remaining = remaining[stop:].lstrip()
+    return lines if not remaining else []
+
+
+def title_drawtext_filters(
+    layer: Dict, text: str, center_x: int, center_y: int, font_size: int,
+    border_width: int, font_path: str, video_width: int, video_height: int,
+    *, font_name: str = "",
+) -> list[str]:
+    """Fit a full horizontal title to the frame using the chosen font's glyph widths."""
+    edge = max(2, round(min(video_width, video_height) * 0.04))
+    outline_margin = edge + border_width + 1
+    width = max(1, int((video_width - 2 * outline_margin) * 0.97))
+    height = max(1, min(video_height - 2 * edge, video_height // 4))
+    # Keep the configured size whenever the title fits within three lines.
+    for size in range(min(font_size, height), 0, -1):
+        measure = _title_measure(font_path, size)
+        lines = [text] if measure(text.replace("\n", " ")) <= width else _wrap_title(text, width, measure)
+        line_height = math.ceil(size * 1.25) + 2 * border_width
+        block_height = line_height * len(lines)
+        if lines and block_height <= height:
+            break
+    else:
+        # A custom template can contain far more text than a folder title.
+        lines = _wrap_title(text, width, measure, max_lines=max(1, height // line_height)) or ["…"]
+        block_height = line_height * len(lines)
+
+    top = max(edge, min(center_y - block_height / 2, video_height - edge - block_height))
+    filters = []
+    for index, line in enumerate(lines):
+        half_width = math.ceil(measure(line.replace("\n", " ")) / 2) + outline_margin
+        x = max(half_width, min(center_x, video_width - half_width))
+        y = round(top + (index + 0.5) * line_height)
+        filters.append(
+            _drawtext_filter(layer, line, x, y, size, border_width, font_path, font_name=font_name)
+            + ":fix_bounds=1"
+        )
+    return filters
 
 
 def layer_to_drawtext_filters(
@@ -254,6 +337,10 @@ def layer_to_drawtext_filters(
     font_size = max(8, round(float(layer.get("font_size", 42)) * scale))
     border_width = max(0, round(float(layer.get("border_width", 2)) * scale))
     _, font_path = resolve_font_for_text(layer.get("font_family", "Microsoft YaHei"), text)
+    if _is_horizontal_title(layer):
+        return title_drawtext_filters(
+            layer, text, center_x, center_y, font_size, border_width, font_path, video_width, video_height,
+        )
     if layer.get("direction") == "vertical":
         chars = [char for char in text if char not in ("\r", "\n")]
         if not chars:
@@ -280,15 +367,19 @@ def layer_to_drawtext(
     return filters[0] if filters else ""
 
 
-def _drawtext_filter(layer: Dict, text: str, center_x: int, center_y: int, font_size: int, border_width: int, font_path: str) -> str:
+def _drawtext_filter(
+    layer: Dict, text: str, center_x: int, center_y: int, font_size: int, border_width: int, font_path: str,
+    *, font_name: str = "",
+) -> str:
     color = to_ffmpeg_color(layer.get("color", "#FFFFFF"))
     border_color = to_ffmpeg_color(layer.get("border_color", "#000000"))
     opacity = clamp_float(layer.get("opacity", 1.0), 0.0, 1.0)
     x_expr = f"{center_x}-text_w/2"
     y_expr = f"{center_y}-text_h/2"
+    font_arg = f"fontfile='{_esc(font_path)}'" if font_path or not font_name else f"font='{_esc(font_name)}'"
     return (
-        f"drawtext=fontfile='{_esc(font_path)}'"
-        f":text='{escape_drawtext_text(text)}'"
+        f"drawtext={font_arg}"
+        f":text={escape_drawtext_text(text)}:expansion=none"
         f":fontsize={font_size}"
         f":fontcolor={color}@{opacity:.3f}"
         f":borderw={border_width}"
@@ -319,15 +410,14 @@ def resolve_font_for_text(font_family: str = "", text: str = "") -> Tuple[str, s
         return font_family or "Microsoft YaHei", path
 
 
+def _quote_ffmpeg_token(value: str) -> str:
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
 def escape_drawtext_text(text: str) -> str:
-    return (
-        str(text or "")
-        .replace("\\", "/")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace("%", "\\%")
-        .replace("\n", " ")
-    )
+    """Quote literal text for both drawtext options and the filter graph."""
+    value = str(text or "").replace("\n", " ")
+    return _quote_ffmpeg_token(_quote_ffmpeg_token(value))
 
 
 def to_ffmpeg_color(value: str) -> str:

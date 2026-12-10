@@ -18,13 +18,15 @@ class EnvironmentChecker:
     @staticmethod
     def check() -> dict:
         ffmpeg_path = EnvironmentChecker._find_ffmpeg()
+        encoders = EnvironmentChecker._ffmpeg_encoders(ffmpeg_path)
         return {
             # The backend uses the bundled tools/ffmpeg runtime when present.
             # Keep this desktop diagnostic on the same lookup path so it does
             # not report a false "not installed" result for a portable build.
             "ffmpeg": bool(ffmpeg_path),
             "ffmpeg_path": ffmpeg_path or "",
-            "nvenc": EnvironmentChecker._check_nvenc(ffmpeg_path),
+            "nvenc": "h264_nvenc" in encoders,
+            "amf": "h264_amf" in encoders,
             "cuda": EnvironmentChecker._check_cuda(),
         }
 
@@ -128,18 +130,17 @@ class EnvironmentChecker:
         return EnvironmentChecker._find_ffmpeg() is not None
 
     @staticmethod
-    def _check_nvenc(ffmpeg_path: str | None = None) -> bool:
-        path = ffmpeg_path or EnvironmentChecker._find_ffmpeg()
-        if not path:
-            return False
+    def _ffmpeg_encoders(ffmpeg_path: str | None) -> str:
+        if not ffmpeg_path:
+            return ""
         try:
             result = subprocess.run(
-                [path, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=10,
+                [ffmpeg_path, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=10,
                 creationflags=_HIDDEN_PROCESS_FLAGS,
             )
-            return result.returncode == 0 and "h264_nvenc" in result.stdout.lower()
+            return result.stdout.lower() if result.returncode == 0 else ""
         except Exception:
-            return False
+            return ""
 
 
 def normalize_path(path: str) -> str:

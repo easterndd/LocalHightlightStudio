@@ -31,6 +31,10 @@ class AsrSegment:
     is_fallback: bool = False
     source: str = "sensevoice"
     words: list[AsrWord] = field(default_factory=list)
+    language: str = ""
+    language_probability: float = 0.0
+    device: str = ""
+    fallback_reason: str = ""
 
     @property
     def usable_for_highlight(self) -> bool:

@@ -21,7 +21,7 @@ try:
     from .media_probe import probe_media_info, can_stream_copy_concat, get_video_bitrate_kbps
     from .video_commands import _run_ffmpeg_command, _video_encode_args, ffmpeg_resource_args, ffmpeg_encoder_thread_args
     from .bitrate_policy import choose_bitrate_profile
-    from .gpu_accel import cpu_fallback_allowed, video_accel_mode
+    from .gpu_accel import encoder_attempts
 except ImportError:
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -29,7 +29,7 @@ except ImportError:
     from media_probe import probe_media_info, can_stream_copy_concat, get_video_bitrate_kbps
     from video_commands import _run_ffmpeg_command, _video_encode_args, ffmpeg_resource_args, ffmpeg_encoder_thread_args
     from bitrate_policy import choose_bitrate_profile
-    from gpu_accel import cpu_fallback_allowed, video_accel_mode
+    from gpu_accel import encoder_attempts
 
 
 def _safe_float(value, default: float = 0.0) -> float:
@@ -130,7 +130,7 @@ def _build_normalize_ending_cmd(
     ending_video: str,
     output_path: str,
     profile: dict,
-    use_gpu: bool,
+    codec: str,
     source_info: Optional[dict] = None,
 ) -> list:
     cmd = [
@@ -149,7 +149,6 @@ def _build_normalize_ending_cmd(
     else:
         cmd += ["-map", "0:a?"]
     cmd += ["-vf", _scale_pad_filter(profile["width"], profile["height"], profile["fps"])]
-    codec = "nvenc" if use_gpu else "cpu"
     cmd += _video_encode_args(
         codec,
         int(profile.get("bitrate_kbps") or 4000),
@@ -204,28 +203,17 @@ def _preprocess_ending_for_concat(ending_video, target_profile=25.0, use_gpu=Tru
         f"{ending_info.get('width')}x{ending_info.get('height')}@{ending_info.get('fps', 0):.2f} "
         f"→ {target_profile['width']}x{target_profile['height']}@{target_profile['fps']:.2f}"
     )
-    cmd = _build_normalize_ending_cmd(
-        ending_video, output_path, target_profile, bool(use_gpu), ending_info
-    )
-    success, error = _run_ffmpeg_command(cmd, "片尾完整规格转换")
-    if not success and use_gpu:
-        print(f"[WARN] ending normalize NVENC failed; retrying GPU once ({video_accel_mode()})")
-        success, error = _run_ffmpeg_command(cmd, "片尾 NVENC 规格转换重试")
-    if not success and use_gpu and cpu_fallback_allowed(use_gpu=use_gpu):
-        print(f"[WARN] ending normalize NVENC failed; CPU fallback allowed by {video_accel_mode()}")
+    for codec in encoder_attempts(use_gpu=use_gpu):
         cmd = _build_normalize_ending_cmd(
-            ending_video, output_path, target_profile, False, ending_info
+            ending_video, output_path, target_profile, codec, ending_info
         )
-        success, error = _run_ffmpeg_command(cmd, "片尾CPU规格转换")
-    if success:
-        valid, reason = _validate_media(
-            output_path,
-            float(ending_info.get("duration") or 0.0),
-            require_audio=True,
-        )
-        if valid:
-            return output_path
-        error = reason
+        success, error = _run_ffmpeg_command(cmd, f"片尾完整规格转换 ({codec})")
+        if success:
+            valid, error = _validate_media(
+                output_path, float(ending_info.get("duration") or 0.0), require_audio=True,
+            )
+            if valid:
+                return output_path
     print(f"[警告] 片尾归一失败，将逐个片段稳定拼接: {error}")
     return ending_video
 
@@ -309,31 +297,23 @@ def _safe_concat_with_fallback(
         "-filter_complex", ";".join(filters),
         "-map", "[v]", "-map", "[a]",
     ]
-    codec = "nvenc" if use_gpu else "cpu"
-    cmd += _video_encode_args(codec, bitrate, quality="23")
-    cmd += ["-g", "25"]
-    cmd += [
+    output_args = [
+        "-g", "25",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart",
         output_path,
     ]
-    success, error = _run_ffmpeg_command(cmd, f"{plan_id}_stable_concat")
-    if not success and use_gpu:
-        print(f"[WARN] {plan_id} NVENC concat failed; retrying GPU once ({video_accel_mode()})")
-        success, error = _run_ffmpeg_command(cmd, f"{plan_id}_stable_concat_gpu_retry")
-    if not success and use_gpu and cpu_fallback_allowed(use_gpu=use_gpu):
-        print(f"[WARN] {plan_id} NVENC concat failed; CPU fallback allowed by {video_accel_mode()}")
-        return _safe_concat_with_fallback(
-            clip_info, ending_info, clip, ending_video, output_path, plan_id,
-            False, "libx264", "veryfast",
+    for codec in encoder_attempts(use_gpu=use_gpu):
+        success, error = _run_ffmpeg_command(
+            [*cmd, *_video_encode_args(codec, bitrate, quality="23"), *output_args],
+            f"{plan_id}_stable_concat_{codec}",
         )
-    if success:
-        valid, reason = _validate_media(
-            output_path, clip_duration + ending_duration, require_audio=True
-        )
-        if valid:
-            return True, output_path
-        error = reason
+        if success:
+            valid, error = _validate_media(
+                output_path, clip_duration + ending_duration, require_audio=True,
+            )
+            if valid:
+                return True, output_path
     return False, error
 
 
@@ -358,7 +338,11 @@ def _concat_clip_with_ending(clip, ending_video, output_path, tmp, lst, use_gpu=
                     output_path, expected, require_audio=True
                 )
                 if valid:
-                    return True, output_path
+                    print(
+                        f"[DELIVERY] concat_strategy=stream_copy plan={plan_id} "
+                        f"body={os.path.basename(clip)} ending={os.path.basename(ending_video)}"
+                    )
+                    return True, output_path, "stream_copy", ""
                 error = validation_error
             print(f"[警告] {plan_id} 快速拼接失败，单文件回退: {error}")
         else:
@@ -368,10 +352,14 @@ def _concat_clip_with_ending(clip, ending_video, output_path, tmp, lst, use_gpu=
             output_path, plan_id, use_gpu, None, None,
         )
         if ok:
-            return True, final_path
-        return False, ""
+            print(
+                f"[DELIVERY] concat_strategy=normalized_reencode plan={plan_id} "
+                f"reason={reason or 'stream_copy_validation_failed'}"
+            )
+            return True, final_path, "normalized_reencode", reason or "stream_copy_validation_failed"
+        return False, "", "failed", reason or "concat_failed"
     except Exception as exc:
-        return False, f"片尾拼接异常: {exc}"
+        return False, "", "failed", f"片尾拼接异常: {exc}"
     finally:
         for path in (tmp, lst):
             if path and os.path.exists(path):
@@ -404,31 +392,21 @@ def _trim_ending_leading_seconds(
             target_profile["width"], target_profile["height"], target_profile["fps"]
         ),
     ]
-    cmd += _video_encode_args(
-        "nvenc" if use_gpu else "cpu",
-        int(target_profile.get("bitrate_kbps") or 4000),
-        quality="21",
-    )
-    cmd += [
+    output_args = [
         "-c:a", "aac", "-b:a", "192k",
         "-ar", str(target_profile["sample_rate"]),
         "-ac", str(target_profile["channels"]),
         "-movflags", "+faststart",
         output_path,
     ]
-    success, _ = _run_ffmpeg_command(cmd, "片尾重叠去除")
-    if not success and use_gpu:
-        print(f"[WARN] ending overlap NVENC failed; retrying GPU once ({video_accel_mode()})")
-        success, _ = _run_ffmpeg_command(cmd, "片尾重叠去除 GPU 重试")
-    if not success and use_gpu and cpu_fallback_allowed(use_gpu=use_gpu):
-        print(f"[WARN] ending overlap NVENC failed; CPU fallback allowed by {video_accel_mode()}")
-        return _trim_ending_leading_seconds(
-            input_path, output_path, offset_seconds, target_profile, False
-        )
-    if not success:
-        return False
-    valid, _ = _validate_media(output_path, remaining, require_audio=bool(info.get("has_audio")))
-    return valid
+    for codec in encoder_attempts(use_gpu=use_gpu):
+        encode = _video_encode_args(codec, int(target_profile.get("bitrate_kbps") or 4000), quality="21")
+        success, _ = _run_ffmpeg_command([*cmd, *encode, *output_args], f"片尾重叠去除 ({codec})")
+        if success:
+            valid, _ = _validate_media(output_path, remaining, require_audio=bool(info.get("has_audio")))
+            if valid:
+                return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -611,6 +589,7 @@ def add_ending_with_plan(
         # --- Concatenate assets ---
         current_path = clip_path
         intermediate_paths = []
+        concat_steps = []
         success = True
         error = ""
         target_profile = _profile_from_clip(probe_media_info(clip_path))
@@ -665,9 +644,27 @@ def add_ending_with_plan(
             tmp = os.path.join(output_dir, f"_tmp_{plan_id}_{asset_number:02d}.mp4")
             lst = os.path.join(output_dir, f"_lst_{plan_id}_{asset_number:02d}.txt")
 
-            ok, final_path = _concat_clip_with_ending(
+            step_started = time.perf_counter()
+            concat_result = _concat_clip_with_ending(
                 current_path, norm_asset, next_path, tmp, lst, use_gpu, plan_id
             )
+            # Keep the public extension seam compatible with older integrations
+            # that return the original ``(ok, path)`` pair. Production returns
+            # the richer four-field result so manifests can expose the actual
+            # concat path and fallback reason.
+            if len(concat_result) == 2:
+                ok, final_path = concat_result
+                strategy = "legacy_unknown"
+                strategy_reason = "legacy_concat_result"
+            else:
+                ok, final_path, strategy, strategy_reason = concat_result
+            concat_steps.append({
+                "label": label,
+                "strategy": strategy,
+                "reason": strategy_reason,
+                "elapsed_sec": round(time.perf_counter() - step_started, 3),
+                "use_gpu": bool(use_gpu),
+            })
             if not ok:
                 success = False
                 error = f"{label} concat failed"
@@ -692,6 +689,7 @@ def add_ending_with_plan(
                 "path": current_path,
                 "error_code": "",
                 "error_detail": "",
+                "concat_steps": concat_steps,
             })
         else:
             results.append({
@@ -700,6 +698,7 @@ def add_ending_with_plan(
                 "path": "",
                 "error_code": "ending_concat_failed",
                 "error_detail": error,
+                "concat_steps": concat_steps,
             })
             failed += 1
 

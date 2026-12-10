@@ -42,6 +42,30 @@ def user_data_root() -> Path:
 def wait_for_pid(pid: int, timeout: float = 60.0) -> None:
     if pid <= 0:
         return
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x00100000, False, pid)
+        if not handle:
+            if ctypes.get_last_error() == 87:  # Process has already exited.
+                return
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            status = kernel.WaitForSingleObject(handle, int(timeout * 1000))
+            if status == 0:
+                return
+            if status != 258:
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)
+        raise TimeoutError(f"process {pid} did not exit within {timeout:.0f} seconds")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -104,7 +128,7 @@ def _load_package(
     if not manifest_path.is_file():
         raise ValueError("update package has no update-manifest.json")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("format") != 1 or manifest.get("product") != APP_NAME:
+    if manifest.get("format") not in {1, 2} or manifest.get("product") != APP_NAME:
         raise ValueError("unsupported update package")
     last_percent = -1
 
@@ -133,7 +157,7 @@ def _merge_local_manifest(current: dict, update: dict) -> dict:
     else:
         current = dict(current)
         current["components"] = dict(current.get("components", {}))
-    records = update.get("files", [])
+    records = update.get("target_files", update["files"])
     current["product_version"] = update.get("product_version", current.get("product_version"))
     current["protocol_version"] = update.get("protocol_version", current.get("protocol_version", 1))
     current.setdefault("components", {})[update["component"]] = {
@@ -159,15 +183,19 @@ def apply_updates(
     work_root.mkdir(parents=True, exist_ok=True)
     temp_dir = Path(tempfile.mkdtemp(prefix="apply-", dir=work_root))
     backup_dir = Path(tempfile.mkdtemp(prefix="backup-", dir=work_root))
+    current_manifest_path = install_dir / "manifest.json"
+    temporary_manifest = current_manifest_path.with_suffix(".json.new")
     changed: list[tuple[Path, Path | None]] = []
+    rollback_errors: list[str] = []
     try:
         extracted: list[tuple[dict, Path]] = []
-        current_manifest_path = install_dir / "manifest.json"
         current_manifest = json.loads(current_manifest_path.read_text(encoding="utf-8"))
         if current_manifest.get("product") != APP_NAME:
             raise ValueError("installation manifest belongs to another product")
         claimed_paths: set[str] = set()
+        seen_components: set[str] = set()
         target_product_version = ""
+        target_protocol = None
         for index, (package, expected_sha256) in enumerate(packages):
             package_dir = temp_dir / str(index)
             package_dir.mkdir(parents=True)
@@ -202,11 +230,19 @@ def apply_updates(
             component = str(update["component"])
             if component not in COMPONENT_ROOTS:
                 raise ValueError(f"unsupported update component: {component}")
+            if component in seen_components:
+                raise ValueError(f"duplicate update component: {component}")
+            seen_components.add(component)
             package_target = str(update.get("product_version") or "")
             if target_product_version and package_target != target_product_version:
                 raise ValueError("component packages target different product versions")
             target_product_version = package_target
-            current_version = str(current_manifest.get("components", {}).get(component, {}).get("version", ""))
+            protocol = int(update.get("protocol_version", current_manifest.get("protocol_version", 1)))
+            if target_protocol is not None and target_protocol != protocol:
+                raise ValueError("component packages target different protocol versions")
+            target_protocol = protocol
+            installed = current_manifest.get("components", {}).get(component, {})
+            current_version = str(installed.get("version", ""))
             required_version = str(update.get("from_version", ""))
             if required_version and required_version != current_version:
                 raise ValueError(
@@ -215,6 +251,24 @@ def apply_updates(
             paths = {str(item["path"]) for item in update["files"]} | {
                 str(item) for item in update.get("remove", [])
             }
+            if update["format"] == 2:
+                if tuple(map(int, package_target.split("."))) <= tuple(
+                    map(int, current_manifest["product_version"].split("."))
+                ):
+                    raise ValueError("incremental update must increase the installed product version")
+                base = {item["path"]: item for item in update["base_files"]}
+                target = {item["path"]: item for item in update["target_files"]}
+                if not required_version or base != {item["path"]: item for item in installed.get("files", [])}:
+                    raise ValueError(f"{component} base manifest differs from the installed build")
+                expected_payload = {path: item for path, item in target.items() if base.get(path) != item}
+                if (expected_payload != {item["path"]: item for item in update["files"]}
+                        or set(update.get("remove", [])) != base.keys() - target.keys()):
+                    raise ValueError(f"{component} update does not match the declared file differences")
+                paths.update(target)
+                unchanged = [item for path, item in target.items() if path not in expected_payload]
+                errors = verify_file_records(install_dir, unchanged)
+                if errors:
+                    raise ValueError("installed baseline verification failed: " + "; ".join(errors[:5]))
             invalid_path = next((path for path in paths if not _component_owns_path(component, path)), None)
             if invalid_path:
                 raise ValueError(f"{component} update cannot modify path: {invalid_path}")
@@ -224,6 +278,9 @@ def apply_updates(
             claimed_paths.update(paths)
             extracted.append((update, package_dir / "payload"))
 
+        if target_protocol != current_manifest.get("protocol_version", 1):
+            if not {"desktop", "sidecar"}.issubset(seen_components):
+                raise ValueError("protocol change requires a matching desktop and sidecar")
         total_changes = sum(
             len(update.get("files", [])) + len(update.get("remove", []))
             for update, _payload in extracted
@@ -249,8 +306,11 @@ def apply_updates(
                     shutil.copy2(target, backup)
                     previous = backup
                 replacement = target.with_name(target.name + ".update-new")
-                shutil.copy2(source, replacement)
-                os.replace(replacement, target)
+                try:
+                    shutil.copy2(source, replacement)
+                    os.replace(replacement, target)
+                finally:
+                    replacement.unlink(missing_ok=True)
                 changed.append((target, previous))
                 completed_changes += 1
 
@@ -299,22 +359,33 @@ def apply_updates(
             completed_verify += len(update.get("files", []))
             current_manifest = _merge_local_manifest(current_manifest, update)
         _emit_progress(progress_callback, 99, "正在完成更新", "写入新版组件信息")
-        temporary_manifest = current_manifest_path.with_suffix(".json.new")
         temporary_manifest.write_text(
             json.dumps(current_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         os.replace(temporary_manifest, current_manifest_path)
-    except Exception:
+    except Exception as exc:
         for target, backup in reversed(changed):
-            if backup and backup.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(backup, target)
-            elif target.exists():
-                target.unlink()
+            try:
+                if backup is not None:
+                    shutil.copy2(backup, target)
+                else:
+                    target.unlink(missing_ok=True)
+            except OSError as rollback_error:
+                rollback_errors.append(f"{target}: {rollback_error}")
+        if rollback_errors:
+            raise RuntimeError(
+                f"{exc}; rollback incomplete, backup retained at {backup_dir}: "
+                + "; ".join(rollback_errors)
+            ) from exc
         raise
     finally:
+        try:
+            temporary_manifest.unlink(missing_ok=True)
+        except OSError:
+            pass
         shutil.rmtree(temp_dir, ignore_errors=True)
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        if not rollback_errors:
+            shutil.rmtree(backup_dir, ignore_errors=True)
     _emit_progress(progress_callback, 100, "更新完成", "所有组件均已安装并校验成功")
 
 
@@ -350,7 +421,6 @@ def main(argv: list[str] | None = None) -> int:
     args = make_parser().parse_args(argv)
     try:
         wait_for_pid(args.wait_pid)
-        stop_sidecar()
         hashes = args.expected_sha256
         if hashes and len(hashes) != len(args.package):
             raise ValueError("each --package must have one --expected-sha256")

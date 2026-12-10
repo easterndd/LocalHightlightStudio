@@ -149,30 +149,37 @@ def analyze_scenes(
 
     # 模型加载（带耗时日志）——这是诊断卡死的关键环节之一
     t0 = time.perf_counter()
-    yolo = _load_yolo() if (enable_yolo and profile.enable_yolo) else None
+    yolo = None
+    if enable_yolo and profile.enable_yolo:
+        try:
+            yolo = _load_yolo()
+        except Exception as exc:
+            logger.warning("vision_yolo_unavailable", error=str(exc))
     t_yolo_load = time.perf_counter() - t0
     t0 = time.perf_counter()
-    clip_model, clip_preprocess, clip_tokenizer = (
-        _load_clip() if (enable_clip and profile.enable_clip) else (None, None, None)
-    )
+    clip_model = clip_preprocess = clip_device = clip_text_features = None
+    use_default_highlight_prompts = text_prompts is None
+    prompt_labels = list(HIGHLIGHT_PROMPTS) if use_default_highlight_prompts else [
+        f"prompt_{index}" for index, _ in enumerate(text_prompts)
+    ]
+    if enable_clip and profile.enable_clip and prompt_labels:
+        try:
+            import torch
+            from PIL import Image
+
+            clip_model, clip_preprocess, clip_tokenizer = _load_clip()
+            clip_device = next(clip_model.parameters()).device
+            prompts = list(HIGHLIGHT_PROMPTS.values()) if use_default_highlight_prompts else text_prompts
+            with torch.no_grad():
+                features = clip_model.encode_text(clip_tokenizer(prompts).to(clip_device))
+                clip_text_features = features / features.norm(dim=-1, keepdim=True)
+        except Exception as exc:
+            logger.warning("vision_clip_unavailable", error=str(exc))
     t_clip_load = time.perf_counter() - t0
     logger.info("vision_models_loaded",
-                yolo_loaded=yolo is not None, clip_loaded=clip_model is not None,
+                yolo_loaded=yolo is not None, clip_loaded=clip_text_features is not None,
                 yolo_load_elapsed=round(t_yolo_load, 2),
                 clip_load_elapsed=round(t_clip_load, 2))
-
-    # 准备 CLIP 文本提示。默认使用竞争类别，避免两个近义提示词的 softmax
-    # 伪装成“精彩度”分数；片尾检测仍可传入它自己的二分类提示。
-    prompt = None
-    prompt_labels: list[str] = []
-    use_default_highlight_prompts = text_prompts is None
-    if clip_tokenizer is not None:
-        if use_default_highlight_prompts:
-            prompt_labels = list(HIGHLIGHT_PROMPTS)
-            prompt = clip_tokenizer([HIGHLIGHT_PROMPTS[label] for label in prompt_labels])
-        else:
-            prompt_labels = [f"prompt_{index}" for index, _ in enumerate(text_prompts)]
-            prompt = clip_tokenizer(text_prompts)
 
     total_frames = len(scenes) * max(profile.frames_per_scene, 1)
     logger.info("vision_plan", scenes=len(scenes),
@@ -243,25 +250,16 @@ def analyze_scenes(
             semantic_scores: dict[str, float] = {}
 
             # CLIP 语义评分
-            if clip_model is not None and clip_preprocess is not None and prompt is not None:
+            if clip_text_features is not None:
                 t0 = time.perf_counter()
                 try:
-                    import torch
-
-                    image = clip_preprocess(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).unsqueeze(0)
-                    device = next(clip_model.parameters()).device
-                    image = image.to(device)
-
+                    rgb_frame = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                    image = clip_preprocess(rgb_frame).unsqueeze(0)
                     with torch.no_grad():
-                        image_features = clip_model.encode_image(image)
-                        text_features = clip_model.encode_text(prompt.to(device))
+                        image_features = clip_model.encode_image(image.to(clip_device))
                         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-                        text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-                        similarity = (100.0 * image_features @ text_features.T).softmax(dim=-1)[0]
-                        semantic_scores = {
-                            label: float(similarity[index].cpu().item())
-                            for index, label in enumerate(prompt_labels)
-                        }
+                        similarity = (100.0 * image_features @ clip_text_features.T).softmax(dim=-1)[0].cpu().tolist()
+                        semantic_scores = dict(zip(prompt_labels, similarity))
                         if use_default_highlight_prompts:
                             positive = max(
                                 (semantic_scores.get(label, 0.0) for label in HIGHLIGHT_POSITIVE_LABELS),
@@ -271,7 +269,7 @@ def analyze_scenes(
                             clip_score = max(0.0, positive - semantic_scores.get("end_card", 0.0) * 0.5)
                         else:
                             # 调用方传入的首个 prompt 是目标类（当前用于片尾卡判断）。
-                            clip_score = float(similarity[0].cpu().item())
+                            clip_score = similarity[0]
                         embedding = image_features[0].detach().cpu().numpy().tolist()[:64]
                 except Exception as exc:
                     logger.warning("vision_clip_frame_error", ts=round(ts, 2), error=str(exc))

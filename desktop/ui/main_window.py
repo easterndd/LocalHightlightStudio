@@ -601,6 +601,7 @@ class MainWindow(QMainWindow):
                 'trim_source_tail_append_ending',
             ),
             'output_resolution_mode': getattr(config, 'output_resolution_mode', 'source'),
+            'asr_language': getattr(config, 'asr_language', 'auto'),
             'output_resolution_preset': getattr(config, 'output_resolution_preset', 'portrait_720p'),
             'output_width': getattr(config, 'output_width', 0),
             'output_height': getattr(config, 'output_height', 0),
@@ -676,7 +677,8 @@ class MainWindow(QMainWindow):
 
         self.log_viewer.append_log("INFO", f"Python: {info['python_version'].split()[0]}")
         self.log_viewer.append_log("INFO", f"FFmpeg: {'已找到' if results['ffmpeg'] else '未找到'}")
-        self.log_viewer.append_log("INFO", f"NVENC: {'支持' if results['nvenc'] else '不支持'}")
+        self.log_viewer.append_log("INFO", f"FFmpeg 编码器 NVENC: {'已包含' if results['nvenc'] else '缺失'}")
+        self.log_viewer.append_log("INFO", f"FFmpeg 编码器 AMD AMF: {'已包含' if results['amf'] else '缺失'}")
 
         if 'gpu_name' in info:
             self.log_viewer.append_log("INFO", f"GPU: {info['gpu_name']}")
@@ -715,6 +717,7 @@ class MainWindow(QMainWindow):
                 'watermark_template_path': config.watermark_template_path,
                 'highlight_mode': config.highlight_mode,
                 'output_resolution_mode': config.output_resolution_mode,
+                'asr_language': config.asr_language,
                 'output_resolution_preset': config.output_resolution_preset,
                 'output_width': config.output_width,
                 'output_height': config.output_height,
@@ -1538,6 +1541,11 @@ class MainWindow(QMainWindow):
         if error:
             QMessageBox.critical(self, "更新下载失败", error)
             return
+        if self.is_processing:
+            QMessageBox.information(self, "更新已下载", "请在当前任务结束后重新点击检查更新。")
+            return
+        if self._api_backend_controller is not None:
+            self._api_backend_controller.stop()
         try:
             launch_updater(Path(self.project_root), packages, restart=True)
         except Exception as exc:
@@ -1575,7 +1583,8 @@ Python: {info['python_version'].split()[0]}
 
 FFmpeg: {'已安装' if results['ffmpeg'] else '未安装'}
 路径: {results.get('ffmpeg_path') or 'N/A'}
-NVENC: {'支持' if results['nvenc'] else '不支持'}
+FFmpeg 编码器 NVENC: {'已包含' if results['nvenc'] else '缺失'}
+FFmpeg 编码器 AMD AMF: {'已包含' if results['amf'] else '缺失'}
 CUDA: {'可用' if results['cuda'] else '不可用'}
 
 GPU: {info.get('gpu_name', 'N/A')}

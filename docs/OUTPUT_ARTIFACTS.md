@@ -32,7 +32,7 @@ Important fields:
 | `pipeline` | `ai` or `mock` |
 | `failures` | Failed drama/task details |
 | `planned_clips` / `rendered_clips` | Requested exact count and actual output count |
-| `shortfall_clips` | Count not filled after candidate expansion and retries; this is a warning, not a task failure |
+| `shortfall_clips` | Count still missing after candidate expansion and retries |
 | `outputs` | Per-drama output document list |
 | `completed_at` | UTC completion time |
 
@@ -71,10 +71,11 @@ Important fields:
 | `output_shortfall_reason` | User-facing explanation for the shortfall |
 | `output_warnings` | Structured non-fatal output-count warnings |
 
-An output-count shortfall does not fail the drama or job. Successfully rendered
-videos are retained and registered normally; the desktop shows the configured
-count, actual count, missing count, and the recorded reason. Pipeline exceptions,
-cancellation, and other hard failures still use the normal failed status.
+A drama that delivers some clips reports a count warning when it falls short of
+the requested count. The desktop shows the configured count, actual count,
+missing count, and recorded reason. A drama that delivers zero clips is marked
+`failed`, emits `video_failed`, and contributes to the job's failure count.
+The output manifest and job summary retain the shortfall and the failure reason.
 
 ## 剧情说明 TXT
 

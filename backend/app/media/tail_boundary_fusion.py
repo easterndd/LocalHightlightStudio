@@ -85,18 +85,25 @@ def detect_tail_boundary(
             semantic = {"status": "unknown", "signals": [], "error": str(exc)}
 
     sensevoice = {"status": "disabled", "signals": []}
-    if enable_sensevoice:
+    audio_path = probe.get("audio_path")
+    if enable_sensevoice and not audio_path:
+        sensevoice = {"status": "unknown", "signals": [], "reason": "audio_probe_unavailable"}
+    elif enable_sensevoice:
         try:
             from app.providers.sensevoice import transcribe_video_sync
             tail_duration = float(probe["probe_end_local_seconds"] - probe["probe_start_local_seconds"])
-            segments = transcribe_video_sync(Path(probe["video_path"]), tail_duration, enabled=True)
-            last_speech_end = max((float(item.end) for item in segments), default=0.0)
+            segments = transcribe_video_sync(Path(audio_path), tail_duration, enabled=True)
+            last_speech_end = max((float(item.end) for item in segments if item.usable_for_highlight), default=None)
+            speech = [item for item in segments if item.usable_for_highlight]
             sensevoice = {
                 "status": "ok",
-                "last_speech_end_seconds": round(last_speech_end, 3),
+                "last_speech_end_seconds": round(last_speech_end, 3) if last_speech_end is not None else None,
                 "signals": [],
             }
-            if last_speech_end < tail_duration - 1.2:
+            if speech and sum(item.end - item.start for item in speech) >= 3.0:
+                sensevoice["language"] = speech[0].language
+                sensevoice["language_probability"] = speech[0].language_probability
+            if last_speech_end is not None and last_speech_end < tail_duration - 1.2:
                 sensevoice["signals"].append("sensevoice_speech_end")
         except Exception as exc:
             sensevoice = {"status": "unknown", "signals": [], "error": str(exc)}
@@ -117,10 +124,19 @@ def detect_tail_boundary(
     if semantic.get("semantic_tail_start_seconds") is not None:
         candidates.append({"time": start + float(semantic["semantic_tail_start_seconds"]), "signal": "semantic_tail", "family": "semantic", "weight": 0.40})
     speech_end = sensevoice.get("last_speech_end_seconds")
-    if speech_end is not None and "sensevoice_speech_end" in sensevoice.get("signals", []):
-        candidates.append({"time": start + float(speech_end), "signal": "sensevoice_speech_end", "family": "speech", "weight": 0.22})
-
+    # A pause in the last line can occur at any ordinary scene cut. Only let
+    # speech adjust a boundary the independent tail detectors already support.
     fused = _fuse_boundary_candidates(candidates, start, duration)
+    if fused and speech_end is not None:
+        speech_boundary = start + float(speech_end)
+        if speech_boundary > float(fused["body_end_local_seconds"]) + 0.2:
+            if speech_boundary >= duration - 0.5:
+                fused = None
+            else:
+                fused["body_end_local_seconds"] = round(speech_boundary, 3)
+                fused["evidence"].append({
+                    "signal": "last_dialogue_protected", "family": "speech", "time": round(speech_boundary, 3), "weight": 0.0,
+                })
     if fused:
         body_end = max(0.0, float(fused["body_end_local_seconds"]))
         # Keep a small lead-in so the tail asset is not cut on the first silent frame.

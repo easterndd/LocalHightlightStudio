@@ -8,6 +8,7 @@ import os
 import sys
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -22,6 +23,7 @@ if str(BACKEND_ROOT) not in sys.path:
 from app.api.routes.jobs import _validate_final_video_bitrate
 from app.core.database import fetch_one, init_db
 from app.media import media_probe, watermark_renderer
+from app.pipeline.nodes import _resolve_portrait_conversion
 from app.media.narrative_naming import (
     build_delivery_filename,
     sanitize_user_name,
@@ -32,7 +34,9 @@ from app.services.video_scan import ScanResult, ScannedDrama, ScannedVideo
 if str(DESKTOP_ROOT) not in sys.path:
     sys.path.insert(0, str(DESKTOP_ROOT))
 
-from core.config_manager import ConfigManager
+from core.api_job_controller import ApiJobController
+from core.config_manager import ConfigManager, PipelineConfig
+from shared.protocol.schemas import CreateJobRequest
 from ui.widgets.config_panel import ConfigPanel, build_output_filename_preview
 
 
@@ -79,6 +83,59 @@ def test_config_panel_realtime_preview_and_round_trip(monkeypatch):
     assert panel.final_video_bitrate_spin.value() == 8000
     panel.deleteLater()
     app.processEvents()
+
+
+def test_config_panel_shows_the_resolution_that_will_be_submitted(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    panel = ConfigPanel()
+    panel.resolution_preset_radio.setChecked(True)
+    index = panel.output_resolution_preset_combo.findData("landscape_720p")
+    panel.output_resolution_preset_combo.setCurrentIndex(index)
+    panel._on_output_resolution_changed()
+
+    config = panel.get_config()
+    assert config["output_resolution_mode"] == "preset"
+    assert config["output_resolution_preset"] == "landscape_720p"
+    assert "实际提交：1280x720" in panel.output_resolution_hint.text()
+    panel.deleteLater()
+    app.processEvents()
+
+
+def test_desktop_job_payload_explicitly_disables_portrait_conversion():
+    config = PipelineConfig(
+        drama_folder=r"D:\\input",
+        convert_to_portrait=False,
+        output_resolution_mode="preset",
+        output_resolution_preset="landscape_720p",
+    )
+    controller = ApiJobController(config)
+    payload = controller._build_create_job_payload()
+
+    assert payload["convert_to_portrait"] is False
+    assert payload["blur_strength"] == 10
+    assert CreateJobRequest(**payload).convert_to_portrait is False
+
+
+def test_landscape_delivery_suppresses_conflicting_portrait_conversion():
+    landscape = SimpleNamespace(
+        convert_to_portrait=True,
+        output_resolution_mode="preset",
+        output_resolution_preset="landscape_720p",
+    )
+    portrait = SimpleNamespace(
+        convert_to_portrait=True,
+        output_resolution_mode="preset",
+        output_resolution_preset="portrait_720p",
+    )
+
+    assert _resolve_portrait_conversion(landscape, 1280, 720) == (
+        False,
+        "landscape_target_conflict",
+    )
+    assert _resolve_portrait_conversion(portrait, 1280, 720) == (True, "enabled")
 
 
 def test_config_panel_reflows_between_wide_and_compact_layouts(monkeypatch):
@@ -298,3 +355,25 @@ def test_final_bitrate_probe_uses_ten_percent_tolerance(
         "actual_video_kbps": actual,
         "status": expected_status,
     }
+@pytest.mark.parametrize("via_websocket", [True, False])
+def test_job_completion_reports_zero_output_as_failure(monkeypatch, via_websocket):
+    controller = ApiJobController(None)
+    status = {
+        "status": "done",
+        "output_metrics": {"planned_clips": 1, "rendered_clips": 0},
+    }
+    monkeypatch.setattr(controller, "_fetch_job_status", lambda: status)
+    monkeypatch.setattr(controller, "_fetch_job_clips", lambda: {})
+    completions, progress, results = [], [], []
+    controller.processing_finished.connect(lambda ok, message: completions.append((ok, message)))
+    controller.progress_updated.connect(lambda *args: progress.append(args))
+    controller.result_details_ready.connect(results.append)
+
+    if via_websocket:
+        controller._handle_event({"type": "job_complete", "final_status": "done"}, 1, 1, 0)
+    else:
+        controller._finish_job(1, 0, status, "done")
+
+    assert completions == [(False, "任务失败：设置 1 个，实际产出 0 个。")]
+    assert progress[-1][-1] == "任务失败"
+    assert results[-1]["status"] == "failed"

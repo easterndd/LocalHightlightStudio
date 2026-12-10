@@ -16,7 +16,7 @@ try:
         get_video_resolution,
         probe_media_info,
     )
-    from .gpu_accel import encoder_attempts, decode_input_args, nvenc_requested, video_accel_mode
+    from .gpu_accel import encoder_attempts, decode_input_args, video_accel_mode
     from .video_commands import ffmpeg_resource_args
     from .process_utils import hidden_process_kwargs
     from .utils import _esc
@@ -24,6 +24,7 @@ try:
         build_filter_plan_from_template,
         build_text_only_filter_plan_from_template,
         build_vf_from_template,
+        title_drawtext_filters,
     )
 except ImportError:
     import sys
@@ -35,7 +36,7 @@ except ImportError:
         get_video_resolution,
         probe_media_info,
     )
-    from gpu_accel import encoder_attempts, decode_input_args, nvenc_requested, video_accel_mode
+    from gpu_accel import encoder_attempts, decode_input_args, video_accel_mode
     from video_commands import ffmpeg_resource_args
     from process_utils import hidden_process_kwargs
     from utils import _esc
@@ -43,6 +44,7 @@ except ImportError:
         build_filter_plan_from_template,
         build_text_only_filter_plan_from_template,
         build_vf_from_template,
+        title_drawtext_filters,
     )
 
 
@@ -93,9 +95,13 @@ def _build_legacy_vf(title: str, input_path: str = None) -> str:
         else f"font='{_esc(font_name)}'"
     )
 
+    title_filters = title_drawtext_filters(
+        {}, title, width // 2, padding + title_fontsize // 2,
+        title_fontsize, borderw, font_path, width, height, font_name=font_name,
+    ) if title else []
     return ",".join(
         [
-            f"drawtext={font_arg}:text='{_esc(title)}':fontsize={title_fontsize}:fontcolor=white:borderw={borderw}:bordercolor=black:x=(w-text_w)/2:y={padding}",
+            *title_filters,
             f"drawtext={font_arg}:text='剧情纯属虚构 请勿模仿':fontsize={bottom_fontsize}:fontcolor=white:borderw={borderw}:bordercolor=black:x=(w-text_w)/2:y=h-text_h-{padding}",
             f"drawtext={font_arg}:text='NM':fontsize={nm_fontsize}:fontcolor=white@0.12:borderw=0:x=w*0.65:y=h*{base_nm_y_ratio}",
         ]
@@ -317,6 +323,7 @@ def _canvas_cache_key(
     digest.update(str(template_id or "").encode("utf-8"))
     digest.update(str(drama_name or "").encode("utf-8"))
     digest.update(f"{width}x{height}:{cache_suffix}".encode("ascii"))
+    digest.update(plan.filter_complex.encode("utf-8"))
     if template_path and os.path.exists(template_path):
         with open(template_path, "rb") as template_file:
             digest.update(template_file.read())
@@ -421,7 +428,7 @@ def _canvas_overlay_common_args(input_path, canvas_path, keyframes, use_gpu_deco
         input_info = {}
     accel_args = decode_input_args(
         input_info.get("video_codec") or "",
-        use_gpu=bool(use_gpu_decode) and nvenc_requested(),
+        use_gpu=bool(use_gpu_decode) and "nvenc" in encoder_attempts(),
         keep_frames_on_gpu=False,
     )
     args = [
@@ -482,7 +489,7 @@ def _run_vf(input_path, output_path, vf, keyframes, target_bitrate, duration):
     def _common(use_gpu_decode):
         accel_args = decode_input_args(
             input_info.get("video_codec") or "",
-            use_gpu=bool(use_gpu_decode) and nvenc_requested(),
+            use_gpu=bool(use_gpu_decode) and "nvenc" in encoder_attempts(),
             keep_frames_on_gpu=False,
         )
         args = [
@@ -611,6 +618,12 @@ def build_final_watermark_encode_args(codec: str, bitrate_kbps: int) -> list[str
             "-minrate", f"{bitrate}k",
             "-maxrate", f"{bitrate}k",
             "-bufsize", f"{bufsize}k",
+        ]
+    if codec in {"amf", "h264_amf"}:
+        return [
+            "-c:v", "h264_amf", "-quality", "quality", "-rc", "cbr",
+            "-b:v", f"{bitrate}k", "-minrate", f"{bitrate}k", "-maxrate", f"{bitrate}k",
+            "-bufsize", f"{bufsize}k", "-filler_data", "1",
         ]
     return [
         "-c:v", "libx264",

@@ -101,6 +101,15 @@ def detect_scenes(
         )
 
 
+def fallback_uniform_scenes(duration_sec: float) -> list[SceneSegment]:
+    """Return a usable deterministic timeline when full detection times out."""
+    profile = get_sampling_profile(duration_sec)
+    return _split_long_scenes(
+        _fallback_uniform_scenes(duration_sec, profile.scene_window_sec),
+        profile.scene_window_sec,
+    )
+
+
 def _split_long_scenes(segments: list[SceneSegment], max_scene_sec: float) -> list[SceneSegment]:
     """将过长的场景拆分为多个片段，每个不超过 max_scene_sec。"""
     max_scene_sec = max(max_scene_sec, 6.0)

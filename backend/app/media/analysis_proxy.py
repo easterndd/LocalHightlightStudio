@@ -10,12 +10,13 @@ from pathlib import Path
 from app.core.logging import get_logger
 from app.media.ffmpeg_utils import _ffmpeg_cmd, probe_video, run_cmd
 from app.media.gpu_accel import (
-    cpu_fallback_allowed,
     decode_input_args,
-    nvenc_requested,
+    encoder_attempts,
+    encoder_name,
     video_accel_capabilities,
     video_accel_mode,
 )
+from app.media.video_commands import _video_encode_args
 
 logger = get_logger(__name__)
 
@@ -118,11 +119,12 @@ async def ensure_analysis_proxy(
 
     part = target.with_name(f"{target.stem}.part.mp4")
     part.unlink(missing_ok=True)
-    gpu_requested = nvenc_requested(use_gpu=use_gpu)
+    codecs = encoder_attempts(use_gpu=use_gpu)
+    gpu_requested = codecs[0] != "cpu"
     caps = video_accel_capabilities()
     gpu_decode_args = decode_input_args(
         metadata.codec,
-        use_gpu=gpu_requested,
+        use_gpu="nvenc" in codecs,
         keep_frames_on_gpu=True,
     )
     gpu_ready = bool(gpu_requested and gpu_decode_args and caps.scale_cuda)
@@ -195,6 +197,8 @@ async def ensure_analysis_proxy(
                 "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
                 "-rc", "vbr", "-b:v", "1000k", "-maxrate", "1300k", "-bufsize", "2600k",
             ])
+        elif encoder == "amf":
+            command.extend(_video_encode_args("amf", 1000, max_bitrate_kbps=1300))
         else:
             command.extend([
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
@@ -204,10 +208,11 @@ async def ensure_analysis_proxy(
         return command
 
     if gpu_requested:
-        gpu_retries = 2 if video_accel_mode() == "require_gpu" and not gpu_ready else 1
-        for gpu_attempt in range(1, gpu_retries + 1):
-            software_nvenc_cmd = _software_command("nvenc")
-            code, _, stderr = await run_cmd(software_nvenc_cmd)
+        remaining = list(codecs[:-1])
+        if gpu_ready and remaining.count("nvenc") > 1:
+            remaining.remove("nvenc")
+        for gpu_attempt, codec in enumerate(remaining, 1):
+            code, _, stderr = await run_cmd(_software_command(codec))
             if code == 0 and await _valid_proxy(part, metadata.duration_sec, target_width, target_height):
                 part.replace(target)
                 logger.info(
@@ -215,7 +220,7 @@ async def ensure_analysis_proxy(
                     path=str(target),
                     resolution=f"{target_width}x{target_height}",
                     decode_mode="software",
-                    encoder="h264_nvenc",
+                    encoder=encoder_name(codec),
                     cache_hit=False,
                     accel_policy=video_accel_mode(),
                     attempt=gpu_attempt,
@@ -226,16 +231,16 @@ async def ensure_analysis_proxy(
                     width=target_width,
                     height=target_height,
                     decode_mode="software",
-                    encoder="h264_nvenc",
+                    encoder=encoder_name(codec),
                 )
-            fallback_reason = (stderr or "software-decode NVENC proxy generation failed")[-600:]
+            fallback_reason = (stderr or f"software-decode {codec} proxy generation failed")[-600:]
             part.unlink(missing_ok=True)
             logger.warning(
                 "analysis_proxy_gpu_fallback",
-                mode="software_scale+nvenc",
+                mode=f"software_scale+{codec}",
                 accel_policy=video_accel_mode(),
                 attempt=gpu_attempt,
-                next_action="retry_gpu" if gpu_attempt < gpu_retries else "cpu",
+                next_action="retry_gpu" if gpu_attempt < len(remaining) else "cpu",
                 error=fallback_reason,
             )
 

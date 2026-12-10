@@ -16,7 +16,7 @@ PyInstaller spec —— AI Highlight Clipper 后端 sidecar。
 frontend/out/main/index.js::resolvePackagedSidecarExe 定位启动。
 """
 import os
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 # 本地包源码目录（spec 文件位于 backend/ 下，SPECPATH 即 backend/）
 BACKEND_DIR = SPECPATH  # noqa: F821  (PyInstaller 注入)
@@ -38,11 +38,15 @@ if os.getenv("LOCALHIGHLIGHTSTUDIO_RELEASE_BUILD", "") == "1":
 # directory, so bundling it here would duplicate roughly 400 MB.
 
 # ---- Runtime data for libraries that load templates/configuration dynamically. ----
-for _pkg in ("funasr", "modelscope", "open_clip", "ultralytics", "torchaudio"):
+for _pkg in ("funasr", "modelscope", "open_clip", "ultralytics", "torchaudio", "faster_whisper"):
     try:
         datas += collect_data_files(_pkg, include_py_files=False)
     except Exception:
         pass
+
+# CTranslate2 registers its own package directory before importing its extension.
+# Keep its OpenMP DLL there so the isolated ASR worker can load it without Torch.
+binaries += collect_dynamic_libs("ctranslate2")
 
 # Models are a release-level component. Offline releases copy them once from
 # the repository-root models/ directory; standard releases download them into
@@ -80,6 +84,7 @@ hiddenimports += [
     "torchvision", "torchaudio", "ultralytics", "lap", "funasr", "modelscope", "open_clip",
     "chromadb", "langgraph", "langchain_core", "scenedetect", "requests",
     "httpx", "cryptography",
+    "app.providers.asr_worker", "faster_whisper", "ctranslate2", "av",
     "chromadb.utils.embedding_functions",
     "chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2",
     "onnxruntime", "onnxruntime.capi.onnxruntime_pybind11_state",
@@ -112,6 +117,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=runtime_hooks,
+    # FunASR's registration decorators inspect the classes' source lines.
+    module_collection_mode={"funasr": "pyz+py"},
     excludes=[
         "PyQt5", "PyQt6", "PySide2", "PySide6",
         "sphinx", "IPython", "jupyter", "notebook", "tensorflow",
@@ -138,7 +145,7 @@ exe = EXE(
 def _binary_priority(entry):
     """Prefer package-native DLL locations when hooks collect one source twice."""
     dest = entry[0].replace("\\", "/").lower()
-    if "/torch/lib/" in f"/{dest}":
+    if dest.startswith(("torch/lib/", "ctranslate2/")):
         return 0
     if "/numpy.libs/" in f"/{dest}" or "/scipy.libs/" in f"/{dest}":
         return 1

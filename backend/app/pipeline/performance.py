@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 
 from shared.protocol.schemas import MAX_VIDEO_DURATION_SEC, PipelineStage
 
@@ -23,7 +24,9 @@ class SamplingProfile:
 # 各阶段超时时间（秒）
 STAGE_TIMEOUT_SEC: dict[PipelineStage, float] = {
     PipelineStage.INGEST: 120,
-    PipelineStage.SCENE_DETECT: 600,
+    # The scene node applies separate proxy/detector limits.  This remains a
+    # final guard for callers that use the generic stage wrapper directly.
+    PipelineStage.SCENE_DETECT: 1200,
     PipelineStage.ASR: 1200,
     PipelineStage.VISION: 1200,
     PipelineStage.AUDIO_PEAK: 300,
@@ -33,6 +36,37 @@ STAGE_TIMEOUT_SEC: dict[PipelineStage, float] = {
     PipelineStage.NARRATIVE_NAMING: 60,
     PipelineStage.CLIP_RENDER: 7200,
 }
+
+
+def _timeout_override(name: str, default: float, *, minimum: float, maximum: float) -> float:
+    """Read a bounded timeout override without letting invalid values fail a job."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return min(maximum, max(minimum, float(raw)))
+    except ValueError:
+        return default
+
+
+def analysis_proxy_timeout_seconds(duration_sec: float) -> float:
+    """Budget proxy creation independently of scene scanning."""
+    duration = max(0.0, float(duration_sec or 0.0))
+    default = min(1800.0, max(300.0, 180.0 + duration * 0.25))
+    return _timeout_override(
+        "LHS_ANALYSIS_PROXY_TIMEOUT_SEC", default, minimum=30.0, maximum=3600.0,
+    )
+
+
+def scene_detect_timeout_seconds(duration_sec: float) -> float:
+    """Return a bounded, duration-aware budget for full-content scene scans."""
+    duration = max(0.0, float(duration_sec or 0.0))
+    # A 1200s floor replaces the previous fixed 600s limit.  Detection cost is
+    # linear in decoded frames, so concatenated dramas receive additional time.
+    default = min(3600.0, max(1200.0, 300.0 + duration * 0.40))
+    return _timeout_override(
+        "LHS_SCENE_DETECT_TIMEOUT_SEC", default, minimum=30.0, maximum=7200.0,
+    )
 
 
 def get_sampling_profile(duration_sec: float) -> SamplingProfile:

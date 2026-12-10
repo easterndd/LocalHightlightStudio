@@ -18,11 +18,13 @@ if str(DESKTOP) not in sys.path:
     sys.path.insert(0, str(DESKTOP))
 
 import build_release  # noqa: E402
+import prepare_github_update  # noqa: E402
 import updater as updater_module  # noqa: E402
 from release_common import safe_extract_zip, sha256_file, write_release_manifest  # noqa: E402
 from update_launcher import apply_bundle, load_update_bundle, validate_installed_version  # noqa: E402
 from updater import apply_update  # noqa: E402
 from core.update_manager import available_updates  # noqa: E402
+from core import update_manager  # noqa: E402
 
 
 METADATA = {
@@ -45,6 +47,61 @@ def _file(path: Path, content: bytes = b"test") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
     return path
+
+
+def test_oversized_installer_is_not_published(tmp_path, monkeypatch):
+    build = tmp_path / "build"
+    dist = tmp_path / "dist"
+    monkeypatch.setattr(build_release, "BUILD", build)
+    monkeypatch.setattr(build_release, "DIST", dist)
+    monkeypatch.setattr(build_release, "SETUP_ICON", _file(tmp_path / "setup.ico"))
+    monkeypatch.setattr(build_release, "verify_release", lambda *args: None)
+    monkeypatch.setattr(build_release, "find_iscc", lambda: tmp_path / "ISCC.exe")
+    monkeypatch.setattr(
+        build_release, "load_metadata", lambda: {**METADATA, "max_offline_installer_bytes": 3},
+    )
+    installer = "LocalHighlightStudio-offline-Setup-1.2.3-windows-x64.exe"
+    monkeypatch.setattr(
+        build_release, "run", lambda args: _file(build / "installer" / "offline" / installer, b"1234"),
+    )
+    with pytest.raises(ValueError, match="above the 3-byte limit"):
+        build_release.build_installer("offline")
+    assert not (dist / installer).exists()
+
+
+def test_universal_installer_includes_verified_amd_payload(tmp_path, monkeypatch):
+    build = tmp_path / "build"
+    dist = tmp_path / "dist"
+    archive = tmp_path / "amd-runtime.zip"
+    with zipfile.ZipFile(archive, "w") as component:
+        component.writestr("amd-asr/ctranslate2/ctranslate2.dll", b"HIP")
+    metadata = {
+        **METADATA,
+        "max_offline_installer_bytes": 3,
+        "amd_asr_archive": {"bytes": archive.stat().st_size, "sha256": sha256_file(archive)},
+    }
+    monkeypatch.setattr(build_release, "BUILD", build)
+    monkeypatch.setattr(build_release, "DIST", dist)
+    monkeypatch.setattr(build_release, "SETUP_ICON", _file(tmp_path / "setup.ico"))
+    monkeypatch.setattr(build_release, "verify_release", lambda *args: None)
+    monkeypatch.setattr(build_release, "find_iscc", lambda: tmp_path / "ISCC.exe")
+    monkeypatch.setattr(build_release, "load_metadata", lambda: metadata)
+    work = build / "installer" / "offline-universal"
+    filename = "LocalHighlightStudio-offline-universal-Setup-1.2.3-windows-x64.exe"
+    slim = _file(dist / "LocalHighlightStudio-offline-Setup-1.2.3-windows-x64.exe", b"old")
+
+    def compile_installer(args):
+        assert "/DReleaseChannel=offline-universal" in args
+        assert f"/DAmdAsrDir={work / 'amd-asr'}" in args
+        assert (work / "amd-asr/ctranslate2/ctranslate2.dll").read_bytes() == b"HIP"
+        _file(work / filename, b"both")
+
+    monkeypatch.setattr(build_release, "run", compile_installer)
+    assert build_release.build_installer("offline", amd_asr_archive=archive) == dist / filename
+    assert slim.read_bytes() == b"old"
+    archive.write_bytes(b"wrong archive")
+    with pytest.raises(ValueError, match="does not match release metadata"):
+        build_release.build_installer("offline", amd_asr_archive=archive)
 
 
 def _release(root: Path, *, models: bool = False) -> Path:
@@ -71,6 +128,48 @@ def test_manifest_contains_versioned_components_and_file_hashes(tmp_path):
     desktop_file = manifest["components"]["desktop"]["files"][0]
     assert len(desktop_file["sha256"]) == 64
     assert manifest["components"]["models"]["bytes"] == 5
+
+
+def test_release_uses_verified_int8_weights_and_keeps_other_models(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    _file(source / "faster-whisper-turbo" / "model.bin", b"old-fp16")
+    _file(source / "iic" / "SenseVoiceSmall" / "model.pt", b"fallback")
+    cache = tmp_path / "verified"
+    model = _file(cache / "model.bin", b"int8")
+    artifact = {"files": {"model.bin": [4, sha256_file(model)]}}
+    monkeypatch.setenv("LHS_WHISPER_TURBO_INT8_DIR", str(cache))
+
+    target = tmp_path / "release"
+    build_release.copy_release_models(source, target, artifact)
+    assert (target / "faster-whisper-turbo" / "model.bin").read_bytes() == b"int8"
+    assert (target / "iic" / "SenseVoiceSmall" / "model.pt").read_bytes() == b"fallback"
+    assert (source / "faster-whisper-turbo" / "model.bin").read_bytes() == b"old-fp16"
+
+    model.write_bytes(b"oops")
+    with pytest.raises(ValueError, match="does not match release metadata"):
+        build_release.copy_release_models(source, tmp_path / "rejected", artifact)
+
+
+def test_cublas_bundle_selects_only_declared_runtime_files(tmp_path, monkeypatch):
+    wheel = tmp_path / "nvidia.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("nvidia/cublas/bin/cublas64_12.dll", b"runtime")
+        archive.writestr("nvidia/cublas/bin/nvblas64_12.dll", b"unused")
+        archive.writestr("nvidia.dist-info/License.txt", b"notice")
+    monkeypatch.setenv("LHS_NVIDIA_CUBLAS_WHEEL", str(wheel))
+    artifact = {
+        "url": "https://example.invalid/nvidia.whl", "bytes": wheel.stat().st_size, "sha256": sha256_file(wheel),
+        "members": {
+            "nvidia/cublas/bin/cublas64_12.dll": "bin/cublas64_12.dll",
+            "nvidia.dist-info/License.txt": "License.txt",
+        },
+    }
+
+    target = tmp_path / "cuda"
+    build_release.copy_nvidia_cublas(target, artifact)
+    assert (target / "bin" / "cublas64_12.dll").read_bytes() == b"runtime"
+    assert (target / "License.txt").read_bytes() == b"notice"
+    assert not (target / "bin" / "nvblas64_12.dll").exists()
 
 
 def test_release_verifier_enforces_channel_and_dependency_boundary(tmp_path):
@@ -207,6 +306,94 @@ def test_component_package_records_removed_files_and_feed(monkeypatch, tmp_path)
     assert feed["components"]["desktop"]["packages"][-1]["from_version"] == "1.2.2"
 
 
+def test_signed_delta_rejects_tampering_and_only_replaces_changed_files(monkeypatch, tmp_path):
+    from io import BytesIO
+    from urllib.error import URLError
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    install = _release(tmp_path / "install", models=True)
+    release = _release(tmp_path / "release", models=True)
+    _file(release / "LocalHighlightStudio.exe", b"replacement executable")
+    target_meta = {**METADATA, "product_version": "1.2.4",
+                   "components": {**METADATA["components"], "desktop": "1.2.4"}}
+    write_release_manifest(release, target_meta, channel="offline")
+    base = install / "manifest.json"
+    baseline = json.loads(base.read_bytes())
+    monkeypatch.setattr(build_release, "DIST", tmp_path / "dist")
+    monkeypatch.setenv("LOCALHIGHLIGHTSTUDIO_USER_DIR", str(tmp_path / "user-data"))
+    key = Ed25519PrivateKey.generate()
+    public_key = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    output = tmp_path / "publish"
+    prepare_github_update.prepare(release, [base], "example/releases", output, key)
+    envelope = (output / "release-feed.json").read_bytes()
+    package, = output.glob("*.zip")
+    with zipfile.ZipFile(package) as archive:
+        assert archive.namelist() == ["update-manifest.json", "payload/LocalHighlightStudio.exe"]
+
+    class Response(BytesIO):
+        def geturl(self):
+            return "https://github.com/example/releases/releases/latest/download/release-feed.json"
+
+    monkeypatch.setattr(update_manager, "_update_trust", lambda: {"public_key": public_key})
+    monkeypatch.setattr(update_manager.urllib.request, "urlopen", lambda *args, **kwargs: Response(envelope))
+    feed = update_manager.fetch_update_feed("https://github.com/example/releases/feed")
+    [change] = update_manager.available_updates(baseline, feed)
+    assert change.sha256 == sha256_file(package)
+    destination = tmp_path / "user-data" / "updates" / "downloads" / package.name
+
+    def offline(*_args, **_kwargs):
+        raise URLError("offline")
+
+    monkeypatch.setattr(update_manager.urllib.request, "urlopen", offline)
+    with pytest.raises(URLError, match="offline"):
+        update_manager.download_update("https://github.com/example/releases/feed", change)
+    assert not destination.exists() and not destination.with_suffix(".zip.part").exists()
+    package_data = package.read_bytes()
+    bad_package = bytes([package_data[0] ^ 1]) + package_data[1:]
+    monkeypatch.setattr(update_manager.urllib.request, "urlopen", lambda *a, **k: Response(bad_package))
+    with pytest.raises(ValueError, match="SHA256"):
+        update_manager.download_update("https://github.com/example/releases/feed", change)
+    assert not destination.exists() and not destination.with_suffix(".zip.part").exists()
+    monkeypatch.setattr(update_manager.urllib.request, "urlopen", lambda *a, **k: Response(package_data))
+    assert update_manager.download_update("https://github.com/example/releases/feed", change) == destination
+    monkeypatch.setattr(update_manager.urllib.request, "urlopen", offline)
+    assert update_manager.download_update("https://github.com/example/releases/feed", change) == destination
+    unchanged = install / "_internal" / "desktop-runtime.dll"
+    _file(unchanged, b"corrupted baseline")
+    with pytest.raises(ValueError, match="baseline verification failed"):
+        apply_update(package, install, change.sha256)
+    _file(unchanged, b"test")
+    old_mtime = unchanged.stat().st_mtime_ns
+    prior_executable = (install / "LocalHighlightStudio.exe").read_bytes()
+    original_replace = updater_module.os.replace
+
+    def block_manifest_write(source, target):
+        if Path(target) == base:
+            raise PermissionError("simulated write failure")
+        return original_replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(updater_module.os, "replace", block_manifest_write)
+        with pytest.raises(PermissionError, match="simulated write failure"):
+            apply_update(package, install, change.sha256)
+    assert (install / "LocalHighlightStudio.exe").read_bytes() == prior_executable
+    assert json.loads(base.read_bytes()) == baseline
+    apply_update(package, install, change.sha256)
+    assert unchanged.stat().st_mtime_ns == old_mtime
+    assert (install / "models" / "yolo" / "yolov8n.pt").read_bytes() == b"model"
+    manifest = json.loads(base.read_bytes())
+    assert manifest["components"]["desktop"]["file_count"] == 2
+    assert manifest["product_version"] == "1.2.4"
+    assert update_manager.available_updates(manifest, feed) == []
+    tampered = json.loads(envelope)
+    tampered["payload"] = "e30="
+    monkeypatch.setattr(update_manager.urllib.request, "urlopen",
+                        lambda *_args, **_kwargs: Response(json.dumps(tampered).encode()))
+    with pytest.raises(ValueError, match="签名无效"):
+        update_manager.fetch_update_feed("https://github.com/example/releases/feed")
+
+
 def test_update_feed_selects_package_for_installed_component_version():
     local = {
         "protocol_version": 1,
@@ -301,12 +488,17 @@ def test_one_click_bundle_contains_launcher_and_validates_source_install(monkeyp
 def test_release_metadata_uses_current_product_version():
     metadata = json.loads((ROOT / "packaging" / "release.json").read_text(encoding="utf-8"))
     version_text = (ROOT / "desktop" / "version_info.txt").read_text(encoding="utf-8")
+    version_info = dict(
+        line.split("=", 1)
+        for line in version_text.splitlines()
+        if "=" in line
+    )
 
-    assert metadata["product_version"] == "1.1.0"
-    assert metadata["components"]["desktop"] == "1.1.0"
-    assert metadata["components"]["sidecar"] == "1.1.0"
+    assert metadata["product_version"] == version_info["version"]
+    assert metadata["components"]["desktop"] == metadata["product_version"]
+    assert metadata["components"]["sidecar"] == metadata["product_version"]
     assert metadata["minimum_upgrade_version"] == "1.0.0"
-    assert "version=1.1.0" in version_text
+    assert f"version={metadata['product_version']}" in version_text
 
 
 def test_dist_checksum_file_is_updated_atomically_and_drops_missing_entries(monkeypatch, tmp_path):

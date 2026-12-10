@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from app.media.ffmpeg_utils import _ffprobe_cmd
+from app.media.ffmpeg_utils import _duration_candidates, _ffprobe_cmd, _select_consistent_duration
 from app.media.process_utils import hidden_process_kwargs
 
 
@@ -51,7 +51,7 @@ def probe_media_info(path: str | Path) -> dict[str, Any]:
     video = next((s for s in streams if s.get("codec_type") == "video"), {})
     audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
     fmt = payload.get("format", {})
-    duration = float(fmt.get("duration") or video.get("duration") or audio.get("duration") or 0.0)
+    duration = _select_consistent_duration(*_duration_candidates(payload), Path(path))
     return {
         "has_video": bool(video),
         "has_audio": bool(audio),

@@ -4,14 +4,12 @@ v2.0: 支持多剧文件夹递归扫描，自动关联剧名、封面、简介�
 """
 from __future__ import annotations
 
-import asyncio
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from app.media.ffmpeg_utils import _ffprobe_cmd
-from app.media.process_utils import hidden_process_kwargs
+from app.media.ffmpeg_utils import probe_video
 from shared.protocol.schemas import MAX_VIDEO_DURATION_SEC, OUTPUT_FOLDER_NAME
 
 VIDEO_EXTENSIONS = {".m4v", ".mp4", ".webm", ".mkv", ".wmv", ".avi", ".flv", ".mov"}
@@ -57,37 +55,11 @@ async def probe_duration_sec(video_path: Path) -> float:
     使用 ffprobe 探测视频时长（秒）。
     若失败，则根据文件大小估算（仅用于回退）。
     """
-    import subprocess as _sp
     try:
-        ffprobe = _ffprobe_cmd()
-        try:
-            process = await asyncio.create_subprocess_exec(
-                ffprobe,
-                "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                str(video_path),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **hidden_process_kwargs(),
-            )
-            stdout, _ = await process.communicate()
-            rc = process.returncode
-        except NotImplementedError:
-            # Windows + ProactorEventLoop fallback
-            def _sync():
-                r = _sp.run(
-                    [ffprobe, "-v", "error", "-show_entries", "format=duration",
-                     "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)],
-                    capture_output=True, timeout=30,
-                    **hidden_process_kwargs(),
-                )
-                return r.returncode, r.stdout
-            rc, stdout = await asyncio.to_thread(_sync)
-
-        if rc == 0 and stdout:
-            return max(float(stdout.decode().strip()), 0.0)
-    except (FileNotFoundError, ValueError):
+        # Keep scan-time duration consistent with ingest, concat, and media
+        # validation: format.duration may be inflated by a broken track.
+        return max(float((await probe_video(video_path)).duration_sec), 0.0)
+    except (FileNotFoundError, RuntimeError, ValueError):
         pass
 
     # 回退：根据文件大小估算（约 6MB/分钟）

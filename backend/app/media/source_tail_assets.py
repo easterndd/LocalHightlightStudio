@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Tuple
 try:
     import config as config_module
     from .media_probe import probe_media_info
+    from .gpu_accel import encoder_attempts
     from .video_commands import _run_ffmpeg_command, _video_encode_args, ffmpeg_resource_args
     from .bitrate_policy import choose_bitrate_profile
 except ImportError:
@@ -21,6 +22,7 @@ except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import config as config_module
     from media_probe import probe_media_info
+    from gpu_accel import encoder_attempts
     from video_commands import _run_ffmpeg_command, _video_encode_args, ffmpeg_resource_args
     from bitrate_policy import choose_bitrate_profile
 
@@ -92,6 +94,8 @@ def extract_body_segment(
         "-loglevel",
         "error",
         *ffmpeg_resource_args(False),
+        "-fflags",
+        "+genpts",
         "-i",
         input_path,
         "-t",
@@ -104,15 +108,42 @@ def extract_body_segment(
         "1",
         "-avoid_negative_ts",
         "make_zero",
+        # Some source MP4s have a large PTS jump inside the video track.  A
+        # simple timestamp reset only shifts that jump; frame/sample based
+        # timestamps rebuild one continuous local timeline for concat.
+        "-vf",
+        "setpts=N/(FRAME_RATE*TB)",
     ]
-    encode = _video_encode_args(
-        "nvenc" if use_gpu else "cpu",
-        bitrate_profile.target_kbps,
-        quality="20",
-    )
-    cmd = base + encode + ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output_path]
-    success, _ = _run_ffmpeg_command(cmd, "正文片段提取")
-    return success and os.path.exists(output_path) and os.path.getsize(output_path) > 0
+    if source_info.get("has_audio"):
+        base.extend(["-af", "aresample=async=1:first_pts=0,asetpts=N/SR/TB"])
+    last_error = ""
+    for codec in encoder_attempts(use_gpu=use_gpu):
+        try:
+            os.remove(output_path)
+        except OSError:
+            pass
+        encode = _video_encode_args(
+            codec,
+            bitrate_profile.target_kbps,
+            quality="20",
+        )
+        cmd = base + encode + [
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-ar", "48000",
+            "-movflags", "+faststart",
+            output_path,
+        ]
+        success, error = _run_ffmpeg_command(cmd, "正文片段提取")
+        if success and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            return True
+        last_error = error or "输出文件未生成或为空"
+        print(
+            f"  [正文素材] {os.path.basename(input_path)} "
+            f"{codec} 提取失败: {last_error}",
+            flush=True,
+        )
+    return False
 
 
 def extract_tail_segment(
@@ -145,10 +176,12 @@ def extract_tail_segment(
         "-loglevel",
         "error",
         *ffmpeg_resource_args(False),
-        "-i",
-        input_path,
+        "-fflags",
+        "+genpts",
         "-ss",
         f"{start_time:.3f}",
+        "-i",
+        input_path,
         "-map",
         "0:v:0",
         "-map",
@@ -157,17 +190,40 @@ def extract_tail_segment(
         "1",
         "-avoid_negative_ts",
         "make_zero",
+        "-vf",
+        "setpts=N/(FRAME_RATE*TB)",
     ]
+    if source_info.get("has_audio"):
+        base.extend(["-af", "aresample=async=1:first_pts=0,asetpts=N/SR/TB"])
     if end_time is not None and end_time > start_time:
         base.extend(["-t", f"{end_time - start_time:.3f}"])
-    encode = _video_encode_args(
-        "nvenc" if use_gpu else "cpu",
-        bitrate_profile.target_kbps,
-        quality="20",
-    )
-    cmd = base + encode + ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output_path]
-    success, _ = _run_ffmpeg_command(cmd, "片尾片段提取")
-    return success and os.path.exists(output_path) and os.path.getsize(output_path) > 0
+    for codec in encoder_attempts(use_gpu=use_gpu):
+        try:
+            os.remove(output_path)
+        except OSError:
+            pass
+        encode = _video_encode_args(
+            codec,
+            bitrate_profile.target_kbps,
+            quality="20",
+        )
+        cmd = base + encode + [
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-ar", "48000",
+            "-movflags", "+faststart",
+            output_path,
+        ]
+        success, error = _run_ffmpeg_command(cmd, "片尾片段提取")
+        if success and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            return True
+        print(
+            f"  [片尾素材] {os.path.basename(input_path)} "
+            f"{codec} 提取失败: "
+            f"{error or '输出文件未生成或为空'}",
+            flush=True,
+        )
+    return False
 
 
 def _verify_extracted(file_path: str, expected_duration: float, tag: str) -> bool:
@@ -333,17 +389,24 @@ def generate_source_tail_assets(
         global_body_end = global_body_offset + body_duration
 
         # -- Extract body segment ---------------------------------------------
-        body_path = os.path.join(body_dir, f"{index:03d}_body{ext or '.mp4'}")
-
-        if body_end_local < duration - 0.01:
+        # A confirmed full-source body has no media to remove. Re-encoding it
+        # adds one complete pass per episode; smart_concat now detects mixed
+        # video time bases and rebuilds the final timeline when required.
+        # Keep extraction for every real body cut, where it is needed to keep
+        # the tail out of candidate highlights.
+        reuse_full_source = (
+            body_duration >= duration - 0.05
+            and tail_duration < MIN_TAIL_ASSET_DURATION
+        )
+        if reuse_full_source:
+            body_path = video_path
+        else:
+            body_path = os.path.join(body_dir, f"{index:03d}_body{ext or '.mp4'}")
             ok = extract_body_segment(video_path, body_path, body_end_local, use_gpu=use_gpu)
             if not ok:
                 raise RuntimeError(f"正文素材提取失败: {video_path}")
             if not _verify_extracted(body_path, body_duration, f"body[{index}]"):
                 raise RuntimeError(f"正文素材验证失败: {video_path}")
-        else:
-            # body == full source — copy path
-            body_path = video_path
 
         body_segments.append(body_path)
         global_body_offset += body_duration

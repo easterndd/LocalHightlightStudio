@@ -486,6 +486,13 @@ class ConfigPanel(QWidget):
 
     def _build_resolution_card(self) -> QFrame:
         card, layout = self._card("输出分辨率")
+        self.asr_language_combo = QComboBox()
+        self.asr_language_combo.setAccessibleName("对白语种")
+        for label, value in (("自动识别", "auto"), ("英语", "en"), ("葡萄牙语", "pt"),
+                             ("西班牙语", "es"), ("越南语", "vi"), ("泰语", "th"), ("中文", "zh")):
+            self.asr_language_combo.addItem(label, value)
+        layout.addWidget(QLabel("对白语种"))
+        layout.addWidget(self.asr_language_combo)
         self.resolution_group = QButtonGroup(self)
         self.resolution_source_radio = StyledRadioButton("原始短视频（推荐）")
         self.resolution_preset_radio = StyledRadioButton("预设尺寸")
@@ -819,12 +826,12 @@ class ConfigPanel(QWidget):
         self.output_width_spin.setEnabled(custom_enabled)
         self.output_height_spin.setEnabled(custom_enabled)
         if mode == "source":
-            text = "最终输出：跟随源视频"
+            text = "实际提交：跟随源视频（处理完成后显示源视频尺寸）"
         elif mode == "preset":
             preset = self._current_output_resolution_preset()
             width, height = OUTPUT_RESOLUTION_PRESETS.get(preset, OUTPUT_RESOLUTION_PRESETS["portrait_1080p"])
             ratio = "9:16" if width < height else "16:9"
-            text = f"最终输出：{width}x{height}（{ratio}）"
+            text = f"实际提交：{width}x{height}（{ratio}）"
         else:
             width = self.output_width_spin.value()
             height = self.output_height_spin.value()
@@ -832,7 +839,7 @@ class ConfigPanel(QWidget):
             is_landscape = width * 9 == height * 16
             valid = (is_portrait or is_landscape) and width % 2 == 0 and height % 2 == 0
             ratio = "9:16" if is_portrait else "16:9"
-            text = f"最终输出：{width}x{height}（{ratio}）" if valid else "自定义分辨率需为 9:16 或 16:9，且宽高为偶数"
+            text = f"实际提交：{width}x{height}（{ratio}）" if valid else "自定义分辨率需为 9:16 或 16:9，且宽高为偶数"
         self.output_resolution_hint.setText(text)
         self._on_value_changed()
 
@@ -880,6 +887,7 @@ class ConfigPanel(QWidget):
             "watermark_template_path": self.watermark_template_path or default_storage_path(),
             "highlight_mode": mode_map[self.mode_group.checkedId() if self.mode_group.checkedId() >= 0 else 0],
             "output_resolution_mode": self._current_output_resolution_mode(),
+            "asr_language": self.asr_language_combo.currentData() or "auto",
             "output_resolution_preset": self._current_output_resolution_preset(),
             "output_width": self.output_width_spin.value(),
             "output_height": self.output_height_spin.value(),
@@ -934,6 +942,7 @@ class ConfigPanel(QWidget):
             self.mode_buttons[mode_index].setChecked(True)
             self._on_highlight_mode_changed(mode_index)
             resolution_mode = config.get("output_resolution_mode", "source")
+            self.asr_language_combo.setCurrentIndex(max(0, self.asr_language_combo.findData(config.get("asr_language", "auto"))))
             self.resolution_source_radio.setChecked(resolution_mode == "source")
             self.resolution_preset_radio.setChecked(resolution_mode == "preset")
             self.resolution_custom_radio.setChecked(resolution_mode == "custom")

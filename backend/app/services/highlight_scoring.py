@@ -3,6 +3,9 @@
 v2.0: 增加钩子类型分类、3秒钩子强度评分、悬念结尾检测。
 """
 from __future__ import annotations
+import re
+import unicodedata
+from functools import lru_cache
 
 from app.core.logging import get_logger
 from app.media.scene_detect import SceneSegment
@@ -61,6 +64,62 @@ SUSPENSE_END_KEYWORDS = [
     "等等", "难道", "不会吧", "不可能", "这", "你居然", "原来", "到底",
     "接下来", "难道说", "别走", "不要", "住手", "等等我",
 ]
+_LANGUAGE_HOOKS = {
+    "en": {
+        "conflict": ("how dare you", "get out", "leave me alone"),
+        "suspense": ("the truth", "a secret", "what if", "wait a minute"),
+        "twist": ("it turns out", "it was you", "all along"),
+        "emotion": ("please don't go", "i love you", "forgive me"),
+        "action": ("watch out", "run away", "call the police"),
+    },
+    "pt": {
+        "conflict": ("como você ousa", "cale a boca", "saia daqui"),
+        "suspense": ("a verdade", "um segredo", "espere um pouco"),
+        "twist": ("foi você", "na verdade", "o tempo todo"),
+        "emotion": ("por favor", "não vá embora", "eu te amo"),
+        "action": ("cuidado", "chame a polícia", "corra"),
+    },
+    "es": {
+        "conflict": ("cómo te atreves", "cállate", "lárgate"),
+        "suspense": ("la verdad", "un secreto", "espera un momento"),
+        "twist": ("fuiste tú", "en realidad", "todo este tiempo"),
+        "emotion": ("por favor", "no te vayas", "te quiero"),
+        "action": ("ten cuidado", "llama a la policía", "corre"),
+    },
+    "vi": {
+        "conflict": ("sao anh dám", "im miệng", "cút đi"),
+        "suspense": ("sự thật", "bí mật", "chờ đã"),
+        "twist": ("hóa ra", "thì ra", "chính là anh"),
+        "emotion": ("xin đừng", "đừng đi", "tha thứ cho tôi"),
+        "action": ("cẩn thận", "gọi cảnh sát", "chạy đi"),
+    },
+    "th": {
+        "conflict": ("กล้าดียังไง", "หุบปาก", "ออกไป"),
+        "suspense": ("ความจริง", "ความลับ", "เดี๋ยวก่อน"),
+        "twist": ("ที่แท้", "เป็นเธอนี่เอง"),
+        "emotion": ("ขอร้อง", "อย่าไป", "ฉันรักเธอ"),
+        "action": ("ระวัง", "โทรเรียกตำรวจ", "หนีไป"),
+    },
+}
+
+
+@lru_cache(maxsize=8192)
+def _foreign_cues(text: str, language: str, kind: str | None = None) -> int:
+    groups = _LANGUAGE_HOOKS.get(language, {})
+    phrases = groups.get(kind, ()) if kind else (phrase for group in groups.values() for phrase in group)
+    text = unicodedata.normalize("NFC", text).casefold().replace("’", "'")
+    text = " ".join(text.split())
+    if language == "th":
+        return sum(phrase in text for phrase in phrases)
+    return sum(bool(re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text)) for phrase in phrases)
+
+
+def _foreign_window(segments, start, end, kind=None):
+    return sum(
+        _foreign_cues(segment.text, segment.language, kind)
+        for segment in segments
+        if segment.usable_for_highlight and segment.start < end and segment.end > start
+    )
 MIN_OUTPUT_CLIPS = 4
 MAX_OUTPUT_CLIPS = 8
 MIN_CLIP_GAP_SEC = 3.0
@@ -103,6 +162,7 @@ def _score_scene(
     )
 
     keywords = sum(1 for kw in KEYWORDS if kw.lower() in scene_text.lower())
+    keywords += _foreign_window(asr_segments, scene.start, scene.end)
     speech_keyword_score = min(keywords / 3.0, 1.0)
 
     scene_visions = [v for v in vision_events if scene.start <= v.timestamp <= scene.end]
@@ -547,6 +607,61 @@ def expand_candidate_pool(
     return _dedupe_candidates(pool)
 
 
+def supplement_story_candidates(
+    candidates: list[HighlightCandidate],
+    asr_segments: list[AsrSegment],
+    vision_events: list[VisionEvent],
+    audio_peaks: list[AudioPeak],
+    episode_time_map: list[tuple[float, float, int]],
+    duration_sec: float,
+) -> list[HighlightCandidate]:
+    """Keep independent dialogue and action anchors that scene merging can hide."""
+    dialogue_cues = {
+        "住手", "放开", "别碰", "给我上", "躲在", "身后", "小心", "快走", "求求",
+        "真相", "承认", "身份", "亲生", "其实", "怎么敢", "你敢", "怎么回事",
+        "抵债", "讨债", "骗了", "欺骗", "背叛", "夺走", "揭穿",
+    }
+    dialogue_cues.update(phrase for phrases in HOOK_KEYWORDS.values() for phrase in phrases if len(phrase) >= 2)
+    speech = [(seg.start, seg.end, sum(cue in seg.text.lower() for cue in dialogue_cues)
+               + _foreign_cues(seg.text, seg.language))
+              for seg in asr_segments if seg.usable_for_highlight]
+    motion = [(event.timestamp, event.motion_score) for event in vision_events
+              if not event.is_end_card and event.motion_score >= 0.28]
+    episode_ranges = episode_time_map or [(0.0, duration_sec, 0)]
+    result = list(candidates)
+    scene_id = -40000
+    for episode_start, episode_end, _ in episode_ranges:
+        shortlist = []
+        for start, end, hits in speech:
+            if episode_start <= start < episode_end and hits:
+                shortlist.append((start, max(start + 7.0, end + 3.0), 8.0 + min(6.0, hits * 2.0), "dialogue_anchor"))
+        for timestamp, strength in motion:
+            if episode_start <= timestamp < episode_end:
+                shortlist.append((timestamp - 2.0, timestamp + 7.0, strength * 9.0, "action_anchor"))
+
+        independent: list[HighlightCandidate] = []
+        for start, end, bonus, signal in shortlist:
+            scene_id -= 1
+            start = max(float(episode_start), start)
+            end = min(float(episode_end), end)
+            if end - start < MIN_CLIP_DURATION_SEC:
+                continue
+            anchor = _score_scene(SceneSegment(scene_id, start, end), asr_segments, vision_events, audio_peaks)
+            anchor.signals[signal] = round(bonus / 14.0, 3)
+            anchor.score = round(min(100.0, anchor.score + bonus), 2)
+            independent.append(anchor)
+
+        kept: list[HighlightCandidate] = []
+        for anchor in sorted(independent, key=lambda item: item.score, reverse=True):
+            if any(abs(anchor.start - previous.start) < 9.0 for previous in kept):
+                continue
+            kept.append(anchor)
+            if len(kept) >= max(2, min(8, round((episode_end - episode_start) / 25.0))):
+                break
+        result.extend(kept)
+    return _dedupe_candidates(result)
+
+
 # ============================================================
 # v2.0 钩子类型分类与强度评估
 # ============================================================
@@ -569,6 +684,7 @@ def classify_hook_type(
     type_scores: dict[str, float] = {}
     for hook_type, keywords in HOOK_KEYWORDS.items():
         keyword_count = sum(1 for kw in keywords if kw in scene_text)
+        keyword_count += _foreign_window(asr_segments, candidate.start, candidate.end, hook_type)
         # 同时考虑信号权重偏好
         signal_score = 0.0
         weights = HOOK_SIGNAL_WEIGHTS.get(hook_type, {})
@@ -605,6 +721,7 @@ def compute_3s_hook_strength(
         all_keywords.extend(keywords)
 
     keyword_hits = sum(1 for kw in all_keywords if kw in early_text)
+    keyword_hits += _foreign_window(asr_segments, candidate.start, first_3s_end)
     keyword_score = min(keyword_hits / 2.0, 1.0)
 
     # 2. 前3秒内的音频能量
@@ -633,4 +750,6 @@ def check_suspense_ending(
         if seg.usable_for_highlight and seg.end > last_2s_start and seg.start < candidate.end
     ).lower()
 
-    return any(kw in ending_text for kw in SUSPENSE_END_KEYWORDS)
+    return any(kw in ending_text for kw in SUSPENSE_END_KEYWORDS) or bool(
+        _foreign_window(asr_segments, last_2s_start, candidate.end, "suspense")
+    )

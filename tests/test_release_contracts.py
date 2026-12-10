@@ -100,6 +100,47 @@ def test_tail_mode_matrix_success_paths(tmp_path, _patch_tail_media):
     ]
 
 
+def test_tail_delivery_records_actual_concat_strategy(tmp_path, monkeypatch):
+    body = _touch(tmp_path / "body.mp4")
+    source_tail = _touch(tmp_path / "source_tail.mp4")
+
+    monkeypatch.setattr(tail_service, "probe_media_info", lambda _path: {
+        "width": 1080, "height": 1920, "fps": 25.0, "duration": 1.0,
+        "has_video": True, "has_audio": True, "video_bitrate_kbps": 1200,
+    })
+    monkeypatch.setattr(
+        tail_service, "_preprocess_ending_for_concat", lambda path, *_args: path
+    )
+
+    def fake_concat(clip, _ending, output_path, *_args, **_kwargs):
+        shutil.copy2(clip, output_path)
+        return True, output_path, "stream_copy", ""
+
+    monkeypatch.setattr(tail_service, "_concat_clip_with_ending", fake_concat)
+    result = tail_service.add_ending_with_plan(
+        {"clip": {"path": body, "status": "success"}},
+        {
+            "clip": {
+                "ending_mode": tail_service.KEEP_SOURCE_TAIL_ONLY,
+                "source_video_index": 0,
+                "source_tail_asset_path": source_tail,
+            }
+        },
+        [{"source_video_index": 0, "tail_asset_path": source_tail}],
+        output_dir=str(tmp_path / "out"),
+        use_gpu=True,
+    )[0]
+
+    assert result["status"] == "success"
+    assert result["concat_steps"] == [{
+        "label": "原集片尾",
+        "strategy": "stream_copy",
+        "reason": "",
+        "elapsed_sec": pytest.approx(result["concat_steps"][0]["elapsed_sec"]),
+        "use_gpu": True,
+    }]
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_code"),
     [
@@ -341,6 +382,7 @@ def test_cleanup_removes_ai_intermediate_artifacts_and_metadata(tmp_path):
     (drama_dir / "_source_tail").mkdir(parents=True)
     (drama_dir / "_tail_outputs").mkdir()
     (drama_dir / "watermark_cache").mkdir()
+    (drama_dir / "_delivery_cache").mkdir()
     for path in [
         drama_dir / "_concat_Drama.mp4",
         drama_dir / "_plan_clip_01.mp4",
@@ -364,12 +406,31 @@ def test_cleanup_removes_ai_intermediate_artifacts_and_metadata(tmp_path):
     assert not (drama_dir / "_source_tail").exists()
     assert not (drama_dir / "_tail_outputs").exists()
     assert not (drama_dir / "watermark_cache").exists()
+    assert not (drama_dir / "_delivery_cache").exists()
     assert not (drama_dir / "_concat_Drama.mp4").exists()
     assert not (drama_dir / "_plan_clip_01.mp4").exists()
     assert not (drama_dir / "_tail_trim_clip_01.mp4").exists()
     assert not (drama_dir / "_tmp_clip_01.mp4").exists()
     assert not (drama_dir / "_lst_clip_01.txt").exists()
     assert not (drama_dir / "manifest.json").exists()
+
+
+def test_cleanup_retains_delivery_cache_with_watermark_cache_opt_in(tmp_path):
+    drama_dir = tmp_path / "Drama"
+    delivery_cache = drama_dir / "_delivery_cache"
+    delivery_cache.mkdir(parents=True)
+    (delivery_cache / "ending.mp4").write_bytes(b"cache")
+
+    result = cleanup_job_artifacts(
+        tmp_path,
+        ArtifactCleanupPolicy(
+            cleanup_intermediate_files=True,
+            keep_watermark_cache=True,
+        ),
+    )
+
+    assert delivery_cache.is_dir()
+    assert str(delivery_cache) in result["retained"]
 
 
 def test_cleanup_removes_failed_atomic_and_encoder_part_files(tmp_path):

@@ -38,6 +38,11 @@ def main() -> None:
     # FastAPI, Torch, or any application module.
     multiprocessing.freeze_support()
 
+    if sys.argv[1:2] == ["--asr-worker"]:
+        from app.providers.asr_worker import main as run_asr_worker
+
+        raise SystemExit(run_asr_worker(sys.argv[2:]))
+
     # 延迟导入：让异常栈更清晰，并确保 stdout 在冻结环境下可用。
     import uvicorn
     from app.main import app

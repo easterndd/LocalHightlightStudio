@@ -8,14 +8,19 @@ import json
 import os
 import shutil
 import sys
+import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from subprocess import TimeoutExpired
+from tempfile import TemporaryDirectory
 from typing import Optional, Tuple
 
 from app.core.logging import get_logger
 from app.media.process_utils import hidden_process_kwargs
 
 logger = get_logger(__name__)
+concat_progress_callback = ContextVar("concat_progress_callback", default=None)
 
 
 def _subprocess_env() -> dict[str, str]:
@@ -50,6 +55,19 @@ def encode_args(
     return _encode_args(bitrate_kbps, max_bitrate_kbps, use_gpu=use_gpu)
 
 
+async def _run_video_encoders(input_args: list[str], output_args: list[str], output: Path):
+    from app.media.gpu_accel import encoder_attempts
+    from app.media.video_commands import _video_encode_args
+
+    for codec in encoder_attempts():
+        output.unlink(missing_ok=True)
+        code, stdout, stderr = await run_cmd([*input_args, *_video_encode_args(codec), *output_args, str(output)])
+        if code == 0 and output.is_file() and output.stat().st_size > 0:
+            return code, stdout, stderr
+    output.unlink(missing_ok=True)
+    return code or 1, stdout, stderr
+
+
 @dataclass
 class VideoMetadata:
     """视频元数据。"""
@@ -61,6 +79,7 @@ class VideoMetadata:
     audio_codec: str = ""
     sample_rate: int = 0
     channels: int = 0
+    sample_aspect_ratio: str = "1:1"
 
 
 # 全局缓存（惰性解析）
@@ -216,7 +235,7 @@ def _ffprobe_cmd() -> str:
     return cmd
 
 
-async def run_cmd(args: list[str]) -> Tuple[int, str, str]:
+async def run_cmd(args: list[str], *, timeout: float | None = None) -> Tuple[int, str, str]:
     """
     异步执行外部命令，返回 (返回码, stdout, stderr)。
     Windows 上 uvicorn 的 ProactorEventLoop 不支持 asyncio.create_subprocess_exec，
@@ -231,7 +250,18 @@ async def run_cmd(args: list[str]) -> Tuple[int, str, str]:
             env=_subprocess_env(),
             **hidden_process_kwargs(),
         )
-        stdout, stderr = await process.communicate()
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.communicate()
+            if isinstance(exc, asyncio.TimeoutError):
+                raise TimeoutExpired(args, timeout) from exc
+            raise
         return (
             process.returncode or 0,
             _decode_process_output(stdout),
@@ -240,7 +270,7 @@ async def run_cmd(args: list[str]) -> Tuple[int, str, str]:
     except NotImplementedError:
         # Windows + ProactorEventLoop fallback
         def _sync_run():
-            result = _sp.run(args, capture_output=True, timeout=600, env=_subprocess_env(), **hidden_process_kwargs())
+            result = _sp.run(args, capture_output=True, timeout=600 if timeout is None else timeout, env=_subprocess_env(), **hidden_process_kwargs())
             return (
                 result.returncode or 0,
                 _decode_process_output(result.stdout),
@@ -265,6 +295,13 @@ async def probe_video(video_path: Path) -> VideoMetadata:
         raise RuntimeError(f"ffprobe failed for {video_path}")
 
     payload = json.loads(stdout or "{}")
+    format_duration, video_duration, audio_duration = _duration_candidates(payload)
+    duration = _select_consistent_duration(
+        format_duration,
+        video_duration,
+        audio_duration,
+        video_path,
+    )
     video_stream = next(
         (s for s in payload.get("streams", []) if s.get("codec_type") == "video"),
         {},
@@ -275,7 +312,6 @@ async def probe_video(video_path: Path) -> VideoMetadata:
     )
     fmt = payload.get("format", {})
 
-    duration = float(fmt.get("duration") or video_stream.get("duration") or 0)
     fps_parts = str(video_stream.get("avg_frame_rate", "0/1")).split("/")
     if len(fps_parts) == 2:
         fps = float(fps_parts[0]) / max(float(fps_parts[1]), 1.0)
@@ -291,7 +327,83 @@ async def probe_video(video_path: Path) -> VideoMetadata:
         audio_codec=str(audio_stream.get("codec_name") or ""),
         sample_rate=int(audio_stream.get("sample_rate") or 0),
         channels=int(audio_stream.get("channels") or 0),
+        sample_aspect_ratio=str(video_stream.get("sample_aspect_ratio") or "1:1"),
     )
+
+
+def _duration_value(value: object) -> float:
+    try:
+        parsed = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return parsed if parsed > 0.0 else 0.0
+
+
+def _duration_candidates(payload: dict) -> tuple[float, float, float]:
+    video_stream = next(
+        (s for s in payload.get("streams", []) if s.get("codec_type") == "video"),
+        {},
+    )
+    audio_stream = next(
+        (s for s in payload.get("streams", []) if s.get("codec_type") == "audio"),
+        {},
+    )
+    fmt = payload.get("format", {})
+    return (
+        _duration_value(fmt.get("duration")),
+        _duration_value(video_stream.get("duration")),
+        _duration_value(audio_stream.get("duration")),
+    )
+
+
+def _select_consistent_duration(
+    format_duration: float,
+    video_duration: float,
+    audio_duration: float,
+    video_path: Path | None = None,
+) -> float:
+    """Prefer the video timeline and reject clearly outlier track metadata."""
+    stream_duration = video_duration or audio_duration
+    if stream_duration <= 0.0:
+        return format_duration
+    if format_duration <= 0.0:
+        return stream_duration
+
+    absolute_drift = abs(format_duration - stream_duration)
+    relative_drift = absolute_drift / max(stream_duration, 1.0)
+    if relative_drift > 0.25 and absolute_drift > 60.0:
+        logger.warning(
+            "video_duration_metadata_outlier",
+            video=str(video_path) if video_path else "",
+            format_duration=round(format_duration, 3),
+            stream_duration=round(stream_duration, 3),
+        )
+        return stream_duration
+    if video_duration > 0.0 and audio_duration > 0.0:
+        track_drift = abs(video_duration - audio_duration)
+        if track_drift > 60.0 and track_drift / max(video_duration, 1.0) > 0.25:
+            logger.warning(
+                "video_audio_duration_metadata_mismatch",
+                video=str(video_path) if video_path else "",
+                video_duration=round(video_duration, 3),
+                audio_duration=round(audio_duration, 3),
+            )
+            return video_duration
+    return max(format_duration, video_duration)
+
+
+async def _probe_duration_candidates(video_path: Path) -> tuple[float, float, float]:
+    code, stdout, _ = await run_cmd([
+        _ffprobe_cmd(),
+        "-v", "error",
+        "-print_format", "json",
+        "-show_format",
+        "-show_streams",
+        str(video_path),
+    ])
+    if code != 0:
+        raise RuntimeError(f"ffprobe failed for {video_path}")
+    return _duration_candidates(json.loads(stdout or "{}"))
 
 
 async def extract_audio_wav(video_path: Path, output_wav: Path) -> None:
@@ -628,7 +740,9 @@ async def render_clip(
     image_stickers: list[dict] | None = None,
     convert_to_portrait: bool = False,
     blur_strength: int = 10,
-) -> None:
+    watermark_canvas_path: str | None = None,
+    final_video_bitrate_kbps: int = 4000,
+) -> dict:
     """
     渲染视频片段（从 start 到 end）。
 
@@ -663,22 +777,51 @@ async def render_clip(
     if src_w > 0 and src_h > 0:
         is_portrait_src = src_h > src_w
         if convert_to_portrait:
-            # 横屏转竖屏：确保至少 720×1280
-            if src_w < 720 or src_h < 1280:
-                target_w, target_h = 720, 1280
-                vf_parts.append(f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
-                logger.info("min_resolution_upscale", src=f"{src_w}x{src_h}", target=f"{target_w}x{target_h}", mode="portrait")
+            # The portrait-conversion graph below owns the entire 720x1280
+            # canvas.  Prepending a generic contain+pad graph here turns a
+            # landscape body into a small picture on black, then feeds that
+            # already-damaged frame into the conversion graph.
+            logger.info(
+                "body_canvas_filter_selected",
+                source=f"{src_w}x{src_h}",
+                target="720x1280",
+                policy="portrait_conversion",
+            )
         elif is_portrait_src:
             # 竖屏：宽<720 则放大到 720×1280
             if src_w < 720:
                 target_w, target_h = 720, 1280
-                vf_parts.append(f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
+                from app.media.output_canvas import OutputCanvas, build_output_canvas_filter
+
+                vf_parts.append(
+                    build_output_canvas_filter(
+                        src_w, src_h, OutputCanvas(target_w, target_h)
+                    )
+                )
+                logger.info(
+                    "body_canvas_filter_selected",
+                    source=f"{src_w}x{src_h}",
+                    target=f"{target_w}x{target_h}",
+                    policy="direct_fill",
+                )
                 logger.info("min_resolution_upscale", src=f"{src_w}x{src_h}", target=f"{target_w}x{target_h}", mode="portrait")
         else:
             # 横屏：宽<1280 则放大到 1280×720
             if src_w < 1280:
                 target_w, target_h = 1280, 720
-                vf_parts.append(f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
+                from app.media.output_canvas import OutputCanvas, build_output_canvas_filter
+
+                vf_parts.append(
+                    build_output_canvas_filter(
+                        src_w, src_h, OutputCanvas(target_w, target_h)
+                    )
+                )
+                logger.info(
+                    "body_canvas_filter_selected",
+                    source=f"{src_w}x{src_h}",
+                    target=f"{target_w}x{target_h}",
+                    policy="direct_fill",
+                )
                 logger.info("min_resolution_upscale", src=f"{src_w}x{src_h}", target=f"{target_w}x{target_h}", mode="landscape")
 
     # 0b. 横屏转竖屏（虚化背景）：split → bg放大模糊 + fg等比缩小 → overlay 居中
@@ -745,22 +888,28 @@ async def render_clip(
             logger.warning("sticker_overlay_skipped", error=str(exc))
 
     from app.media.gpu_accel import (
-        cpu_fallback_allowed,
         decode_input_args,
-        nvenc_requested,
+        encoder_attempts,
+        encoder_name,
+        render_encode_attempts,
         video_accel_mode,
     )
+    from app.media.video_commands import _video_encode_args
 
-    use_gpu_encode = nvenc_requested()
+    codecs = encoder_attempts()
     gpu_decode_args = decode_input_args(
         src_meta.codec if src_meta else "",
-        use_gpu=use_gpu_encode,
+        use_gpu="nvenc" in codecs,
         keep_frames_on_gpu=False,
     )
 
-    def _build_render_cmd(input_accel_args: list[str], use_gpu_encode: bool) -> list[str]:
+    use_watermark_canvas = bool(
+        watermark_canvas_path and os.path.isfile(watermark_canvas_path)
+    )
+
+    def _build_render_cmd(input_accel_args: list[str], codec: str) -> list[str]:
         cmd = [
-            _ffmpeg_cmd(), "-y",
+            _ffmpeg_cmd(), "-y", "-hide_banner", "-loglevel", "error",
             *input_accel_args,
             "-ss", f"{start_sec:.3f}",
             "-i", str(video_path),
@@ -768,12 +917,28 @@ async def render_clip(
         ]
         for extra_input in extra_inputs:
             cmd += ["-i", extra_input]
-        if filter_complex:
+        canvas_index = 1 + len(extra_inputs)
+        if use_watermark_canvas:
+            cmd += ["-i", str(watermark_canvas_path)]
+        if filter_complex and use_watermark_canvas:
+            watermark_filter = (
+                f"{filter_complex};[{canvas_index}:v]format=rgba[wm];"
+                "[vt][wm]overlay=0:0:eof_action=repeat:shortest=0[vout]"
+            )
+            cmd += ["-filter_complex", watermark_filter, "-map", "[vout]", "-map", "0:a?"]
+        elif filter_complex:
             cmd += ["-filter_complex", filter_complex, "-map", "[vt]", "-map", "0:a?"]
+        elif use_watermark_canvas:
+            body_filter = ",".join(vf_parts) if vf_parts else "null"
+            watermark_filter = (
+                f"[0:v]{body_filter}[body];[{canvas_index}:v]format=rgba[wm];"
+                "[body][wm]overlay=0:0:eof_action=repeat:shortest=0[vout]"
+            )
+            cmd += ["-filter_complex", watermark_filter, "-map", "[vout]", "-map", "0:a?"]
         elif vf_parts:
             cmd += ["-vf", ",".join(vf_parts)]
         cmd += [
-            *encode_args(use_gpu=use_gpu_encode),
+            *_video_encode_args(codec, final_video_bitrate_kbps),
             "-c:a", "aac",
             "-af", "aresample=async=1:first_pts=0",
             "-t", f"{duration:.3f}",
@@ -784,23 +949,17 @@ async def render_clip(
         ]
         return cmd
 
-    attempts: list[tuple[str, list[str], bool]] = []
-    if use_gpu_encode:
-        if gpu_decode_args:
-            attempts.append(("nvdec+nvenc", gpu_decode_args, True))
-        # NVENC remains useful even where NVDEC is unsupported or a CPU filter
-        # requires system-memory frames.
-        attempts.append(("software_decode+nvenc", [], True))
-        if not gpu_decode_args and video_accel_mode() == "require_gpu":
-            attempts.append(("software_decode+nvenc_retry", [], True))
-    if cpu_fallback_allowed():
-        attempts.append(("cpu", [], False))
+    attempts = list(render_encode_attempts(codecs, gpu_decode_args))
 
     code = -1
     stderr = ""
+    render_result: dict | None = None
     seen_commands: set[tuple[str, ...]] = set()
-    for attempt_index, (mode, input_accel_args, use_gpu_encode) in enumerate(attempts):
-        cmd = _build_render_cmd(input_accel_args, use_gpu_encode)
+    for attempt_index, (input_accel_args, codec, retry) in enumerate(attempts):
+        mode = "nvdec+nvenc" if input_accel_args else ("cpu" if codec == "cpu" else f"software_decode+{codec}")
+        if retry:
+            mode += "_retry"
+        cmd = _build_render_cmd(input_accel_args, codec)
         signature = tuple(cmd)
         # A retry is intentionally allowed to repeat an identical GPU command;
         # it covers transient NVENC session/driver failures. Other duplicate
@@ -815,11 +974,16 @@ async def render_clip(
                 "clip_render_accel_selected",
                 mode=mode,
                 attempt=attempt_index + 1,
-                encoder="h264_nvenc" if use_gpu_encode else "libx264",
+                encoder=encoder_name(codec),
                 accel_policy=video_accel_mode(),
                 ffmpeg=_ffmpeg_cmd(),
                 out=output_path.name,
             )
+            render_result = {
+                "encoder": encoder_name(codec),
+                "decode_mode": "nvdec" if mode.startswith("nvdec+") else "software",
+                "watermark_in_body": use_watermark_canvas,
+            }
             break
         logger.warning(
             "clip_render_accel_fallback",
@@ -827,7 +991,8 @@ async def render_clip(
             attempt=attempt_index + 1,
             accel_policy=video_accel_mode(),
             next_action=("retry" if attempt_index + 1 < len(attempts) else "fail"),
-            error=(stderr or "ffmpeg render failed")[-600:],
+            returncode=code,
+            error=stderr.strip() or "FFmpeg produced no video",
         )
 
     # 渲染完成后清理临时 textfile
@@ -837,7 +1002,11 @@ async def render_clip(
         except Exception:
             pass
     if code != 0 or not output_path.exists() or output_path.stat().st_size == 0:
-        raise RuntimeError(f"ffmpeg render failed after GPU retry and CPU fallback: {stderr[:300]}")
+        detail = stderr.strip() or "FFmpeg produced no video"
+        raise RuntimeError(f"ffmpeg render failed (exit {code}): {detail}")
+    if render_result is None:
+        raise RuntimeError("ffmpeg render finished without a selected encoder")
+    return render_result
 
 
 async def _scale_to_resolution(
@@ -846,23 +1015,47 @@ async def _scale_to_resolution(
     width: int,
     height: int,
 ) -> None:
-    """把视频缩放/填充对齐到指定分辨率（保持比例，黑边填充），重编码。"""
+    """Scale to the final canvas, retrying with CPU encoding when needed."""
+    from app.media.gpu_accel import encoder_attempts
+    from app.media.output_canvas import OutputCanvas, build_output_canvas_filter
+    from app.media.video_commands import _video_encode_args
+
     dst.parent.mkdir(parents=True, exist_ok=True)
-    vf = (
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
-    )
-    cmd = [
-        _ffmpeg_cmd(), "-y", "-i", str(src),
-        "-vf", vf,
-        *encode_args(),
-        "-c:a", "aac",
-        "-r", "30",
-        str(dst),
-    ]
-    code, _, stderr = await run_cmd(cmd)
-    if code != 0 or not dst.exists():
-        raise RuntimeError(f"scale intro/outro failed: {stderr[:300]}")
+    source = await probe_video(src)
+    vf = build_output_canvas_filter(source.width, source.height, OutputCanvas(width, height))
+    attempts = encoder_attempts()
+    last_failure = ""
+    with TemporaryDirectory(prefix=".scale-", dir=dst.parent) as temp_dir:
+        staged = Path(temp_dir) / f"video{dst.suffix}"
+        for index, encoder in enumerate(attempts):
+            staged.unlink(missing_ok=True)
+            cmd = [
+                _ffmpeg_cmd(), "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(src), "-vf", vf,
+                *_video_encode_args(encoder),
+                "-c:a", "aac", "-r", "30", str(staged),
+            ]
+            try:
+                code, _, stderr = await run_cmd(cmd)
+                detail = stderr.strip() or "FFmpeg produced no video"
+            except TimeoutExpired as exc:
+                code = None
+                stderr = _decode_process_output(exc.stderr).strip()
+                detail = f"FFmpeg timed out after {exc.timeout}s"
+                if stderr:
+                    detail = f"{detail}\n{stderr}"
+            if code == 0 and staged.is_file() and staged.stat().st_size > 0:
+                staged.replace(dst)
+                logger.info("output_resolution_encoded", encoder=encoder, resolution=f"{width}x{height}", out=dst.name)
+                return
+
+            last_failure = f"{encoder}, FFmpeg exit {code}: {detail}" if code is not None else f"{encoder}: {detail}"
+            logger.warning(
+                "output_resolution_encode_failed", encoder=encoder, returncode=code,
+                next_encoder=attempts[index + 1] if index + 1 < len(attempts) else None,
+                source=str(src), out=str(dst), error=detail,
+            )
+    raise RuntimeError(f"分辨率转换失败 ({width}x{height}): {last_failure}")
 
 
 async def concat_intro_outro(
@@ -959,17 +1152,11 @@ async def render_clip_with_fade(
             args.extend(["-vf", vf_arg])
         if af_arg:
             args.extend(["-af", af_arg])
-        args.extend([
-            *encode_args(),
-            "-c:a", "aac",
-            "-movflags", "+faststart",
-        ])
+        code, _, stderr = await _run_video_encoders(
+            args, ["-c:a", "aac", "-movflags", "+faststart"], output_path,
+        )
     else:
-        args.extend(["-c", "copy"])
-
-    args.append(str(output_path))
-
-    code, _, stderr = await run_cmd(args)
+        code, _, stderr = await run_cmd([*args, "-c", "copy", str(output_path)])
     if code != 0 or not output_path.exists():
         await render_clip(video_path, output_path, start_sec, end_sec)
 
@@ -999,9 +1186,277 @@ async def concat_clips(
         await _concat_demuxer(clip_paths, output_path)
 
 
+async def _concat_requires_timestamp_rebuild(clip_paths: list[Path]) -> bool:
+    """Return whether stream-copy concat would combine mixed video time bases."""
+    time_bases: set[str] = set()
+    for clip_path in clip_paths:
+        code, stdout, _ = await run_cmd([
+            _ffprobe_cmd(),
+            "-v", "error",
+            "-print_format", "json",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=time_base",
+            str(clip_path),
+        ])
+        if code != 0:
+            # Keep the existing stream-copy attempt and its post-concat repair
+            # as the fallback if this small preflight probe is unavailable.
+            return False
+        try:
+            stream = (json.loads(stdout or "{}").get("streams") or [{}])[0]
+            time_base = str(stream.get("time_base") or "").strip()
+        except (AttributeError, IndexError, TypeError, ValueError, json.JSONDecodeError):
+            return False
+        if time_base:
+            time_bases.add(time_base)
+            if len(time_bases) > 1:
+                logger.warning(
+                    "concat_mixed_video_time_base_reencode",
+                    time_bases=sorted(time_bases),
+                    clips=len(clip_paths),
+                )
+                return True
+    return False
+
+
+async def _concat_requires_audio_rebuild(clip_paths: list[Path]) -> bool:
+    """Return whether stream-copy concat would combine unsafe audio timelines."""
+    time_bases: set[str] = set()
+    sample_rates: set[str] = set()
+    audio_presence: set[bool] = set()
+
+    for clip_path in clip_paths:
+        code, stdout, _ = await run_cmd([
+            _ffprobe_cmd(),
+            "-v", "error",
+            "-print_format", "json",
+            "-select_streams", "a:0",
+            "-show_entries", "stream=time_base,sample_rate",
+            str(clip_path),
+        ])
+        if code != 0:
+            # Keep the existing concat attempt if this optional preflight is
+            # unavailable; the full filter fallback still handles a hard error.
+            return False
+        try:
+            streams = json.loads(stdout or "{}").get("streams") or []
+        except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
+            return False
+
+        has_audio = bool(streams)
+        audio_presence.add(has_audio)
+        if not has_audio:
+            continue
+        stream = streams[0]
+        time_base = str(stream.get("time_base") or "").strip()
+        sample_rate = str(stream.get("sample_rate") or "").strip()
+        if time_base:
+            time_bases.add(time_base)
+        if sample_rate:
+            sample_rates.add(sample_rate)
+
+    if len(audio_presence) > 1:
+        logger.warning(
+            "concat_mixed_audio_presence_rebuild",
+            clips=len(clip_paths),
+        )
+        return True
+    if len(time_bases) > 1 or len(sample_rates) > 1:
+        logger.warning(
+            "concat_mixed_audio_timeline_rebuild",
+            time_bases=sorted(time_bases),
+            sample_rates=sorted(sample_rates),
+            clips=len(clip_paths),
+        )
+        return True
+    return False
+
+
+async def _probe_concat_inputs(clip_paths: list[Path]) -> list[dict]:
+    """Probe the streams needed by the filter-based concat fallback."""
+    inputs: list[dict] = []
+    for clip_path in clip_paths:
+        code, stdout, _ = await run_cmd([
+            _ffprobe_cmd(),
+            "-v", "error",
+            "-print_format", "json",
+            "-show_format",
+            "-show_streams",
+            str(clip_path),
+        ])
+        if code != 0:
+            raise RuntimeError(f"ffprobe failed for concat input {clip_path}")
+        payload = json.loads(stdout or "{}")
+        streams = payload.get("streams") or []
+        video_stream = next(
+            (stream for stream in streams if stream.get("codec_type") == "video"),
+            {},
+        )
+        audio_stream = next(
+            (stream for stream in streams if stream.get("codec_type") == "audio"),
+            {},
+        )
+        format_duration, video_duration, audio_duration = _duration_candidates(payload)
+        duration = _select_consistent_duration(
+            format_duration,
+            video_duration,
+            audio_duration,
+            clip_path,
+        )
+        if duration <= 0.0:
+            duration = max(format_duration, video_duration, audio_duration)
+        inputs.append({
+            "has_video": bool(video_stream),
+            "has_audio": bool(audio_stream),
+            "duration": max(duration, 0.0),
+        })
+    return inputs
+
+
+async def _concat_filter_reencode(
+    clip_paths: list[Path],
+    output_path: Path,
+) -> None:
+    """Concat inputs after rebuilding independent audio/video timelines.
+
+    The concat demuxer keeps packet timestamps from each source. That is
+    unsafe when AAC inputs switch sample rates/time bases, so each input is
+    decoded and reset before the concat filter sees it.
+    """
+    input_info = await _probe_concat_inputs(clip_paths)
+    if not input_info or not all(item["has_video"] for item in input_info):
+        raise RuntimeError("concat inputs must all contain a video stream")
+
+    has_any_audio = any(item["has_audio"] for item in input_info)
+    args: list[str] = [_ffmpeg_cmd(), "-y", "-hide_banner", "-loglevel", "warning"]
+    for clip_path in clip_paths:
+        args.extend(["-i", str(clip_path)])
+
+    filter_parts: list[str] = []
+    video_labels: list[str] = []
+    audio_labels: list[str] = []
+    for index, info in enumerate(input_info):
+        video_label = f"v{index}"
+        filter_parts.append(
+            f"[{index}:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[{video_label}]"
+        )
+        video_labels.append(f"[{video_label}]")
+
+        if not has_any_audio:
+            continue
+        audio_label = f"a{index}"
+        if info["has_audio"]:
+            filter_parts.append(
+                f"[{index}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS[{audio_label}]"
+            )
+        else:
+            filter_parts.append(
+                f"anullsrc=r=48000:cl=stereo:d={info['duration']:.3f}[{audio_label}]"
+            )
+        audio_labels.append(f"[{audio_label}]")
+
+    if has_any_audio:
+        concat_inputs = "".join(
+            video_label + audio_label
+            for video_label, audio_label in zip(video_labels, audio_labels)
+        )
+        filter_parts.append(
+            f"{concat_inputs}concat=n={len(clip_paths)}:v=1:a=1[vout][aout]"
+        )
+    else:
+        filter_parts.append(
+            f"{''.join(video_labels)}concat=n={len(clip_paths)}:v=1:a=0[vout]"
+        )
+
+    args.extend([
+        "-filter_complex", ";".join(filter_parts),
+        "-map", "[vout]",
+    ])
+    if has_any_audio:
+        args.extend(["-map", "[aout]"])
+
+    from app.media.gpu_accel import encoder_attempts, encoder_name
+    from app.media.video_commands import _video_encode_args
+
+    duration = sum(item["duration"] for item in input_info)
+    timeout = max(180, min(3600, int(duration * 2)))
+    codecs = encoder_attempts()
+    last_error = ""
+    for attempt, codec in enumerate(codecs, 1):
+        output_path.unlink(missing_ok=True)
+        cmd = list(args)
+        cmd.extend(_video_encode_args(codec))
+        # The concat filter can emit VFR with a 1 MHz time base. Preserve
+        # its timestamps instead of letting MP4/FFmpeg duplicate to CFR.
+        cmd.extend(["-fps_mode:v", "vfr", "-enc_time_base:v", "1:90000"])
+        if has_any_audio:
+            cmd.extend(["-c:a", "aac", "-ar", "48000", "-ac", "2"])
+        else:
+            cmd.append("-an")
+        cmd.extend([
+            "-shortest",
+            "-avoid_negative_ts", "make_zero",
+            "-movflags", "+faststart",
+            str(output_path),
+        ])
+        started = time.monotonic()
+        fields = dict(output=str(output_path), encoder=encoder_name(codec), inputs=len(clip_paths),
+                      attempt=attempt, expected_duration_sec=round(duration, 3), fps_mode="vfr")
+        logger.info("concat_filter_reencode_start", **fields, timeout_sec=timeout)
+        try:
+            callback = concat_progress_callback.get()
+            if callback is None:
+                code, _, stderr = await run_cmd(cmd, timeout=timeout)
+            else:
+                with TemporaryDirectory(prefix="lhs-concat-progress-") as progress_dir:
+                    progress_path = Path(progress_dir) / "ffmpeg.txt"
+                    worker = asyncio.create_task(run_cmd(
+                        [cmd[0], "-progress", str(progress_path), *cmd[1:]], timeout=timeout,
+                    ))
+                    last = 0.0
+                    try:
+                        while not worker.done():
+                            await asyncio.wait({worker}, timeout=3)
+                            if progress_path.is_file():
+                                with progress_path.open("rb") as stream:
+                                    stream.seek(max(0, progress_path.stat().st_size - 4096))
+                                    lines = stream.read().splitlines()
+                                values = [int(line[12:]) for line in lines
+                                          if line.startswith(b"out_time_us=") and line[12:].isdigit()]
+                                if values:
+                                    last = max(last, max(values) / 1_000_000)
+                            percent = 72 + min(27, 27 * last / max(1, duration))
+                            await callback(percent, f"合并 {fields['encoder']} · {last:.0f}/{duration:.0f} 秒 · 已耗时 {time.monotonic()-started:.0f}s")
+                        code, _, stderr = await worker
+                    finally:
+                        if not worker.done():
+                            worker.cancel()
+                            await asyncio.gather(worker, return_exceptions=True)
+        except TimeoutExpired as exc:
+            output_path.unlink(missing_ok=True)
+            code = None
+            stderr = f"FFmpeg concat timed out after {timeout}s\n{_decode_process_output(exc.stderr)[-3500:]}"
+        elapsed = round(time.monotonic() - started, 2)
+        if code == 0 and output_path.exists() and output_path.stat().st_size > 0:
+            logger.info("concat_filter_reencode_done", **fields, elapsed_sec=elapsed)
+            return
+        last_error = (stderr or "ffmpeg concat filter produced no usable output")[-4000:]
+        logger.warning(
+            "concat_filter_reencode_failed", **fields, elapsed_sec=elapsed,
+            returncode=code, next_encoder=encoder_name(codecs[attempt]) if attempt < len(codecs) else None,
+            error=last_error,
+        )
+
+    output_path.unlink(missing_ok=True)
+    raise RuntimeError(f"ffmpeg concat filter failed: {last_error}")
+
+
 async def _concat_demuxer(
     clip_paths: list[Path],
     output_path: Path,
+    *,
+    force_reencode: bool = False,
 ) -> None:
     """使用 FFmpeg concat demuxer 拼接（要求片段编码一致）。"""
     list_path = output_path.parent / "_concat_list.txt"
@@ -1012,36 +1467,89 @@ async def _concat_demuxer(
             lines.append(f"file '{safe_path}'")
         list_path.write_text("\n".join(lines), encoding="utf-8")
 
-        # 先尝试流拷贝（快速）
-        code, _, stderr = await run_cmd([
-            _ffmpeg_cmd(),
-            "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", str(list_path),
-            "-c", "copy",
-            "-movflags", "+faststart",
-            str(output_path),
-        ])
-        if code != 0 or not output_path.exists():
-            # 回退到重新编码；aresample 修正各段首帧 PTS 差异导致的音画漂移
+        rebuild_timestamps = force_reencode or await _concat_requires_timestamp_rebuild(clip_paths)
+        if not rebuild_timestamps:
+            rebuild_timestamps = await _concat_requires_audio_rebuild(clip_paths)
+        if rebuild_timestamps:
+            await _concat_filter_reencode(clip_paths, output_path)
+            return
+
+        code = 1
+        stderr = ""
+        if not rebuild_timestamps:
+            # 先尝试流拷贝（快速）
             code, _, stderr = await run_cmd([
                 _ffmpeg_cmd(),
                 "-y",
                 "-f", "concat",
                 "-safe", "0",
                 "-i", str(list_path),
-                *encode_args(),
-                "-c:a", "aac",
-                "-af", "aresample=async=1:first_pts=0",
+                "-c", "copy",
                 "-movflags", "+faststart",
                 str(output_path),
             ])
-            if code != 0 or not output_path.exists():
-                raise RuntimeError(f"ffmpeg concat failed: {stderr[:300]}")
+        if code != 0 or not output_path.exists():
+            # A demuxer copy can fail even when the inputs look compatible.
+            # Rebuild each input timeline independently instead of filtering
+            # the already-corrupted demuxer output.
+            await _concat_filter_reencode(clip_paths, output_path)
     finally:
         if list_path.exists():
             list_path.unlink()
+
+
+async def _repair_concat_timeline(
+    clip_paths: list[Path],
+    output_path: Path,
+    expected_duration: float,
+) -> None:
+    """Repair a concat whose container timeline is clearly inconsistent."""
+    if expected_duration <= 0.0 or not output_path.exists():
+        return
+
+    try:
+        format_duration, video_duration, audio_duration = await _probe_duration_candidates(output_path)
+    except Exception as exc:
+        logger.warning("concat_duration_probe_failed", output=str(output_path), error=str(exc)[:300])
+        return
+
+    actual_duration = _select_consistent_duration(
+        format_duration,
+        video_duration,
+        audio_duration,
+        output_path,
+    )
+    tolerance = max(3.0, expected_duration * 0.01)
+    raw_durations = [value for value in (format_duration, video_duration, audio_duration) if value > 0.0]
+    raw_duration_mismatch = any(abs(value - expected_duration) > tolerance for value in raw_durations)
+    if abs(actual_duration - expected_duration) <= tolerance and not raw_duration_mismatch:
+        return
+
+    logger.warning(
+        "concat_duration_mismatch_repairing_timeline",
+        output=str(output_path),
+        expected_duration=round(expected_duration, 3),
+        actual_duration=round(actual_duration, 3),
+    )
+    repaired_path = output_path.with_name(f"_{output_path.stem}_timeline_repaired.mp4")
+    repaired_path.unlink(missing_ok=True)
+    try:
+        await _concat_demuxer(clip_paths, repaired_path, force_reencode=True)
+        repaired_duration = (await probe_video(repaired_path)).duration_sec
+        if abs(repaired_duration - expected_duration) > tolerance:
+            raise RuntimeError(
+                "repaired concat duration mismatch: "
+                f"expected={expected_duration:.3f}s actual={repaired_duration:.3f}s"
+            )
+        output_path.unlink(missing_ok=True)
+        repaired_path.replace(output_path)
+        logger.info(
+            "concat_duration_repair_done",
+            output=str(output_path),
+            duration=round(repaired_duration, 3),
+        )
+    finally:
+        repaired_path.unlink(missing_ok=True)
 
 
 async def _concat_with_individual_fades(
@@ -1127,17 +1635,13 @@ async def render_clip_with_duration(
         return (actual_start, actual_end)
 
     # 回退到重新编码
-    code, _, stderr = await run_cmd([
+    code, _, stderr = await _run_video_encoders([
         _ffmpeg_cmd(),
         "-y",
         "-ss", f"{actual_start:.3f}",
         "-i", str(video_path),
         "-t", f"{actual_duration:.3f}",
-        *encode_args(),
-        "-c:a", "aac",
-        "-movflags", "+faststart",
-        str(output_path),
-    ])
+    ], ["-c:a", "aac", "-movflags", "+faststart"], output_path)
     if code != 0 or not output_path.exists():
         raise RuntimeError(f"ffmpeg render_with_duration failed: {stderr[:300]}")
 
@@ -1340,6 +1844,13 @@ async def smart_concat(
     for p in episode_paths:
         meta = await probe_video(p)
         durations.append(meta.duration_sec)
+    logger.info(
+        "smart_concat_source_durations",
+        episodes=len(episode_paths),
+        total_sec=round(sum(durations), 3),
+        max_sec=round(max(durations, default=0.0), 3),
+        durations_sec=[round(duration, 3) for duration in durations],
+    )
 
     # Step 2: 检测重叠和定格
     trim_starts = [0.0] * len(episode_paths)   # 每集开头裁剪秒数
@@ -1367,6 +1878,7 @@ async def smart_concat(
         for index, duration in enumerate(durations):
             episode_time_map.append((current_offset, current_offset + duration, index + 1))
             current_offset += duration
+        await _repair_concat_timeline(episode_paths, output_path, current_offset)
         logger.info(
             "smart_concat_done",
             episodes=len(episode_paths),
@@ -1381,6 +1893,7 @@ async def smart_concat(
     tmp_dir = Path(tempfile.mkdtemp(prefix="ai_clipper_concat_"))
     try:
         trimmed_paths: list[Path] = []
+        trimmed_expected_duration = 0.0
         for i, ep_path in enumerate(episode_paths):
             trimmed = tmp_dir / f"trimmed_{i:03d}.mp4"
             ts = trim_starts[i]
@@ -1405,19 +1918,18 @@ async def smart_concat(
                     str(trimmed),
                 ])
             else:
-                # 需要裁剪，重编码（用 encode_args GPU 加速）
-                code, _, stderr = await run_cmd([
+                # 需要裁剪，优先硬件重编码。
+                code, _, stderr = await _run_video_encoders([
                     _ffmpeg_cmd(),
                     "-y",
                     "-ss", f"{ts:.3f}",
                     "-i", str(ep_path),
                     "-t", f"{effective_duration:.3f}",
-                    *encode_args(),
+                ], [
                     "-c:a", "aac",
                     "-movflags", "+faststart",
                     "-avoid_negative_ts", "make_zero",
-                    str(trimmed),
-                ])
+                ], trimmed)
             if code != 0:
                 # 回退：尝试流拷贝
                 code, _, stderr = await run_cmd([
@@ -1435,12 +1947,18 @@ async def smart_concat(
                 continue
 
             trimmed_paths.append(trimmed)
+            trimmed_expected_duration += effective_duration
 
         if not trimmed_paths:
             raise RuntimeError("All episodes failed to trim, cannot concatenate")
 
         # 拼接裁剪后的视频
         await _concat_demuxer(trimmed_paths, output_path)
+        await _repair_concat_timeline(
+            trimmed_paths,
+            output_path,
+            trimmed_expected_duration,
+        )
 
     finally:
         import shutil
@@ -1487,7 +2005,9 @@ async def render_clip_with_slowmo_freeze(
     outro_path: Path | None = None,
     convert_to_portrait: bool = False,
     blur_strength: int = 10,
-) -> None:
+    watermark_canvas_path: str | None = None,
+    final_video_bitrate_kbps: int = 4000,
+) -> dict:
     """
     渲染视频片段，末尾添加定格+光划过效果。
     策略：
@@ -1504,7 +2024,7 @@ async def render_clip_with_slowmo_freeze(
     has_intro_outro = intro_path is not None or outro_path is not None
     render_target = temp_base if has_intro_outro else output_path
     try:
-        await render_clip(
+        render_result = await render_clip(
             video_path, render_target, start_sec, end_sec,
             overlay_drama_name=overlay_drama_name,
             overlay_font_path=overlay_font_path,
@@ -1512,6 +2032,8 @@ async def render_clip_with_slowmo_freeze(
             image_stickers=image_stickers,
             convert_to_portrait=convert_to_portrait,
             blur_strength=blur_strength,
+            watermark_canvas_path=watermark_canvas_path,
+            final_video_bitrate_kbps=final_video_bitrate_kbps,
         )
 
         # 如有片头/片尾，拼接到前后；无片头片尾时已直接原子目标渲染。
@@ -1532,6 +2054,7 @@ async def render_clip_with_slowmo_freeze(
             if has_intro_outro and temp_base.exists():
                 import shutil
                 shutil.copy2(str(temp_base), str(output_path))
+        return render_result
 
     finally:
         # 清理临时文件

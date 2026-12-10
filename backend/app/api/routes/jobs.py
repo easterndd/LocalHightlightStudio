@@ -154,7 +154,13 @@ def _validate_watermark_config(config) -> None:
         raise HTTPException(status_code=400, detail=f"水印模板文件不存在: {template_path}")
     try:
         data = load_template_data(template_path)
-        selected = select_template(data, template_id or None, 1080, 1920)
+        # This is a configuration-time check, not a render-time template
+        # selection.  Passing a fixed portrait canvas here made
+        # ``select_template`` deliberately fall back from a selected
+        # landscape template to the portrait default, then incorrectly report
+        # that the landscape template did not exist.  The render path selects
+        # an orientation using the real output video's dimensions.
+        selected = select_template(data, template_id or None)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"水印模板无法读取: {template_path}") from exc
     if template_id and selected.get("id") != template_id:
@@ -321,6 +327,8 @@ async def create_job_endpoint(payload: CreateJobRequest) -> CreateJobResponse:
         "watermark_template_path",
         "highlight_mode",
         "ending_folder",
+        "convert_to_portrait",
+        "blur_strength",
         "output_resolution_mode",
         "output_resolution_preset",
         "output_width",
@@ -367,6 +375,7 @@ async def create_job_endpoint(payload: CreateJobRequest) -> CreateJobResponse:
         final_video_bitrate_kbps=final_video_bitrate_kbps,
         output_dir=output_dir,
         output_layout_mode=output_layout_mode,
+        asr_language=payload.asr_language or config.asr_language,
     )
     await job_queue.enqueue(job.id)
 

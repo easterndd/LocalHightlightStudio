@@ -102,6 +102,7 @@ class PipelineConfig:
     watermark_template_id: str = "default_portrait"
     watermark_template_path: str = ""
     highlight_mode: str = HIGHLIGHT_MODE_KEEP_SOURCE_TAIL_ONLY
+    asr_language: str = "auto"
     output_resolution_mode: str = OUTPUT_RESOLUTION_SOURCE
     output_resolution_preset: str = "portrait_720p"
     output_width: int = 0
@@ -112,6 +113,10 @@ class PipelineConfig:
     keep_concat_cache: bool = False
     keep_source_tail_cache: bool = False
     keep_watermark_cache: bool = False
+    # Landscape-to-portrait conversion is opt-in.  Keeping it in the desktop
+    # config makes every submitted task unambiguous to the backend.
+    convert_to_portrait: bool = False
+    blur_strength: int = 10
     video_bitrate_min_kbps: int = 3000
     video_bitrate_target_kbps: int = 4000
     video_bitrate_max_kbps: int = 5400
@@ -354,5 +359,7 @@ def get_default_config() -> PipelineConfig:
         keep_concat_cache=False,
         keep_source_tail_cache=False,
         keep_watermark_cache=False,
+        convert_to_portrait=False,
+        blur_strength=10,
         final_video_bitrate_kbps=4000,
     )

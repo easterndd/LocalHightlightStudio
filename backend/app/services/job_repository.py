@@ -61,6 +61,7 @@ def _row_to_job_summary(row) -> JobSummary:
         skipped=row["skipped"],
         user_name=row["user_name"] or "name",
         final_video_bitrate_kbps=int(row["final_video_bitrate_kbps"] or 4000),
+        asr_language=row["asr_language"] if "asr_language" in row.keys() else "auto",
     )
 
 
@@ -76,6 +77,7 @@ async def create_job(
     final_video_bitrate_kbps: int = 4000,
     output_dir: str | None = None,
     output_layout_mode: str = "date_flat",
+    asr_language: str = "auto",
 ) -> JobDetailResponse:
     """
     创建新任务记录。
@@ -196,8 +198,8 @@ async def create_job(
         INSERT INTO jobs (
             id, folder_path, output_root, status, total, done, failed, skipped,
             summary_path, cancel_requested, user_name, final_video_bitrate_kbps,
-            created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, NULL, 0, ?, ?, ?, ?)
+            asr_language, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, NULL, 0, ?, ?, ?, ?, ?)
         """,
         (
             job_id,
@@ -208,6 +210,7 @@ async def create_job(
             skipped_count,
             user_name,
             int(final_video_bitrate_kbps),
+            asr_language,
             now,
             now,
         ),
@@ -274,6 +277,7 @@ async def create_job(
         skipped=skipped_count,
         user_name=user_name,
         final_video_bitrate_kbps=int(final_video_bitrate_kbps),
+        asr_language=asr_language,
         video_tasks=task_summaries,
     )
 
