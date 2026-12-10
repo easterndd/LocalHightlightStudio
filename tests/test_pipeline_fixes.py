@@ -755,3 +755,27 @@ def test_tail_asr_uses_the_wav_and_keeps_late_dialogue(monkeypatch, tmp_path):
     result = tail_boundary_fusion.detect_tail_boundary(tmp_path / "source.mp4", tmp_path, enable_yolo=False, enable_clip=False)
     assert result["boundary_status"] == "confirmed_no_tail"
     assert result["body_end_local_seconds"] == 100.0
+
+
+def test_tail_skips_semantic_scan_when_terminal_dialogue_vetoes_every_candidate(monkeypatch, tmp_path):
+    from app.pipeline.types import AsrSegment
+    from app.providers import sensevoice, yolo_clip
+
+    probe = {
+        "status": "ok", "probe_start_local_seconds": 70.0, "probe_end_local_seconds": 100.0,
+        "video_path": str(tmp_path / "probe.mp4"), "audio_path": str(tmp_path / "probe.wav"),
+    }
+    monkeypatch.setattr(tail_boundary_fusion, "extract_tail_probe", lambda *_: probe)
+    monkeypatch.setattr(tail_boundary_fusion, "detect_audio_tail", lambda *_: {"status": "ok", "signals": []})
+    monkeypatch.setattr(tail_boundary_fusion, "detect_visual_tail", lambda *_: {"status": "ok", "terminal_black_start_seconds": 29.5})
+    monkeypatch.setattr(tail_boundary_fusion, "detect_tail_scene", lambda *_: {"status": "ok"})
+
+    def semantic(*_args, **_kwargs):
+        raise AssertionError("Terminal dialogue already vetoes every possible cut")
+
+    monkeypatch.setattr(yolo_clip, "analyze_tail_window", semantic)
+    monkeypatch.setattr(sensevoice, "transcribe_video_sync", lambda *_args, **_kwargs: [AsrSegment(27, 29.82, "Listen to me.")])
+    result = tail_boundary_fusion.detect_tail_boundary(tmp_path / "source.mp4", tmp_path)
+    assert result["boundary_status"] == "confirmed_no_tail"
+    assert result["body_end_local_seconds"] == 100.0
+    assert result["semantic"]["reason"] == "terminal_dialogue"

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .frame_sampling import FrameSampler, open_sampling_capture
+
 
 def detect_visual_tail(video_path: str | Path, sample_seconds: float = 0.25) -> dict:
     result = {
@@ -18,20 +20,23 @@ def detect_visual_tail(video_path: str | Path, sample_seconds: float = 0.25) -> 
     try:
         import cv2
         import numpy as np
-        cap = cv2.VideoCapture(str(video_path))
+        cap = open_sampling_capture(video_path)
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         if not cap.isOpened() or total <= 0:
+            cap.release()
             return result
         step = max(1, int(fps * sample_seconds))
         frames = []
-        for index in range(0, total, step):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, index)
-            ok, frame = cap.read()
-            if ok:
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                frames.append((index / fps, cv2.resize(gray, (64, 36))))
-        cap.release()
+        sampler = FrameSampler(cap, fps)
+        try:
+            for index in range(0, total, step):
+                ok, frame = sampler.read(index)
+                if ok:
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    frames.append((index / fps, cv2.resize(gray, (64, 36))))
+        finally:
+            cap.release()
         if len(frames) < 3:
             return result
         diffs = [float(np.mean(cv2.absdiff(frames[i - 1][1], frames[i][1]))) for i in range(1, len(frames))]

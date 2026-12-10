@@ -1,7 +1,7 @@
 {
   "product": "LocalHighlightStudio",
-  "product_version": "1.1.7",
-  "build_number": 13,
+  "product_version": "1.1.8",
+  "build_number": 14,
   "max_offline_installer_bytes": 2538955233,
   "amd_asr_archive": {
     "bytes": 431626421,
@@ -43,8 +43,8 @@
     "models": 3600
   },
   "components": {
-    "desktop": "1.1.7",
-    "sidecar": "1.1.7",
+    "desktop": "1.1.8",
+    "sidecar": "1.1.8",
     "updater": "1.0.3",
     "ffmpeg": "8.1.0",
     "models": "1.2.0",

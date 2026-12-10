@@ -71,19 +71,6 @@ def detect_tail_boundary(
     audio = detect_audio_tail(probe.get("audio_path", ""))
     visual = detect_visual_tail(probe["video_path"])
     scene = detect_tail_scene(probe["video_path"])
-    semantic = {"status": "disabled", "signals": []}
-    if enable_yolo or enable_clip:
-        try:
-            from app.providers.yolo_clip import analyze_tail_window
-            semantic = analyze_tail_window(
-                Path(probe["video_path"]),
-                float(probe["probe_end_local_seconds"] - probe["probe_start_local_seconds"]),
-                enable_yolo=enable_yolo,
-                enable_clip=enable_clip,
-            )
-        except Exception as exc:
-            semantic = {"status": "unknown", "signals": [], "error": str(exc)}
-
     sensevoice = {"status": "disabled", "signals": []}
     audio_path = probe.get("audio_path")
     if enable_sensevoice and not audio_path:
@@ -110,6 +97,25 @@ def detect_tail_boundary(
 
     duration = float(probe["probe_end_local_seconds"])
     start = float(probe["probe_start_local_seconds"])
+    semantic = {"status": "disabled", "signals": []}
+    # Every usable candidate ends at least 0.5 s before the probe ends.
+    # Dialogue this late vetoes any such cut, irrespective of the visual model score.
+    last_speech_end = sensevoice.get("last_speech_end_seconds")
+    terminal_dialogue = last_speech_end is not None and last_speech_end >= duration - start - 0.25
+    if terminal_dialogue and (enable_yolo or enable_clip):
+        semantic = {"status": "skipped", "signals": [], "reason": "terminal_dialogue"}
+    elif enable_yolo or enable_clip:
+        try:
+            from app.providers.yolo_clip import analyze_tail_window
+            semantic = analyze_tail_window(
+                Path(probe["video_path"]),
+                float(probe["probe_end_local_seconds"] - probe["probe_start_local_seconds"]),
+                enable_yolo=enable_yolo,
+                enable_clip=enable_clip,
+            )
+        except Exception as exc:
+            semantic = {"status": "unknown", "signals": [], "error": str(exc)}
+
     candidates: list[dict] = []
     if audio.get("terminal_silence_start_seconds") is not None and "terminal_silence" in audio.get("signals", []):
         candidates.append({"time": start + float(audio["terminal_silence_start_seconds"]), "signal": "terminal_silence", "family": "audio", "weight": 0.42})
@@ -123,12 +129,11 @@ def detect_tail_boundary(
         candidates.append({"time": start + float(scene["scene_cut_seconds"]), "signal": "adaptive_scene_cut", "family": "scene", "weight": 0.30})
     if semantic.get("semantic_tail_start_seconds") is not None:
         candidates.append({"time": start + float(semantic["semantic_tail_start_seconds"]), "signal": "semantic_tail", "family": "semantic", "weight": 0.40})
-    speech_end = sensevoice.get("last_speech_end_seconds")
     # A pause in the last line can occur at any ordinary scene cut. Only let
     # speech adjust a boundary the independent tail detectors already support.
     fused = _fuse_boundary_candidates(candidates, start, duration)
-    if fused and speech_end is not None:
-        speech_boundary = start + float(speech_end)
+    if fused and last_speech_end is not None:
+        speech_boundary = start + float(last_speech_end)
         if speech_boundary > float(fused["body_end_local_seconds"]) + 0.2:
             if speech_boundary >= duration - 0.5:
                 fused = None

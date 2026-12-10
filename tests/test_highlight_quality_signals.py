@@ -96,7 +96,7 @@ def test_vision_encodes_prompts_once_and_keeps_clip_when_yolo_fails(monkeypatch)
     capture.isOpened.return_value = True
     capture.get.return_value = 25.0
     capture.read.return_value = (True, np.zeros((8, 8, 3), dtype=np.uint8))
-    monkeypatch.setattr(yolo_clip.cv2, "VideoCapture", lambda path: capture)
+    monkeypatch.setattr(yolo_clip, "open_sampling_capture", lambda path: capture)
     monkeypatch.setattr(yolo_clip, "_load_yolo", unavailable_yolo)
     monkeypatch.setattr(yolo_clip, "_load_clip", load_clip)
     events, _ = yolo_clip.analyze_scenes(
@@ -106,6 +106,19 @@ def test_vision_encodes_prompts_once_and_keeps_clip_when_yolo_fails(monkeypatch)
     assert len(events) == clip.image_calls == 2
     assert clip.text_calls == 1
     assert all(event.clip_score > 0 and not event.labels for event in events)
+
+
+def test_frame_sampler_keeps_exact_targets_and_recovers_from_grab_failure():
+    from app.media.frame_sampling import FrameSampler
+
+    capture = Mock()
+    capture.grab.side_effect = [True, True, False]
+    capture.set.return_value = True
+    capture.read.side_effect = [(True, index) for index in (0, 3, 5, 99, 7)]
+    sampler = FrameSampler(capture, 10)
+
+    assert [sampler.read(i) for i in (0, 3, 5, 99, 7)] == [(True, i) for i in (0, 3, 5, 99, 7)]
+    assert [call.args[1] for call in capture.set.call_args_list] == [5, 99, 7]
 
 
 def test_deepseek_can_select_beyond_the_requested_count(monkeypatch):
