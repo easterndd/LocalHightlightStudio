@@ -331,6 +331,40 @@ def test_source_body_extracts_when_a_tail_cut_is_required(monkeypatch, tmp_path:
     assert tails == []
 
 
+def test_source_body_can_keep_boundary_without_exporting_tail(monkeypatch, tmp_path: Path):
+    source = tmp_path / "episode.mp4"
+    source.write_bytes(b"source")
+    cut_points = []
+
+    def extract_body(_source, output, end_time, use_gpu=False):
+        cut_points.append(end_time)
+        Path(output).write_bytes(b"body")
+        return True
+
+    def unexpected_tail(*args, **kwargs):
+        pytest.fail("Body-only preprocessing must not encode a tail asset")
+
+    monkeypatch.setattr(source_tail_assets, "probe_media_info", lambda _path: {"duration": 180.0})
+    monkeypatch.setattr(source_tail_assets, "extract_body_segment", extract_body)
+    monkeypatch.setattr(source_tail_assets, "extract_tail_segment", unexpected_tail)
+    body_paths, manifest, tails = source_tail_assets.generate_source_tail_assets(
+        [str(source)], str(tmp_path / "work"), [{
+            "source": str(source),
+            "boundary_status": source_tail_assets.BOUNDARY_STATUS_RELIABLE,
+            "body_end_local_seconds": 170.0,
+            "tail_asset_start_local_seconds": 170.0,
+            "tail_end_local_seconds": 180.0,
+        }], extract_source_tails=False,
+    )
+
+    assert cut_points == [170.0]
+    assert Path(body_paths[0]).is_file()
+    assert manifest[0]["tail_duration_seconds"] == 10.0
+    assert manifest[0]["tail_asset_path"] == ""
+    assert not (tmp_path / "work" / "source_tail").exists()
+    assert tails == []
+
+
 def test_source_body_rebuilds_continuous_timestamps(monkeypatch, tmp_path: Path):
     source = tmp_path / "episode.mp4"
     output = tmp_path / "body.mp4"
@@ -395,6 +429,41 @@ def test_source_body_falls_back_to_cpu_after_gpu_failure(monkeypatch, tmp_path: 
     ) is True
     assert attempts == [gpu_encoder, "libx264"]
     assert output.read_bytes() == b"cpu-body"
+
+
+def test_source_body_rejects_invalid_nvenc_timestamps_after_success(monkeypatch, tmp_path: Path):
+    source = tmp_path / "episode.mp4"
+    output = tmp_path / "body.mp4"
+    source.write_bytes(b"source")
+    attempts = []
+    monkeypatch.setattr(source_tail_assets, "encoder_attempts", lambda **_: ("h264_nvenc", "libx264"))
+
+    def fake_probe(path):
+        return {
+            "duration": 170.0,
+            "has_video": True,
+            "has_audio": True,
+            "video_duration": 170.0,
+            "audio_duration": 170.0,
+            "video_start_time": 1707.57 if Path(path).read_bytes() == b"h264_nvenc" else 0.02,
+        }
+
+    def fake_run(command, _label):
+        codec = command[command.index("-c:v") + 1]
+        if codec == "h264_nvenc":
+            assert command[command.index("-bf") + 1] == "0"
+        else:
+            assert "-bf" not in command
+        attempts.append(codec)
+        output.write_bytes(codec.encode())
+        return True, ""
+
+    monkeypatch.setattr(source_tail_assets, "probe_media_info", fake_probe)
+    monkeypatch.setattr(source_tail_assets, "_run_ffmpeg_command", fake_run)
+
+    assert source_tail_assets.extract_body_segment(str(source), str(output), 170.0, use_gpu=True)
+    assert attempts == ["h264_nvenc", "libx264"]
+    assert output.read_bytes() == b"libx264"
 
 
 def test_probe_video_prefers_video_duration_over_inflated_audio_duration(monkeypatch):

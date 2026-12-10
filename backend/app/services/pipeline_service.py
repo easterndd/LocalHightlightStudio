@@ -20,6 +20,7 @@ from app.media.source_tail_assets import (
     generate_source_tail_assets,
 )
 from app.media.tail_boundary_fusion import detect_tail_boundary
+from app.media.tail_service import SOURCE_TAIL_MODES
 from app.media.bitrate_policy import set_active_bitrate_profile
 from app.media import config as media_config
 from app.media.gpu_accel import gpu_encode_requested
@@ -431,7 +432,11 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
             logger.info("concat_episode_tail_done", **context, status=detection.get("boundary_status"),
                         elapsed_sec=round(time.monotonic() - episode_started, 2))
 
-        logger.info("concat_body_assets_start", job_id=job.id, drama=task.video_stem, episodes=actual_episode_count)
+        extract_source_tails = (getattr(config, "highlight_mode", "") or "").strip() in SOURCE_TAIL_MODES
+        logger.info(
+            "concat_body_assets_start", job_id=job.id, drama=task.video_stem,
+            episodes=actual_episode_count, extract_source_tails=extract_source_tails,
+        )
         await concat_progress(60, "正在生成各集正文素材")
         body_paths, body_manifest, _tail_manifest = await asyncio.to_thread(
             generate_source_tail_assets,
@@ -443,6 +448,7 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
             gpu_encode_requested(
                 use_gpu=bool(getattr(config, "use_gpu", getattr(media_config, "USE_GPU", False)))
             ),
+            extract_source_tails=extract_source_tails,
         )
         for index, record in enumerate(body_manifest):
             record["episode_number"] = ep_start + index

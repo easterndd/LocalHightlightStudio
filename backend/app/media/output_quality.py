@@ -174,6 +174,8 @@ async def validate_final_output(
         return result.stdout if result.returncode == 0 else b""
 
     frames = await asyncio.gather(*(asyncio.to_thread(extract_frame, point) for point in sample_times))
+    if any(len(frame) != sample_width * sample_height * 3 for frame in frames):
+        raise OutputQualityError("final output contains unreadable video frames")
     coverages = [_frame_coverage(frame, sample_width, sample_height) for frame in frames]
     miniature_frames = sum(coverage.looks_like_miniature for coverage in coverages)
     narrow_canvas_frames = sum(coverage.looks_like_narrow_canvas for coverage in coverages)

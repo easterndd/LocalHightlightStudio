@@ -6,6 +6,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 from app.core.logging import get_logger
 from app.media.ffmpeg_utils import _ffmpeg_cmd, probe_video, run_cmd
@@ -16,11 +17,11 @@ from app.media.gpu_accel import (
     video_accel_capabilities,
     video_accel_mode,
 )
-from app.media.video_commands import _video_encode_args
+from app.media.video_commands import NVENC_H264_ARGS, _video_encode_args
 
 logger = get_logger(__name__)
 
-PROXY_VERSION = 1
+PROXY_VERSION = 2
 DEFAULT_MAX_DIMENSION = 960
 SHORT_LOW_RES_DURATION_SEC = 120.0
 LOW_RES_PIXEL_LIMIT = 1280 * 720
@@ -149,7 +150,7 @@ async def ensure_analysis_proxy(
             "-map", "0:v:0",
             "-vf", f"scale_cuda={target_width}:{target_height}:interp_algo=bilinear",
             "-an", "-sn", "-dn",
-            "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
+            *NVENC_H264_ARGS,
             "-rc", "vbr", "-b:v", "1000k", "-maxrate", "1300k", "-bufsize", "2600k",
             "-fps_mode", "passthrough",
             "-movflags", "+faststart",
@@ -194,7 +195,7 @@ async def ensure_analysis_proxy(
         ]
         if encoder == "nvenc":
             command.extend([
-                "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
+                *NVENC_H264_ARGS,
                 "-rc", "vbr", "-b:v", "1000k", "-maxrate", "1300k", "-bufsize", "2600k",
             ])
         elif encoder == "amf":
@@ -306,11 +307,21 @@ async def _valid_proxy(path: Path, source_duration: float, width: int, height: i
     except Exception:
         return False
     tolerance = max(0.1, float(source_duration or 0.0) * 0.001)
-    return (
+    if not (
         metadata.width == width
         and metadata.height == height
         and abs(metadata.duration_sec - float(source_duration or 0.0)) <= tolerance
-    )
+    ):
+        return False
+    # A corrupt MP4 sample table can report the right dimensions and duration.
+    try:
+        code, progress, _ = await run_cmd([
+            _ffmpeg_cmd(), "-hide_banner", "-loglevel", "error", "-ss", "0.1", "-i", str(path),
+            "-map", "0:v:0", "-frames:v", "1", "-progress", "pipe:1", "-f", "null", "-",
+        ], timeout=20)
+    except (OSError, TimeoutExpired):
+        return False
+    return code == 0 and "frame=1" in progress.splitlines()
 
 
 def _even(value: int) -> int:

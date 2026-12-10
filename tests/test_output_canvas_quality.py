@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
+from app.media import ffmpeg_utils, output_quality
 from app.media.output_canvas import OutputCanvas, build_output_canvas_filter
 from app.media.output_quality import (
     OutputQualityError,
@@ -97,6 +102,21 @@ def test_final_metadata_requires_requested_canvas_and_square_pixels():
             sample_aspect_ratio="1:1",
             expected_resolution=(1280, 720),
         )
+
+
+def test_final_output_requires_decodable_frames_even_with_valid_metadata(monkeypatch):
+    async def probe(_path):
+        return SimpleNamespace(width=720, height=1280, sample_aspect_ratio="1:1", duration_sec=60.0)
+
+    monkeypatch.setattr(ffmpeg_utils, "probe_video", probe)
+    monkeypatch.setattr(ffmpeg_utils, "_ffmpeg_cmd", lambda: "ffmpeg")
+    monkeypatch.setattr(
+        output_quality.subprocess, "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=b""),
+    )
+
+    with pytest.raises(OutputQualityError, match="unreadable video frames"):
+        asyncio.run(output_quality.validate_final_output(Path("invalid.mp4")))
     with pytest.raises(OutputQualityError, match="square pixels"):
         validate_output_metadata(
             width=1280,

@@ -9,6 +9,11 @@ import sys
 from app.media.process_utils import hidden_process_kwargs
 
 
+# The bundled FFmpeg/NVENC path can write invalid MP4 composition offsets
+# for reordered frames when it inherits a source time base such as 1/370659.
+NVENC_H264_ARGS = ("-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-bf", "0")
+
+
 def _subprocess_env() -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
@@ -53,7 +58,7 @@ def _video_encode_args(codec: str = "h264_nvenc", bitrate_kbps: int = 4000, qual
     bufsize = max(maximum * 2, target * 2)
     if codec in {"nvenc", "h264_nvenc"}:
         return [
-            "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
+            *NVENC_H264_ARGS,
             "-rc", "vbr", "-b:v", f"{target}k", "-maxrate", f"{maximum}k",
             "-bufsize", f"{bufsize}k",
         ]

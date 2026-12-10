@@ -9,6 +9,7 @@ Emits a V3 source_tail_manifest.json with explicit boundary_status per source.
 
 import json
 import os
+from subprocess import TimeoutExpired
 from typing import Dict, List, Optional, Tuple
 
 try:
@@ -76,13 +77,8 @@ def extract_body_segment(
     output_path = os.path.normpath(output_path)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    if os.path.exists(output_path):
-        try:
-            os.remove(output_path)
-        except Exception:
-            pass
-
     source_info = probe_media_info(input_path)
+    has_audio = bool(source_info.get("has_audio"))
     bitrate_profile = choose_bitrate_profile(
         int(source_info.get("video_bitrate_kbps") or 4000),
         int(source_info.get("width") or 1080),
@@ -114,9 +110,8 @@ def extract_body_segment(
         "-vf",
         "setpts=N/(FRAME_RATE*TB)",
     ]
-    if source_info.get("has_audio"):
+    if has_audio:
         base.extend(["-af", "aresample=async=1:first_pts=0,asetpts=N/SR/TB"])
-    last_error = ""
     for codec in encoder_attempts(use_gpu=use_gpu):
         try:
             os.remove(output_path)
@@ -135,14 +130,22 @@ def extract_body_segment(
             output_path,
         ]
         success, error = _run_ffmpeg_command(cmd, "正文片段提取")
-        if success and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-            return True
-        last_error = error or "输出文件未生成或为空"
+        if success:
+            try:
+                if _verify_extracted(output_path, end_time, "body", body_source_has_audio=has_audio):
+                    return True
+                error = "输出正文时间轴验证失败"
+            except (OSError, RuntimeError, ValueError, TimeoutExpired) as exc:
+                error = f"输出正文探测失败: {exc}"
         print(
             f"  [正文素材] {os.path.basename(input_path)} "
-            f"{codec} 提取失败: {last_error}",
+            f"{codec} 提取失败: {error or '输出文件未生成或为空'}",
             flush=True,
         )
+    try:
+        os.remove(output_path)
+    except OSError:
+        pass
     return False
 
 
@@ -226,7 +229,13 @@ def extract_tail_segment(
     return False
 
 
-def _verify_extracted(file_path: str, expected_duration: float, tag: str) -> bool:
+def _verify_extracted(
+    file_path: str,
+    expected_duration: float,
+    tag: str,
+    *,
+    body_source_has_audio: bool | None = None,
+) -> bool:
     """FFprobe-verify that *file_path* has playable video and ~expected duration."""
     if not os.path.exists(file_path):
         return False
@@ -244,6 +253,25 @@ def _verify_extracted(file_path: str, expected_duration: float, tag: str) -> boo
     if drift > max(0.5, expected_duration * 0.1):
         print(f"  [验证] {tag} 时长偏差过大: 期望~{expected_duration:.2f}s 实际{actual_dur:.2f}s  {file_path}")
         return False
+    if body_source_has_audio is None:
+        return True
+    if body_source_has_audio and not info.get("has_audio"):
+        print(f"  [验证] {tag} 缺少正文音频流: {file_path}")
+        return False
+    # Duration alone can look correct even when every video DTS is invalid.
+    tracks = ("video", "audio") if body_source_has_audio else ("video",)
+    for track in tracks:
+        start = _safe_float(info.get(f"{track}_start_time"), 0.0)
+        track_duration = _safe_float(info.get(f"{track}_duration"), 0.0)
+        if abs(start) > 0.5 or (
+            track_duration > 0.0
+            and abs(track_duration - expected_duration) > max(0.5, min(2.0, expected_duration * 0.1))
+        ):
+            print(
+                f"  [验证] {tag} {track} 时间轴异常: start={start:.3f}s "
+                f"duration={track_duration:.3f}s expected={expected_duration:.3f}s {file_path}"
+            )
+            return False
     return True
 
 
@@ -304,8 +332,10 @@ def generate_source_tail_assets(
     temp_dir: str,
     tail_boundary_manifest: List[Dict],
     use_gpu: Optional[bool] = None,
+    *,
+    extract_source_tails: bool = True,
 ) -> Tuple[List[str], List[Dict], List[Dict]]:
-    """Extract body + tail assets per source and emit a V3 manifest.
+    """Extract body assets and any requested original tails; emit a V3 manifest.
 
     Returns (body_segments, body_manifest, tail_manifest).
 
@@ -324,7 +354,8 @@ def generate_source_tail_assets(
     body_dir = os.path.join(temp_dir, "source_body")
     tail_dir = os.path.join(temp_dir, "source_tail")
     os.makedirs(body_dir, exist_ok=True)
-    os.makedirs(tail_dir, exist_ok=True)
+    if extract_source_tails:
+        os.makedirs(tail_dir, exist_ok=True)
 
     body_segments: List[str] = []
     body_manifest: List[Dict] = []
@@ -405,8 +436,6 @@ def generate_source_tail_assets(
             ok = extract_body_segment(video_path, body_path, body_end_local, use_gpu=use_gpu)
             if not ok:
                 raise RuntimeError(f"正文素材提取失败: {video_path}")
-            if not _verify_extracted(body_path, body_duration, f"body[{index}]"):
-                raise RuntimeError(f"正文素材验证失败: {video_path}")
 
         body_segments.append(body_path)
         global_body_offset += body_duration
@@ -431,8 +460,11 @@ def generate_source_tail_assets(
             "fallbacks": list(record_data.get("fallbacks") or []),
             "boundary_evidence": list(record_data.get("boundary_evidence") or []),
         }
+        body_manifest.append(body_record)
 
-        # -- Extract tail asset (if any) --------------------------------------
+        # Keep the boundary record even when the output mode does not need a tail file.
+        if not extract_source_tails:
+            continue
         if tail_duration >= MIN_TAIL_ASSET_DURATION:
             tail_path = os.path.join(tail_dir, f"{index:03d}_tail{ext or '.mp4'}")
             ok = extract_tail_segment(
@@ -490,8 +522,6 @@ def generate_source_tail_assets(
                 print(f"  [片尾素材] {os.path.basename(video_path)} 片尾提取或验证失败，跳过")
         else:
             print(f"  [片尾素材] {os.path.basename(video_path)} 无独立片尾 (tail_duration={tail_duration:.2f}s, status={status})")
-
-        body_manifest.append(body_record)
 
     # -- Write V3 manifest --------------------------------------------------
     manifest_data = {

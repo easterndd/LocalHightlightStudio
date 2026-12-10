@@ -17,7 +17,7 @@ try:
         probe_media_info,
     )
     from .gpu_accel import encoder_attempts, decode_input_args, video_accel_mode
-    from .video_commands import ffmpeg_resource_args
+    from .video_commands import NVENC_H264_ARGS, ffmpeg_resource_args
     from .process_utils import hidden_process_kwargs
     from .utils import _esc
     from .watermark_template import (
@@ -37,7 +37,7 @@ except ImportError:
         probe_media_info,
     )
     from gpu_accel import encoder_attempts, decode_input_args, video_accel_mode
-    from video_commands import ffmpeg_resource_args
+    from video_commands import NVENC_H264_ARGS, ffmpeg_resource_args
     from process_utils import hidden_process_kwargs
     from utils import _esc
     from watermark_template import (
@@ -610,9 +610,7 @@ def build_final_watermark_encode_args(codec: str, bitrate_kbps: int) -> list[str
     bufsize = bitrate * 2
     if codec in {"nvenc", "h264_nvenc"}:
         return [
-            "-c:v", "h264_nvenc",
-            "-preset", "p4",
-            "-tune", "hq",
+            *NVENC_H264_ARGS,
             "-rc", "cbr",
             "-b:v", f"{bitrate}k",
             "-minrate", f"{bitrate}k",

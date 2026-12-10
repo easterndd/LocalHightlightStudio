@@ -51,7 +51,8 @@ def probe_media_info(path: str | Path) -> dict[str, Any]:
     video = next((s for s in streams if s.get("codec_type") == "video"), {})
     audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
     fmt = payload.get("format", {})
-    duration = _select_consistent_duration(*_duration_candidates(payload), Path(path))
+    format_duration, video_duration, audio_duration = _duration_candidates(payload)
+    duration = _select_consistent_duration(format_duration, video_duration, audio_duration, Path(path))
     return {
         "has_video": bool(video),
         "has_audio": bool(audio),
@@ -59,6 +60,10 @@ def probe_media_info(path: str | Path) -> dict[str, Any]:
         "height": int(video.get("height") or 0),
         "fps": _ratio_to_float(video.get("avg_frame_rate") or video.get("r_frame_rate"), 25.0),
         "duration": duration,
+        "video_duration": video_duration,
+        "audio_duration": audio_duration,
+        "video_start_time": video.get("start_time"),
+        "audio_start_time": audio.get("start_time"),
         "video_codec": video.get("codec_name") or "",
         "audio_codec": audio.get("codec_name") or "",
         "sample_rate": int(audio.get("sample_rate") or 48000),

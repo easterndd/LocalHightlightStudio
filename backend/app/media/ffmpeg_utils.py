@@ -1436,16 +1436,14 @@ async def _run_concat_with_progress(
                 await asyncio.gather(worker, return_exceptions=True)
 
 
-def _concat_encode_output(codec: str, has_audio: bool, output_path: Path, *, decoder_threads: int | None,
-                          cuda_decoding: bool = False) -> list[str]:
+def _concat_encode_output(
+    codec: str, has_audio: bool, output_path: Path, *, decoder_threads: int | None,
+) -> list[str]:
     from app.media.video_commands import _video_encode_args
 
     args = _video_encode_args(codec)
     if decoder_threads is not None and codec == "cpu":
         args.extend(["-threads:v", "4"])
-    if cuda_decoding:
-        # Avoid reordered DTS across independently encoded batches.
-        args.extend(["-bf", "0"])
     args.extend(["-fps_mode:v", "vfr", "-enc_time_base:v", "1:90000"])
     if has_audio:
         args.extend(["-c:a", "aac", "-ar", "48000", "-ac", "2"])
@@ -1511,7 +1509,7 @@ async def _try_nvdec_concat_batches(clip_paths: list[Path], input_info: list[dic
                 duration = sum(item["duration"] for item in batch_inputs)
                 args, _, threads = _concat_filter_args(batch_paths, batch_inputs, cuda_decoding=True, force_audio=has_audio)
                 args.extend(_concat_encode_output("nvenc", has_audio, batch_file,
-                                                  decoder_threads=threads, cuda_decoding=True))
+                                                  decoder_threads=threads))
                 code, _, stderr = await _run_concat_with_progress(
                     args, duration, max(120, int(duration * 2)), "NVDEC + NVENC", offset=expected_elapsed, total=total,
                 )
