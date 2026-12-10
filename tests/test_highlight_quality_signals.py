@@ -326,6 +326,25 @@ def test_delivery_window_aligns_word_edges_and_preserves_selected_duration_limit
     assert speech.cut_speech(window.start) is None and speech.cut_speech(window.end) is None
 
 
+@pytest.mark.parametrize("maximum, expected_end, contiguous", [(480.0, 1433.032, True), (253.0, 1428.173, False)])
+def test_delivery_window_joins_nearby_fixed_source_tail_without_a_dialogue_gap(maximum, expected_end, contiguous):
+    timeline = SimpleNamespace(
+        episode_time_map=[(1170.0, 1408.323, 35), (1408.323, 1438.532, 36)], duration_sec=1438.648,
+    )
+    last_tail = {
+        "episode_number": 36, "boundary_status": "fallback_fixed_duration", "tail_duration_seconds": 5.5,
+        "global_body_end_seconds": 1433.032, "tail_asset_start_global_seconds": 1433.032,
+    }
+    dialogue = DialogueBoundaries([AsrSegment(1427.123, 1428.023, "A life.")])
+    window = _plan_delivery_window(
+        HighlightCandidate(1182.3, 1240.0, 1), timeline, [last_tail], dialogue, 250.3, 60.0, maximum, 0.0, True,
+    )
+
+    assert window.end == pytest.approx(expected_end, abs=0.001)
+    assert window.continues_into_source_tail is contiguous
+    assert window.final_duration <= maximum and window.status == "within_range"
+
+
 def test_render_overlap_uses_shorter_clip_and_union_for_fresh_coverage():
     overlap, fresh = overlap_with_rendered(15.0, 95.0, [(0.0, 40.0), (30.0, 60.0)])
     assert overlap == 1.0

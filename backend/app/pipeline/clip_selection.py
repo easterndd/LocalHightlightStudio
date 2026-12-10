@@ -16,6 +16,7 @@ class DeliveryWindow:
     status: str
     reason: str
     ending_episode: int | None
+    continues_into_source_tail: bool = False
 
 
 class DialogueBoundaries:

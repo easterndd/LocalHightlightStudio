@@ -1599,8 +1599,10 @@ def _plan_delivery_window(
         candidate.start, episode_map, tails, runtime.duration_sec,
     ))
     start = dialogue.align_start(candidate.start, source_start)
-    tail_durations = {int(tail["episode_number"]): float(tail.get("tail_duration_seconds") or 0.0)
-                      for tail in tails if tail.get("episode_number") is not None} if append_original_tail else {}
+    episode_tails = {int(tail["episode_number"]): tail for tail in tails
+                     if tail.get("episode_number") is not None} if append_original_tail else {}
+    tail_durations = {episode: float(tail.get("tail_duration_seconds") or 0.0)
+                      for episode, tail in episode_tails.items()}
     _, _, ending_episode = _episode_range_for_start(
         max(start, min(source_end, start + target_sec) - 0.01), episode_map, runtime.duration_sec,
     )
@@ -1625,6 +1627,20 @@ def _plan_delivery_window(
         if ending_episode == actual_episode or not tail_durations:
             break
         ending_episode = actual_episode
+    continues_into_source_tail = False
+    if actual_episode in tail_durations:
+        tail = episode_tails[actual_episode]
+        tail_start = tail.get("tail_asset_start_global_seconds")
+        if tail.get("boundary_status") == "fallback_fixed_duration" and tail_start is not None:
+            # A fixed tail comes from the same concat timeline. Join it to its
+            # adjacent dialogue when the whole transition fits the requested length.
+            tail_start = float(tail_start)
+            contiguous_duration = tail_start - start_sec + external_ending_sec + tail_durations[actual_episode]
+            if (start_sec + 0.3 <= tail_start <= source_end and abs(tail_start - end_sec) <= 8.0
+                    and minimum_sec <= contiguous_duration <= maximum_sec):
+                end_sec = tail_start
+                continues_into_source_tail = True
+                reason = ",".join(filter(None, (reason, "contiguous_source_tail")))
     final_sec = max(0.0, end_sec - start_sec) + external_ending_sec + tail_durations.get(actual_episode, 0.0)
     if final_sec < minimum_sec - 0.5:
         status = "below_minimum_unavailable"
@@ -1632,7 +1648,10 @@ def _plan_delivery_window(
         status = "above_maximum_unavailable"
     else:
         status = "within_range"
-    return DeliveryWindow(round(start_sec, 3), round(end_sec, 3), round(final_sec, 3), status, reason, actual_episode)
+    return DeliveryWindow(
+        round(start_sec, 3), round(end_sec, 3), round(final_sec, 3), status, reason, actual_episode,
+        continues_into_source_tail=continues_into_source_tail,
+    )
 
 
 def _tail_start_limit_for_range(
@@ -1997,7 +2016,9 @@ async def clip_render_node(state: GraphState) -> GraphState:
                 overlap, fresh = overlap_with_rendered(window.start, window.end, rendered_ranges)
                 body_duration = max(window.end - window.start, 0.001)
                 same_opening = any(abs(window.start - start) < 2.0 for start, _ in rendered_ranges)
-                cuts = int(dialogue.cut_speech(window.start) is not None) + int(dialogue.cut_speech(window.end) is not None)
+                cuts = int(dialogue.cut_speech(window.start) is not None)
+                if not window.continues_into_source_tail:
+                    cuts += int(dialogue.cut_speech(window.end) is not None)
                 rank_cost = min(candidate.rank, 16) / 16.0 if candidate.rank > 0 else 1.0
                 story_gain = sum(
                     (0.6 + beat.score / 100.0) * (1.25 if beat.signals.get("dialogue_anchor") else 1.0)
