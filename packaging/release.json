@@ -1,7 +1,7 @@
 {
   "product": "LocalHighlightStudio",
-  "product_version": "1.1.9",
-  "build_number": 15,
+  "product_version": "1.1.10",
+  "build_number": 16,
   "max_offline_installer_bytes": 2538955233,
   "amd_asr_archive": {
     "bytes": 431626421,
@@ -26,25 +26,25 @@
     }
   },
   "nvidia_cublas_artifact": {
-    "url": "https://files.pythonhosted.org/packages/e2/2a/4f27ca96232e8b5269074a72e03b4e0d43aa68c9b965058b1684d07c6ff8/nvidia_cublas_cu12-12.4.5.8-py3-none-win_amd64.whl",
-    "bytes": 396895858,
-    "sha256": "5a796786da89203a0657eda402bcdcec6180254a8ac22d72213abc42069522dc",
+    "url": "https://files.pythonhosted.org/packages/74/65/d9db5b0754559f6ed279c4a6cf1192dbf581f7d01e5d3d2882f577936049/nvidia_cublas_cu12-12.8.5.5-py3-none-win_amd64.whl",
+    "bytes": 567543364,
+    "sha256": "1e272895b82946b4db6f592d9080291fb60f78c9fe253a5c71ba5ebb74864c3e",
     "members": {
       "nvidia/cublas/bin/cublas64_12.dll": "bin/cublas64_12.dll",
       "nvidia/cublas/bin/cublasLt64_12.dll": "bin/cublasLt64_12.dll",
-      "nvidia_cublas_cu12-12.4.5.8.dist-info/License.txt": "License.txt"
+      "nvidia_cublas_cu12-12.8.5.5.dist-info/licenses/License.txt": "License.txt"
     }
   },
   "size_limits_mb": {
     "desktop": 300,
-    "sidecar": 1700,
+    "sidecar": 2000,
     "updater": 30,
     "ffmpeg": 300,
     "models": 3600
   },
   "components": {
-    "desktop": "1.1.9",
-    "sidecar": "1.1.9",
+    "desktop": "1.1.10",
+    "sidecar": "1.1.10",
     "updater": "1.0.3",
     "ffmpeg": "8.1.0",
     "models": "1.2.0",

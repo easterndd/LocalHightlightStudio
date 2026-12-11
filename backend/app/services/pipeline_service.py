@@ -6,7 +6,7 @@ import asyncio
 import uuid
 import shutil
 import time
-from app.providers.sensevoice import asr_job_language
+from app.providers.sensevoice import asr_job_language, asr_gpu_session
 from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
@@ -490,6 +490,14 @@ async def ensure_concat(task, job, config) -> tuple[float, list[tuple[float, flo
 
 
 async def run_ai_job(job_id: str) -> None:
+    token = asr_gpu_session.set({})
+    try:
+        await _run_ai_job(job_id)
+    finally:
+        asr_gpu_session.reset(token)
+
+
+async def _run_ai_job(job_id: str) -> None:
     """Docstring."""
     job = await get_job(job_id)
     if not job:

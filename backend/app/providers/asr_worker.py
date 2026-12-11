@@ -13,6 +13,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any
+from app.providers.asr_cuda_diagnostics import cuda_diagnostics
 
 
 _CUDA_DLL_HANDLES: list[Any] = []
@@ -129,6 +130,10 @@ def _device() -> tuple[str, str]:
 def _gpu_compute_type(ctranslate2) -> str:
     supported = ctranslate2.get_supported_compute_types("cuda")
     preferred = os.environ.get("LHS_ASR_COMPUTE_TYPE", "int8_float16").strip()
+    if os.environ.get("LHS_ASR_GPU_ATTEMPT") and os.environ.get("LHS_ASR_COMPUTE_TYPE"):
+        if preferred not in supported:
+            raise RuntimeError(f"GPU 不支持指定计算类型 {preferred}，支持 {sorted(supported)}")
+        return preferred
     for candidate in (preferred, "int8_float16", "float16", "int8"):
         if candidate in supported:
             return candidate
@@ -139,6 +144,7 @@ def _transcribe_gpu_only(media: Path, backend: str, gpu_marker: Path | None) -> 
     """Use one GPU provider so the parent can retry in a clean worker."""
     if gpu_marker is not None:
         gpu_marker.write_text(backend, encoding="ascii")
+    compute = None
     try:
         if backend == "rocm":
             from app.providers.asr_rocm import load_ctranslate2
@@ -152,7 +158,11 @@ def _transcribe_gpu_only(media: Path, backend: str, gpu_marker: Path | None) -> 
             return payload
         raise RuntimeError("Whisper 返回了无效字幕")
     except Exception as exc:
-        return {"schema_version": 1, "status": "retry", "error": f"{type(exc).__name__}: {exc}"}
+        return {
+            "schema_version": 1, "status": "retry", "error": f"{type(exc).__name__}: {exc}",
+            "compute_type": compute[1] if compute else os.getenv("LHS_ASR_COMPUTE_TYPE", ""),
+            "diagnostics": cuda_diagnostics(_CUDA_DLL_PATHS) if backend == "cuda" else {},
+        }
 
 
 def _model_path() -> str:
@@ -317,13 +327,14 @@ def _transcribe_once(audio: Path, compute: tuple[str, str] | None = None) -> dic
         "schema_version": 1,
         "status": "ok" if segments else "empty",
         "engine": "faster_whisper",
+        "ctranslate2_version": getattr(__import__("ctranslate2"), "__version__", "unknown"),
         "model": model_name,
         "device": device,
         "compute_type": compute_type,
         "language": detected_language,
         "language_probability": getattr(info, "language_probability", None),
         "segments": segments,
-        "diagnostics": {"cuda_runtime_paths": _CUDA_DLL_PATHS if device == "cuda" else []},
+        "diagnostics": cuda_diagnostics(_CUDA_DLL_PATHS) if device == "cuda" else {},
     }
 
 

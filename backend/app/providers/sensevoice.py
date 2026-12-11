@@ -21,6 +21,7 @@ from app.pipeline.types import AsrSegment, AsrWord
 
 logger = get_logger(__name__)
 asr_job_language: ContextVar[str] = ContextVar("asr_job_language", default="auto")
+asr_gpu_session: ContextVar[dict | None] = ContextVar("asr_gpu_session", default=None)
 
 _sensevoice_model = None
 
@@ -489,21 +490,52 @@ def _transcribe_faster_whisper_sync(video_path: Path, duration_sec: float) -> li
         deadline = time.monotonic() + timeout
         gpu_marker = result_path.with_suffix(".gpu")
         backends = _windows_whisper_backends(env)
-        attempts = (*backends, "cpu") if backends else ("auto", "cpu")
+        preferred = env.get("LHS_ASR_COMPUTE_TYPE", "int8_float16").strip() or "int8_float16"
+        session = asr_gpu_session.get()
+        # This state is owned by one queued job and shared with its audio threads.
+        # A new job always probes the GPU again.
+        profile = session.setdefault("cuda", {"failed": {}, "working": ""}) if session is not None else {"failed": {}, "working": ""}
+        precisions = list(dict.fromkeys((profile["working"] or preferred, preferred, "float16")))
+        attempts = [
+            (backend, precision)
+            for backend in backends
+            for precision in (precisions if backend == "cuda" else [""])
+        ] if backends else [("auto", "")]
+        attempts.append(("cpu", ""))
         cpu_reserve = min(120.0, timeout / 3)
         try_gpu_timeout = (timeout - cpu_reserve) / max(1, len(backends))
         fallback_reason = ""
-        for attempt in attempts:
+        last_gpu_backend = ""
+        timed_out_backends: set[str] = set()
+        for attempt, precision in attempts:
+            if attempt in timed_out_backends:
+                continue
+            if attempt == "cuda" and precision in profile["failed"]:
+                fallback_reason = profile["failed"][precision]
+                logger.info("asr_gpu_profile_skipped", gpu_backend=attempt, compute_type=precision,
+                            reason=fallback_reason)
+                continue
+            if attempt == "cuda" and last_gpu_backend == "cuda" and not any(
+                marker in fallback_reason for marker in ("CUBLAS_STATUS_NOT_SUPPORTED", "不支持指定计算类型", "worker 退出码")
+            ):
+                continue
             worker_env = env.copy()
             if attempt in {"cuda", "rocm"}:
                 worker_env["LHS_ASR_GPU_ATTEMPT"] = attempt
+            if precision:
+                worker_env["LHS_ASR_COMPUTE_TYPE"] = precision
             if attempt == "cpu":
                 worker_env["LHS_ASR_DEVICE"] = "cpu"
-            remaining = max(0.1, deadline - time.monotonic())
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"本地 ASR 超时，最后一次 GPU 错误: {fallback_reason}")
             attempt_timeout = min(remaining, try_gpu_timeout) if attempt in backends else remaining
             attempt_started = time.monotonic()
             returncode = None
             worker_stderr = ""
+            payload = None
+            completed = None
+            result_path.unlink(missing_ok=True)
             try:
                 completed = subprocess.run(
                     command,
@@ -520,6 +552,7 @@ def _transcribe_faster_whisper_sync(video_path: Path, duration_sec: float) -> li
                 if attempt not in backends:
                     raise
                 fallback_reason = f"{attempt} 转写超时"
+                timed_out_backends.add(attempt)
             else:
                 returncode = completed.returncode
                 worker_stderr = completed.stderr.strip()[-1200:]
@@ -528,19 +561,29 @@ def _transcribe_faster_whisper_sync(video_path: Path, duration_sec: float) -> li
                 )
                 if attempt in backends and (completed.returncode != 0 or not payload or payload.get("status") == "retry"):
                     fallback_reason = str((payload or {}).get("error") or f"{attempt} worker 退出码 {completed.returncode}")
+                    if attempt == "cuda" and any(marker in fallback_reason for marker in (
+                        "CUBLAS_STATUS_NOT_SUPPORTED", "不支持指定计算类型", "未找到完整的 NVIDIA 推理运行库",
+                    )):
+                        profile["failed"][precision] = fallback_reason
                 elif attempt == "auto" and completed.returncode != 0 and gpu_marker.is_file() and time.monotonic() < deadline:
                     fallback_reason = f"CUDA worker 退出码 {completed.returncode}"
                 else:
+                    if attempt == "cuda" and payload and payload.get("segments"):
+                        profile["working"] = precision
                     break
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"本地 ASR 超时，最后一次 GPU 错误: {fallback_reason}")
             logger.warning(
                 "asr_gpu_attempt_failed", gpu_backend=attempt, error=fallback_reason[-1000:],
+                compute_type=precision, diagnostics=(payload or {}).get("diagnostics", {}),
                 returncode=returncode, stderr_tail=worker_stderr, timeout_sec=round(attempt_timeout, 1),
                 elapsed_sec=round(time.monotonic() - attempt_started, 2),
             )
+            last_gpu_backend = attempt
             gpu_marker.unlink(missing_ok=True)
             result_path.unlink(missing_ok=True)
+        if completed is None:
+            raise TimeoutError(f"本地 ASR 超时，最后一次 GPU 错误: {fallback_reason}")
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout).strip().splitlines()
             raise RuntimeError(
@@ -551,6 +594,8 @@ def _transcribe_faster_whisper_sync(video_path: Path, duration_sec: float) -> li
             raise RuntimeError("ASR worker 未返回有效结果")
         if payload.get("status") == "failed":
             raise RuntimeError(str(payload.get("error") or "ASR worker failed"))
+        if session is not None:
+            session["last_result"] = payload
 
         result: list[AsrSegment] = []
         for item in payload.get("segments") or []:
@@ -569,7 +614,9 @@ def _transcribe_faster_whisper_sync(video_path: Path, duration_sec: float) -> li
             device=payload.get("device", "unknown"),
             gpu_backend=payload.get("gpu_backend", ""),
             compute_type=payload.get("compute_type", ""),
+            ctranslate2_version=payload.get("ctranslate2_version", ""),
             cuda_runtime_paths=(payload.get("diagnostics") or {}).get("cuda_runtime_paths", []),
+            diagnostics=payload.get("diagnostics") or {},
             fallback_reason=payload.get("fallback_reason") or fallback_reason,
             language=payload.get("language", ""),
             segments=len(result),

@@ -38,6 +38,11 @@ def main() -> None:
     # FastAPI, Torch, or any application module.
     multiprocessing.freeze_support()
 
+    if sys.argv[1:2] == ["--asr-self-test"]:
+        from app.providers.asr_self_test import main as run_asr_self_test
+
+        raise SystemExit(run_asr_self_test(sys.argv[2:]))
+
     if sys.argv[1:2] == ["--asr-worker"]:
         from app.providers.asr_worker import main as run_asr_worker
 
