@@ -5,15 +5,17 @@
 import json
 import math
 import os
+import shutil
 import sys
 import threading
+from concurrent.futures import Future
 from pathlib import Path
 import requests
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QMenuBar, QMenu, QStatusBar,
     QMessageBox, QFileDialog, QPushButton, QTabWidget,
-    QDialog,
+    QDialog, QProgressBar,
     QSizePolicy, QFrame, QLabel
 )
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl
@@ -37,7 +39,7 @@ from core.update_manager import (
     available_updates,
     download_updates,
     fetch_update_feed,
-    launch_updater,
+    prepare_update_install,
     read_local_manifest,
     resolve_update_feed_url,
 )
@@ -73,12 +75,9 @@ class MainWindow(QMainWindow):
         self._last_output_root = ""
         self._environment_check_result = None
         self._environment_check_thread = None
-        self._update_check_result = None
-        self._update_check_thread = None
-        self._update_download_result = None
-        self._update_download_thread = None
-        self._update_feed_url = ""
-        self._update_silent = False
+        self._update_busy = False
+        self._update_handoff = None
+        self._update_committed = False
         self.current_theme = ThemeManager.LIGHT_SAPPHIRE
         self._layout_breakpoint = None
         self._right_min_sizes = [292, 170]
@@ -188,6 +187,10 @@ class MainWindow(QMainWindow):
         status_bar.showMessage("就绪")
         status_font = QFont("Microsoft YaHei", 9)
         status_bar.setFont(status_font)
+        self._update_progress = QProgressBar(self)
+        self._update_progress.setMinimumWidth(220)
+        status_bar.addPermanentWidget(self._update_progress)
+        self._update_progress.hide()
 
         self.setup_connections()
         self.setStyleSheet(ThemeManager.get_prototype_light_style())
@@ -647,7 +650,7 @@ class MainWindow(QMainWindow):
             config_dict['auth_config_version'] = self.config_manager.config.auth_config_version
 
         config = PipelineConfig(**config_dict)
-        self.config_manager.save(config)
+        return self.config_manager.save(config)
 
     def check_environment(self):
         """检查运行环境"""
@@ -1437,122 +1440,202 @@ class MainWindow(QMainWindow):
             self.task_history.update_theme(False)
 
     def check_for_updates(self, *, silent: bool = False):
-        """Check the configured component feed without blocking the UI."""
-        if self._update_check_thread is not None and self._update_check_thread.is_alive():
+        if self._update_busy:
             if not silent:
-                self.statusBar().showMessage("正在检查更新，请稍候", 3000)
+                self.statusBar().showMessage("更新流程进行中，请稍候", 3000)
             return
-        if self.is_processing:
+        if self._update_has_active_job():
             if not silent:
                 QMessageBox.warning(self, "暂时无法更新", "请等待当前处理任务结束后再检查更新。")
             return
 
+        self._set_update_busy(True)
         install_dir = Path(self.project_root)
-        feed_url = resolve_update_feed_url(install_dir)
-        if not feed_url:
-            if not silent:
-                QMessageBox.information(self, "检查更新", "当前版本尚未配置更新服务器。")
-            return
-
-        self._update_silent = silent
-        self._update_feed_url = feed_url
-        self._update_check_result = None
 
         def worker():
-            try:
+            feed_url = resolve_update_feed_url(install_dir)
+            if feed_url:
                 local = read_local_manifest(install_dir)
                 feed = fetch_update_feed(feed_url)
-                updates = available_updates(local, feed)
-                self._update_check_result = (updates, "")
-            except Exception as exc:
-                self._update_check_result = ([], str(exc))
+                return feed_url, available_updates(local, feed)
+            return "", []
 
-        self._update_check_thread = threading.Thread(
-            target=worker,
-            name="update-check",
-            daemon=True,
-        )
-        self._update_check_thread.start()
+        def finish(result):
+            self.statusBar().clearMessage()
+            try:
+                feed_url, updates = result.result()
+            except Exception as exc:
+                self._set_update_busy(False)
+                self.log_viewer.append_log("WARN", f"检查更新失败：{exc}")
+                if not silent:
+                    QMessageBox.warning(self, "检查更新失败", str(exc))
+                return
+            if not updates:
+                self._set_update_busy(False)
+                if not silent:
+                    message = (
+                        f"当前已是最新版本 {self.app_version}。" if feed_url
+                        else "当前版本尚未配置更新服务器。"
+                    )
+                    QMessageBox.information(self, "检查更新", message)
+                return
+            self._offer_update_download(feed_url, updates)
+
         if not silent:
             self.statusBar().showMessage("正在检查更新…")
-        QTimer.singleShot(100, self._finish_update_check)
+        self._run_update_worker("update-check", worker, finish)
 
-    def _finish_update_check(self):
-        if self._update_check_result is None:
-            QTimer.singleShot(100, self._finish_update_check)
-            return
-        updates, error = self._update_check_result
-        self._update_check_result = None
-        self._update_check_thread = None
-        self.statusBar().clearMessage()
-        if error:
-            if self._update_silent:
-                self.log_viewer.append_log("WARN", f"自动检查更新失败：{error}")
-            else:
-                QMessageBox.warning(self, "检查更新失败", error)
-            return
-        if not updates:
-            if not self._update_silent:
-                QMessageBox.information(self, "检查更新", f"当前已是最新版本 {self.app_version}。")
-            return
-
+    def _offer_update_download(self, feed_url, updates):
         total_mb = sum(item.bytes for item in updates) / (1024 * 1024)
         details = "\n".join(f"• {item.component}: {item.from_version or '当前版本'} → {item.version}" for item in updates)
         reply = QMessageBox.question(
             self,
             "发现新版本",
             f"发现以下组件更新（约 {total_mb:.1f} MB）：\n\n{details}\n\n"
-            "下载完成后软件将自动退出、安装并重新启动。是否现在更新？",
+            "是否在后台下载？下载校验完成后可选择何时重启安装。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-        self._download_component_updates(updates)
+        if reply == QMessageBox.StandardButton.Yes:
+            self._download_component_updates(feed_url, updates)
+        else:
+            self._set_update_busy(False)
 
-    def _download_component_updates(self, updates):
-        self._update_download_result = None
-        self.check_update_action.setEnabled(False)
-        self.statusBar().showMessage("正在下载并校验更新组件…")
+    def _set_update_busy(self, busy: bool):
+        self._update_busy = busy
+        self.check_update_action.setEnabled(not busy)
 
-        def worker():
+    def _run_update_worker(self, name, work, finish, refresh=None):
+        result = Future()
+
+        def run():
             try:
-                packages = download_updates(self._update_feed_url, updates)
-                self._update_download_result = (packages, "")
+                result.set_result(work())
             except Exception as exc:
-                self._update_download_result = ([], str(exc))
+                result.set_exception(exc)
 
-        self._update_download_thread = threading.Thread(
-            target=worker,
-            name="update-download",
-            daemon=True,
-        )
-        self._update_download_thread.start()
-        QTimer.singleShot(100, self._finish_update_download)
+        def poll():
+            if result.done():
+                finish(result)
+            else:
+                if refresh is not None:
+                    refresh()
+                QTimer.singleShot(100, poll)
 
-    def _finish_update_download(self):
-        if self._update_download_result is None:
-            QTimer.singleShot(100, self._finish_update_download)
-            return
-        packages, error = self._update_download_result
-        self._update_download_result = None
-        self._update_download_thread = None
-        self.check_update_action.setEnabled(True)
-        self.statusBar().clearMessage()
-        if error:
-            QMessageBox.critical(self, "更新下载失败", error)
-            return
-        if self.is_processing:
-            QMessageBox.information(self, "更新已下载", "请在当前任务结束后重新点击检查更新。")
-            return
-        if self._api_backend_controller is not None:
-            self._api_backend_controller.stop()
         try:
-            launch_updater(Path(self.project_root), packages, restart=True)
-        except Exception as exc:
-            QMessageBox.critical(self, "无法启动更新程序", str(exc))
+            threading.Thread(target=run, name=name, daemon=True).start()
+        except RuntimeError as exc:
+            result.set_exception(exc)
+        QTimer.singleShot(100, poll)
+
+    def _download_component_updates(self, feed_url, updates):
+        total_bytes = sum(item.bytes for item in updates)
+        received = 0
+        self._update_progress.setRange(0, 100)
+        self._update_progress.setValue(0)
+        self._update_progress.setFormat("下载更新 %p%")
+        self._update_progress.show()
+        self.log_viewer.append_log("INFO", "开始后台下载增量更新")
+
+        def report(byte_count):
+            nonlocal received
+            received = byte_count
+
+        def refresh():
+            self._update_progress.setValue(min(99, received * 100 // max(1, total_bytes)))
+
+        def finish(result):
+            self._update_progress.hide()
+            try:
+                packages = result.result()
+            except Exception as exc:
+                self._update_failed("更新下载失败", exc)
+                return
+            self._confirm_update_install(packages)
+
+        self._run_update_worker("update-download", lambda: download_updates(
+            feed_url, updates, progress=report,
+        ), finish, refresh)
+
+    def _update_has_active_job(self) -> bool:
+        return self.is_processing or (
+            self.pipeline_controller is not None and self.pipeline_controller.isRunning()
+        )
+
+    def _confirm_update_install(self, packages):
+        self.log_viewer.append_log("INFO", "增量更新已下载并通过校验")
+        if self._update_has_active_job():
+            self._set_update_busy(False)
+            QMessageBox.information(self, "更新已下载", "请在当前任务结束后再次检查更新并安装。")
             return
-        self.statusBar().showMessage("更新已下载，正在退出并安装…")
+        reply = QMessageBox.question(
+            self, "重启并安装更新",
+            "增量包已下载并通过校验。是否现在重启并安装？\n"
+            "选择「否」可继续使用，稍后再次检查更新时会复用已下载的包。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            self._set_update_busy(False)
+            return
+        try:
+            self._update_handoff = prepare_update_install(Path(self.project_root), packages)
+        except Exception as exc:
+            self._update_failed("无法准备安装更新", exc)
+            return
+        self.statusBar().showMessage("正在验证更新组件和安装目录…")
+        QTimer.singleShot(100, self._finish_update_install)
+
+    def _finish_update_install(self):
+        if self._update_handoff is None:
+            return
+        handoff, process = self._update_handoff
+        exit_code = process.poll()
+        if exit_code is not None:
+            self._update_handoff = None
+            try:
+                error = (handoff / "error.txt").read_text(encoding="utf-8")
+            except OSError:
+                error = f"更新程序提前退出（退出码 {exit_code}）。"
+            shutil.rmtree(handoff, ignore_errors=True)
+            self._update_failed("无法准备安装更新", error)
+            return
+        if not (handoff / "ready").is_file():
+            QTimer.singleShot(100, self._finish_update_install)
+            return
+        if self._update_has_active_job():
+            self._cancel_update_install()
+            self._set_update_busy(False)
+            self.statusBar().showMessage("更新已下载，请在当前任务完成后再次检查更新并安装。", 10000)
+            return
+        try:
+            if not self.save_config():
+                raise OSError("无法保存当前设置，请检查配置文件的写入权限。")
+            if self._api_backend_controller is not None:
+                self._api_backend_controller.stop()
+            (handoff / "proceed").touch(exist_ok=False)
+        except Exception as exc:
+            self._cancel_update_install()
+            self._update_failed("无法重启安装更新", exc)
+            return
+        self._update_handoff = None
+        self._update_committed = True
+        self.statusBar().showMessage("正在退出并安装，完成后将自动重启…")
         QApplication.instance().quit()
+
+    def _cancel_update_install(self):
+        if self._update_handoff is not None:
+            handoff, _ = self._update_handoff
+            self._update_handoff = None
+            try:
+                (handoff / "cancel").touch()
+            except OSError as exc:
+                self.log_viewer.append_log("WARN", f"无法通知更新程序取消：{exc}")
+
+    def _update_failed(self, title, error):
+        self._set_update_busy(False)
+        self.statusBar().clearMessage()
+        self.log_viewer.append_log("ERROR", f"{title}：{error}")
+        QMessageBox.critical(self, title, str(error))
 
     def on_about(self):
         """关于"""
@@ -1646,6 +1729,9 @@ GPU: {info.get('gpu_name', 'N/A')}
 
     def closeEvent(self, event):
         """关闭事件"""
+        if self._update_committed:
+            event.accept()
+            return
         if self.is_processing:
             reply = QMessageBox.question(
                 self,
@@ -1668,6 +1754,7 @@ GPU: {info.get('gpu_name', 'N/A')}
             self.statistics_panel.cleanup()
         if hasattr(self, 'task_history'):
             self.task_history.cleanup()
+        self._cancel_update_install()
         if self._api_backend_controller is not None:
             self._api_backend_controller.stop()
             self._api_backend_controller = None

@@ -8,6 +8,7 @@ import os
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -15,6 +16,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from hashlib import file_digest
+from typing import Callable
 
 from core.runtime_paths import user_data_root
 
@@ -157,7 +159,13 @@ def available_updates(local: dict, feed: dict) -> list[ComponentUpdate]:
     return updates
 
 
-def download_update(feed_url: str, update: ComponentUpdate, timeout: float = 120.0) -> Path:
+def download_update(
+    feed_url: str,
+    update: ComponentUpdate,
+    timeout: float = 120.0,
+    *,
+    progress: Callable[[int], None] | None = None,
+) -> Path:
     destination_dir = user_data_root() / "updates" / "downloads"
     destination_dir.mkdir(parents=True, exist_ok=True)
     filename = Path(urllib.parse.urlparse(update.url).path).name
@@ -176,6 +184,8 @@ def download_update(feed_url: str, update: ComponentUpdate, timeout: float = 120
             return file_digest(handle, "sha256").hexdigest() == update.sha256.lower()
 
     if matches(target):
+        if progress is not None:
+            progress(update.bytes)
         return target
     def transfer() -> None:
         with urllib.request.urlopen(request, timeout=timeout) as response, temporary.open("wb") as output:
@@ -187,6 +197,8 @@ def download_update(feed_url: str, update: ComponentUpdate, timeout: float = 120
                 if remaining < 0:
                     raise ValueError("download exceeds declared update size")
                 output.write(chunk)
+                if progress is not None:
+                    progress(update.bytes - remaining)
 
     try:
         _retry_network_read(transfer)
@@ -203,7 +215,8 @@ def launch_updater(
     packages: list[tuple[Path, str]],
     *,
     restart: bool = True,
-) -> None:
+    handoff_dir: Path | None = None,
+) -> subprocess.Popen:
     if not packages:
         raise ValueError("no update packages were selected")
     updater = install_dir / "updater.exe"
@@ -214,10 +227,47 @@ def launch_updater(
         command.extend(["--package", str(package), "--expected-sha256", digest])
     if restart:
         command.append("--restart")
+    if handoff_dir is not None:
+        command.extend(["--handoff-dir", str(handoff_dir)])
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.Popen(command, cwd=str(install_dir), creationflags=creationflags, close_fds=True)
+    env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+    return subprocess.Popen(
+        command, cwd=str(install_dir), creationflags=creationflags, close_fds=True, env=env,
+    )
 
 
-def download_updates(feed_url: str, updates: list[ComponentUpdate]) -> list[tuple[Path, str]]:
+def prepare_update_install(
+    install_dir: Path, packages: list[tuple[Path, str]],
+) -> tuple[Path, subprocess.Popen]:
+    manifest = read_local_manifest(install_dir)
+    updater_version = str(manifest.get("components", {}).get("updater", {}).get("version", "0.0.0"))
+    if _version(updater_version) < (1, 0, 4):
+        raise ValueError("当前更新器不支持安全重启，请先使用包含更新器的离线升级包。")
+    handoff_root = user_data_root().resolve() / "updates"
+    handoff_root.mkdir(parents=True, exist_ok=True)
+    handoff_dir = Path(tempfile.mkdtemp(prefix="handoff-", dir=handoff_root))
+    try:
+        return handoff_dir, launch_updater(install_dir, packages, handoff_dir=handoff_dir)
+    except Exception:
+        handoff_dir.rmdir()
+        raise
+
+
+def download_updates(
+    feed_url: str,
+    updates: list[ComponentUpdate],
+    *,
+    progress: Callable[[int], None] | None = None,
+) -> list[tuple[Path, str]]:
     """Download and verify all selected components before the app exits."""
-    return [(download_update(feed_url, update), update.sha256) for update in updates]
+    completed = 0
+    packages = []
+    for update in updates:
+        def report(received: int, offset: int = completed) -> None:
+            if progress is not None:
+                progress(offset + received)
+
+        package = download_update(feed_url, update, progress=report if progress is not None else None)
+        packages.append((package, update.sha256))
+        completed += update.bytes
+    return packages

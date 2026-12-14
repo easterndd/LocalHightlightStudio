@@ -243,13 +243,20 @@ def test_updater_applies_and_verifies_component_package(monkeypatch, tmp_path):
         archive.writestr("payload/LocalHighlightStudio.exe", replacement)
 
     progress_events: list[tuple[int, str, str]] = []
-    apply_update(
-        package,
+    executable = install / "LocalHighlightStudio.exe"
+    original = executable.read_bytes()
+
+    def before_install():
+        assert executable.read_bytes() == original
+        assert json.loads((install / "manifest.json").read_bytes())["product_version"] == "1.2.3"
+
+    updater_module.apply_updates(
+        [(package, sha256_file(package))],
         install,
-        sha256_file(package),
         progress_callback=lambda percent, status, detail: progress_events.append(
             (percent, status, detail)
         ),
+        before_install=before_install,
     )
 
     assert (install / "LocalHighlightStudio.exe").read_bytes() == replacement
@@ -260,6 +267,39 @@ def test_updater_applies_and_verifies_component_package(monkeypatch, tmp_path):
     assert progress_events[-1][1] == "更新完成"
     assert [item[0] for item in progress_events] == sorted(item[0] for item in progress_events)
     assert any(item[1] == "正在安装 desktop" for item in progress_events)
+
+
+@pytest.mark.parametrize("failure_after_exit", [False, True])
+def test_online_updater_reopens_original_only_after_desktop_has_exited(
+    tmp_path, monkeypatch, failure_after_exit,
+):
+    handoff = tmp_path / "handoff"
+    handoff.mkdir()
+    moved = []
+    reported = []
+
+    def fake_apply(_packages, install_dir, *, before_install):
+        if not failure_after_exit:
+            raise ValueError("package rejected")
+        before_install()
+        raise PermissionError("file is locked")
+
+    monkeypatch.setattr(updater_module, "apply_updates", fake_apply)
+    monkeypatch.setattr(updater_module, "_confirm_handoff", lambda _install, path: (path / "proceed").touch())
+    monkeypatch.setattr(updater_module, "wait_for_pid", lambda pid: moved.append(pid))
+    monkeypatch.setattr(updater_module, "restart_application", moved.append)
+    monkeypatch.setattr(updater_module, "_report_update_error", lambda error, **kw: reported.append((error, kw)))
+    assert updater_module.main([
+        "--install-dir", str(tmp_path), "--package", str(tmp_path / "patch.zip"),
+        "--wait-pid", "123", "--handoff-dir", str(handoff), "--restart",
+    ]) == 1
+    if failure_after_exit:
+        assert moved == [123, tmp_path]
+        assert reported[0][1]["show_dialog"]
+    else:
+        assert moved == []
+        assert not reported[0][1]["show_dialog"]
+        assert (handoff / "error.txt").read_text(encoding="utf-8") == "package rejected"
 
 
 def test_stop_sidecar_hides_windows_console(monkeypatch):

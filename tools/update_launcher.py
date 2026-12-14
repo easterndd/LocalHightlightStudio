@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from release_common import sha256_file
-from updater import ProgressCallback, apply_updates
+from updater import ProgressCallback, apply_updates, restart_application
 
 
 APP_NAME = "LocalHighlightStudio"
@@ -200,7 +200,7 @@ def apply_bundle(
         progress_callback=progress_callback,
     )
     if restart:
-        subprocess.Popen([str(install_dir / APP_EXE)], cwd=str(install_dir), close_fds=True)
+        restart_application(install_dir)
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -259,11 +259,7 @@ def main(argv: list[str] | None = None) -> int:
             if error is not None:
                 return 1
             if not args.no_restart:
-                subprocess.Popen(
-                    [str(install_dir / APP_EXE)],
-                    cwd=str(install_dir),
-                    close_fds=True,
-                )
+                restart_application(install_dir)
         else:
             apply_bundle(install_dir, plan, restart=not args.no_restart)
             if not args.no_ui:

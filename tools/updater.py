@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import zipfile
 from pathlib import Path
 from typing import Callable
@@ -18,6 +19,14 @@ from release_common import COMPONENT_ROOTS, safe_extract_zip, sha256_file, verif
 
 APP_NAME = "LocalHighlightStudio"
 ProgressCallback = Callable[[int, str, str], None]
+
+
+class IncompleteRollback(RuntimeError):
+    """The installation still needs recovery from the retained backup."""
+
+
+class UpdateCancelled(Exception):
+    pass
 
 
 def _emit_progress(
@@ -174,6 +183,8 @@ def apply_updates(
     packages: list[tuple[Path, str]],
     install_dir: Path,
     progress_callback: ProgressCallback | None = None,
+    *,
+    before_install: Callable[[], None] | None = None,
 ) -> None:
     install_dir = install_dir.resolve()
     _emit_progress(progress_callback, 1, "正在准备更新", "检查软件安装目录")
@@ -281,6 +292,8 @@ def apply_updates(
         if target_protocol != current_manifest.get("protocol_version", 1):
             if not {"desktop", "sidecar"}.issubset(seen_components):
                 raise ValueError("protocol change requires a matching desktop and sidecar")
+        if before_install is not None:
+            before_install()
         total_changes = sum(
             len(update.get("files", [])) + len(update.get("remove", []))
             for update, _payload in extracted
@@ -373,7 +386,7 @@ def apply_updates(
             except OSError as rollback_error:
                 rollback_errors.append(f"{target}: {rollback_error}")
         if rollback_errors:
-            raise RuntimeError(
+            raise IncompleteRollback(
                 f"{exc}; rollback incomplete, backup retained at {backup_dir}: "
                 + "; ".join(rollback_errors)
             ) from exc
@@ -404,7 +417,8 @@ def apply_update(
 
 def restart_application(install_dir: Path) -> None:
     executable = install_dir / "LocalHighlightStudio.exe"
-    subprocess.Popen([str(executable)], cwd=str(install_dir), close_fds=True)
+    env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+    subprocess.Popen([str(executable)], cwd=str(install_dir), close_fds=True, env=env)
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -414,27 +428,101 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-sha256", action="append", default=[])
     parser.add_argument("--wait-pid", type=int, default=0)
     parser.add_argument("--restart", action="store_true")
+    parser.add_argument("--handoff-dir", type=Path)
     return parser
+
+
+def _confirm_handoff(install_dir: Path, handoff: Path) -> None:
+    if (handoff / "cancel").exists():
+        raise UpdateCancelled()
+    # Probe create/delete access without replacing any installed file.
+    with tempfile.NamedTemporaryFile(prefix=".update-check-", dir=install_dir):
+        pass
+    (handoff / "ready").touch(exist_ok=False)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if (handoff / "cancel").exists():
+            raise UpdateCancelled()
+        if (handoff / "proceed").exists():
+            return
+        time.sleep(0.1)
+    raise TimeoutError("等待软件确认安装超时，已停止更新。")
+
+
+def _report_update_error(error: str, *, show_dialog: bool) -> None:
+    log_path = user_data_root() / "logs" / "updater-error.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {error}\n")
+            traceback.print_exc(file=log)
+    except OSError:
+        pass
+    if show_dialog and os.name == "nt":
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(
+            None, f"{error}\n\n更新日志：{log_path}", "LocalHighlightStudio 更新失败", 0x10 | 0x10000,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
     args = make_parser().parse_args(argv)
-    try:
+    handoff = args.handoff_dir
+    desktop_exited = False
+    installed = False
+
+    def wait_to_install():
+        nonlocal desktop_exited
+        if handoff is not None:
+            _confirm_handoff(args.install_dir, handoff)
         wait_for_pid(args.wait_pid)
+        desktop_exited = True
+
+    try:
         hashes = args.expected_sha256
         if hashes and len(hashes) != len(args.package):
             raise ValueError("each --package must have one --expected-sha256")
         if not hashes:
             hashes = [""] * len(args.package)
-        apply_updates(list(zip(args.package, hashes)), args.install_dir)
+        if handoff is None:
+            wait_to_install()
+        apply_updates(
+            list(zip(args.package, hashes)), args.install_dir,
+            before_install=wait_to_install if handoff is not None else None,
+        )
+        installed = True
         if args.restart:
             restart_application(args.install_dir)
         return 0
+    except UpdateCancelled:
+        return 0
     except Exception as exc:
-        error_dir = user_data_root() / "logs"
-        error_dir.mkdir(parents=True, exist_ok=True)
-        (error_dir / "updater-error.log").write_text(str(exc) + "\n", encoding="utf-8")
+        error = str(exc)
+        if desktop_exited and args.restart and not installed and not isinstance(exc, IncompleteRollback):
+            try:
+                restart_application(args.install_dir)
+                error = f"安装失败，已恢复并重新打开原版本。\n{error}"
+            except OSError as restart_error:
+                error = f"安装失败，原版本已恢复。重新打开软件失败：{restart_error}\n{error}"
+        elif installed:
+            error = f"更新已安装，自动重新打开失败。请手动打开软件。\n{error}"
+        if handoff is not None and not (handoff / "proceed").exists():
+            try:
+                (handoff / "error.txt").write_text(error, encoding="utf-8")
+            except OSError:
+                pass
+        show_dialog = args.restart and (handoff is None or (handoff / "proceed").exists())
+        _report_update_error(error, show_dialog=show_dialog)
         return 1
+    finally:
+        if handoff is not None and any((handoff / name).exists() for name in ("proceed", "cancel")):
+            try:
+                for name in ("ready", "proceed", "cancel", "error.txt"):
+                    (handoff / name).unlink(missing_ok=True)
+                handoff.rmdir()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
